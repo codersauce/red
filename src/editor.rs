@@ -232,10 +232,11 @@ use crate::{
     },
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
-        capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
-        RecoveryDivergence, SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint,
-        SessionJump, SessionMark, SessionSnapshot, SessionStore, SessionVisualMode,
-        SessionVisualSelection, SessionWindowJumps, SESSION_SCHEMA_VERSION,
+        capture_session_disk_fingerprint, detect_disk_divergence,
+        read_current_session_disk_contents, read_session_disk_contents, RecoveryDivergence,
+        SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint, SessionJump,
+        SessionMark, SessionSnapshot, SessionStore, SessionVisualMode, SessionVisualSelection,
+        SessionWindowJumps, SESSION_SCHEMA_VERSION,
     },
     textobjects::{ResolvedTextObject, SyntaxObjectKind, SyntaxTextObjectService},
     theme::{Style, Theme},
@@ -4106,7 +4107,8 @@ impl Editor {
         buffers: Vec<Buffer>,
         preferences: PreferencesStore,
     ) -> anyhow::Result<Self> {
-        let size = terminal::size()?;
+        // Without a terminal, the size query fails with an unrelated system error.
+        let size = anyhow::Context::context(terminal::size(), "Red needs a terminal")?;
         Self::with_size_and_preferences(
             lsp,
             size.0 as usize,
@@ -4536,6 +4538,21 @@ impl Editor {
             self.terminal_flush_generation = self.terminal_flush_generation.wrapping_add(1);
         }
         Ok(())
+    }
+
+    /// Makes the window under the pointer active. The status line has to show that even if
+    /// there is nothing to scroll.
+    fn scroll_window_at(&mut self, x: usize, y: usize, scroll: Action) -> Option<KeyAction> {
+        let window = self
+            .window_manager
+            .window_at_position(x, y)
+            .map(|(id, _)| id);
+        let changed = window.is_some_and(|id| self.set_active_window(id));
+        Some(if changed {
+            KeyAction::Multiple(vec![scroll, Action::Refresh])
+        } else {
+            KeyAction::Single(scroll)
+        })
     }
 
     fn set_active_window(&mut self, window_id: usize) -> bool {
@@ -15996,11 +16013,10 @@ impl Editor {
                     }
                     "quit" | "exit" => vec![Action::ExitTutorial],
                     _ => {
-                        self.last_error = Some(
+                        vec![Action::PrintWarning(
                             "usage: tutorial [quick|resume|restart|essentials|next|quit]"
                                 .to_string(),
-                        );
-                        Vec::new()
+                        )]
                     }
                 };
             }
@@ -19047,7 +19063,17 @@ impl Editor {
                     self.commit_transaction(self.cursor_snapshot());
                 }
 
-                if completion_dialog_open {
+                // An emptied list stays while Backspace can fill it again, but the next word
+                // needs a new one.
+                let finished_list = !is_keyword_char(*c)
+                    && self
+                        .current_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.is_empty_completion());
+                if finished_list {
+                    self.scheduled_completion = None;
+                    self.close_completion_popup();
+                } else if completion_dialog_open {
                     self.scheduled_completion = None;
                     self.refresh_completion_snapshot_after_passthrough();
                 } else if is_keyword_char(*c) {
@@ -26130,26 +26156,14 @@ impl Editor {
                         let click_y = *row as usize;
 
                         // Check if scroll is in a window and switch to it
-                        if let Some((window_id, _window)) =
-                            self.window_manager.window_at_position(click_x, click_y)
-                        {
-                            self.set_active_window(window_id);
-                        }
-
-                        Some(KeyAction::Single(Action::ScrollUp))
+                        self.scroll_window_at(click_x, click_y, Action::ScrollUp)
                     }
                     MouseEventKind::ScrollDown => {
                         let click_x = *column as usize;
                         let click_y = *row as usize;
 
                         // Check if scroll is in a window and switch to it
-                        if let Some((window_id, _window)) =
-                            self.window_manager.window_at_position(click_x, click_y)
-                        {
-                            self.set_active_window(window_id);
-                        }
-
-                        Some(KeyAction::Single(Action::ScrollDown))
+                        self.scroll_window_at(click_x, click_y, Action::ScrollDown)
                     }
                     _ => None,
                 }
@@ -27742,10 +27756,10 @@ impl Editor {
             self.restore_inline_history_comments();
         }
         self.restore_agent_annotations();
-        if let Err(error) = self
-            .preferences
-            .merge_plugin_storage_snapshot(&snapshot.plugin_extensions)
-        {
+        if let Err(error) = self.preferences.merge_plugin_storage_snapshot(
+            &snapshot.plugin_extensions,
+            snapshot.plugin_extensions_unsaved,
+        ) {
             log!(
                 "{}",
                 json!({
@@ -27840,7 +27854,26 @@ impl Editor {
                 continue;
             };
             let id = self.buffer_manager[index].id();
-            if divergences.iter().any(|divergence| divergence.path == path) {
+            let diverged = divergences.iter().any(|divergence| divergence.path == path);
+            // The watcher only reports what changes from now on. A later snapshot has the new
+            // disk contents, so the text that the buffer was loaded with decides.
+            let known_base = saved.saved_contents.is_some() || !saved.dirty;
+            let buffer = &mut self.buffer_manager[index];
+            let change = known_base
+                // A pipe or a huge file in its place must not stop the start.
+                .then(|| read_current_session_disk_contents(Path::new(path)).ok())
+                .flatten()
+                .and_then(|disk| buffer.external_change_to(disk.as_deref()));
+            if let Some(change) = change {
+                buffer.set_external_file_change(Some(change));
+                // An unedited buffer is loaded again soon, as for any open file.
+                let kept = buffer.is_dirty() || change == ExternalFileChange::Deleted;
+                if kept && !diverged {
+                    let name = buffer.name().to_string();
+                    self.publish_external_file_notification(id, &name, change);
+                }
+            }
+            if diverged {
                 divergent_buffers.insert(id);
             }
             if self.buffer_manager[index].is_unnamed() {
@@ -28141,6 +28174,7 @@ impl Editor {
                 },
                 agent_session_resumable,
                 plugin_extensions: self.preferences.plugin_storage_snapshot(),
+                plugin_extensions_unsaved: self.preferences.has_unsaved_plugin_storage(),
                 ..SessionSnapshot::editor_view(
                     cwd,
                     buffers,
@@ -31814,6 +31848,158 @@ mod test {
     }
 
     #[test]
+    fn wrong_arguments_of_the_lessons_show_the_usage() {
+        let mut editor = test_editor(80, 24);
+        let runtime = Runtime::new();
+        for command in [
+            "learn nope",
+            "learn essentials 9",
+            "tutorial nope",
+            "tutorial essentials 9",
+        ] {
+            let actions = editor.handle_command(command, &runtime);
+            assert!(
+                matches!(actions.as_slice(), [Action::PrintWarning(_)]),
+                "{command}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wheel_redraws_when_it_makes_another_window_active() {
+        let mut editor = test_editor(80, 24);
+        editor.window_manager.split_vertical(0).unwrap();
+        let active = editor.window_manager.active_window_id();
+        let (other, x, y) = editor
+            .window_manager
+            .windows()
+            .iter()
+            .enumerate()
+            .find(|(id, _)| *id != active)
+            .map(|(id, window)| (id, window.position.x + 2, window.position.y + 1))
+            .unwrap();
+
+        assert_eq!(
+            editor.scroll_window_at(x, y, Action::ScrollDown),
+            Some(KeyAction::Multiple(vec![
+                Action::ScrollDown,
+                Action::Refresh
+            ]))
+        );
+        assert_eq!(editor.window_manager.active_window_id(), other);
+        assert_eq!(
+            editor.scroll_window_at(x, y, Action::ScrollDown),
+            Some(KeyAction::Single(Action::ScrollDown))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_next_word_gets_suggestions_after_one_that_had_none_left() {
+        let mut harness = RenderedCursorHarness::new("const\ncount\n", (0, 0));
+        for key in "Oco".chars() {
+            harness.press_char(key).await;
+        }
+        harness
+            .editor
+            .execute(
+                &Action::RequestCompletion,
+                &mut harness.buffer,
+                &mut harness.runtime,
+            )
+            .await
+            .unwrap();
+        assert!(harness.editor.current_dialog.is_some());
+
+        // Backspace brings the list back while the word goes on.
+        harness.press_char('x').await;
+        assert!(harness.editor.current_dialog.is_some());
+        harness.press_char(' ').await;
+        assert!(harness.editor.current_dialog.is_none());
+        for key in "cou".chars() {
+            harness.press_char(key).await;
+        }
+        assert!(harness.editor.scheduled_completion.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_does_not_stop_the_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let name = path.to_string_lossy().into_owned();
+        let mut first = lsp_test_editor(vec![Buffer::new(Some(name), "old\n".to_string())]);
+        let snapshot = first.test_session_snapshot();
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let (sender, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut resumed = lsp_test_editor(Editor::buffers_from_session_snapshot(&snapshot));
+            let divergences = resumed.restore_session_snapshot(&snapshot).unwrap();
+            let _ = sender.send((divergences.len(), resumed.buffer_manager[0].contents()));
+        });
+        let result = done.recv_timeout(Duration::from_secs(20));
+        assert_eq!(result.unwrap(), (1, "old\n".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changed_after_a_crash_is_noticed_at_every_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("clean.txt");
+        let edited = dir.path().join("edited.txt");
+        let editor = |buffers| {
+            let config = Config::default();
+            let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+            let mut editor =
+                Editor::with_size(lsp, 80, 24, config, Theme::default(), buffers).unwrap();
+            editor.test_disable_terminal_output();
+            editor
+        };
+        let open = |path: &Path| {
+            std::fs::write(path, "old\n").unwrap();
+            Buffer::new(
+                Some(path.to_string_lossy().into_owned()),
+                "old\n".to_string(),
+            )
+        };
+        let mut first = editor(vec![open(&clean), open(&edited)]);
+        first.buffer_manager[1].replace_range_raw(
+            TextRange::new(TextPosition::new(0, 0), TextPosition::new(1, 0)),
+            "mine\n",
+        );
+        let mut snapshot = first.test_session_snapshot();
+        std::fs::write(&clean, "new\n").unwrap();
+        std::fs::write(&edited, "new\n").unwrap();
+
+        for resume in 1..=2 {
+            let mut resumed = editor(Editor::buffers_from_session_snapshot(&snapshot));
+            resumed.restore_session_snapshot(&snapshot).unwrap();
+            assert!(resumed.buffer_manager[1].has_external_file_conflict());
+            assert!(resumed
+                .notifications
+                .records()
+                .any(|record| !record.is_dismissed()));
+            // The next crash comes before the first redraw.
+            snapshot = resumed.test_session_snapshot();
+
+            let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+            let mut runtime = Runtime::new();
+            resumed
+                .service_open_file_changes(&mut buffer, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(resumed.buffer_manager[0].contents(), "new\n", "{resume}");
+            assert!(resumed
+                .recovery_issue_buffers
+                .values()
+                .all(|buffers| !buffers.contains(&resumed.buffer_manager[0].id())));
+            assert!(!resumed.buffer_manager[0].is_dirty());
+            assert_eq!(resumed.buffer_manager[1].contents(), "mine\n");
+        }
+    }
+
+    #[test]
     fn learn_red_commands_are_explicit_and_discoverable() {
         let mut editor = test_editor(80, 24);
         let runtime = Runtime::new();
@@ -31854,12 +32040,11 @@ mod test {
             }
         }
         for number in ["0", "5", "-1", "not-a-number"] {
-            assert!(editor
-                .handle_command(&format!("learn essentials {number}"), &runtime)
-                .is_empty());
             assert_eq!(
-                editor.last_error.as_deref(),
-                Some("choose an Essentials lesson from 1 to 4")
+                editor.handle_command(&format!("learn essentials {number}"), &runtime),
+                vec![Action::PrintWarning(
+                    "choose an Essentials lesson from 1 to 4".into()
+                )]
             );
         }
     }
@@ -43979,49 +44164,52 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
 
     #[tokio::test]
     async fn enter_after_python_call_with_filtered_out_completion_inserts_newline() {
-        let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
-        let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
-        let buffer = Buffer::new(Some("example.py".to_string()), "get".to_string());
-        let mut editor =
-            Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
-        editor.test_disable_terminal_output();
-        editor.mode = Mode::Insert;
-        editor.window_mut().cx = 3;
-        editor.refresh_cursor_goal();
+        // The emptied list only waits for Backspace while the word goes on.
+        for (typed, list_stays) in [("(\"something\")", false), ("x", true)] {
+            let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+            let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+            let buffer = Buffer::new(Some("example.py".to_string()), "get".to_string());
+            let mut editor =
+                Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
+            editor.test_disable_terminal_output();
+            editor.mode = Mode::Insert;
+            editor.window_mut().cx = 3;
+            editor.refresh_cursor_goal();
 
-        let mut completion = CompletionUI::new();
-        completion.show(vec![completion_item("getattr")], 0, 0);
-        editor.current_dialog = Some(Box::new(completion));
+            let mut completion = CompletionUI::new();
+            completion.show(vec![completion_item("getattr")], 0, 0);
+            editor.current_dialog = Some(Box::new(completion));
 
-        let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
-        let mut runtime = Runtime::new();
-        for character in "(\"something\")".chars() {
+            let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
+            let mut runtime = Runtime::new();
+            for character in typed.chars() {
+                editor
+                    .process_editor_event(
+                        Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)),
+                        &mut render_buffer,
+                        &mut runtime,
+                        EventRenderMode::Immediate,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(editor.current_buffer().contents(), format!("get{typed}"));
+            assert_eq!(editor.current_dialog.is_some(), list_stays);
+
             editor
                 .process_editor_event(
-                    Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)),
+                    Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                     &mut render_buffer,
                     &mut runtime,
                     EventRenderMode::Immediate,
                 )
                 .await
                 .unwrap();
+
+            assert!(editor.current_dialog.is_none());
+            assert_eq!(editor.current_buffer().contents(), format!("get{typed}\n"));
+            assert_eq!((editor.window().cx, editor.buffer_line()), (0, 1));
         }
-        assert_eq!(editor.current_buffer().contents(), "get(\"something\")");
-        assert!(editor.current_dialog.is_some());
-
-        editor
-            .process_editor_event(
-                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-                &mut render_buffer,
-                &mut runtime,
-                EventRenderMode::Immediate,
-            )
-            .await
-            .unwrap();
-
-        assert!(editor.current_dialog.is_none());
-        assert_eq!(editor.current_buffer().contents(), "get(\"something\")\n");
-        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 1));
     }
 
     #[tokio::test]

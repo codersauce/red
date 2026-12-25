@@ -2205,13 +2205,24 @@ impl Editor {
         Ok(())
     }
 
+    /// A list of suggestions or a preview leaves the cursor in the text, so the line keeps its
+    /// background there.
+    fn highlights_cursor_line(&self, window: &crate::window::Window) -> bool {
+        window.active
+            && !self.is_visual()
+            && self
+                .current_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.allows_event_passthrough())
+    }
+
     fn render_line_highlight_rows_in_window(
         &mut self,
         buffer: &mut RenderBuffer,
         window: &crate::window::Window,
         local_rows: &[usize],
     ) {
-        if self.is_visual() || self.current_dialog.is_some() || !window.active {
+        if !self.highlights_cursor_line(window) {
             return;
         }
         let Some(ref style) = self.theme.line_highlight_style else {
@@ -3284,7 +3295,7 @@ impl Editor {
         self.render_diagnostics_in_window(buffer, window)?;
 
         // Render current line highlight
-        if !self.is_visual() && self.current_dialog.is_none() && window.active {
+        if self.highlights_cursor_line(window) {
             if let Some(ref style) = self.theme.line_highlight_style {
                 let Some(bg) = style.bg else {
                     return Ok(());
@@ -3901,6 +3912,8 @@ impl Editor {
                     || segment.visual_offset + segment.visible_columns_before(line_width),
                     |projection| projection.width.saturating_sub(segment.projection_left),
                 );
+            let content_end = content_end
+                .max(gutter_width + 1 + self.markdown_alert_label_end(window, segment, &line));
             let indicator_x = content_end + 5; // Add some padding
 
             // Skip if diagnostic would be outside window
@@ -5022,6 +5035,27 @@ mod tests {
         editor.render_line_highlight_rows_in_window(&mut frame, &window, &[0]);
         assert_eq!(frame.cells[start + 7].style.bg, code_background);
         assert_eq!(frame.cells[start + 1].style.bg, line_background);
+    }
+
+    #[test]
+    fn a_list_of_suggestions_keeps_the_background_of_the_cursor_line() {
+        let mut editor =
+            rendering_test_editor(Buffer::new(Some("a.txt".to_string()), "co\n".to_string()));
+        editor.apply_theme("red.json").unwrap();
+        editor.mode = Mode::Insert;
+        let item = serde_json::from_value(serde_json::json!({ "label": "count" })).unwrap();
+        assert!(editor.show_completion_items(vec![item], editor.completion_snapshot()));
+        let window = editor.window_manager.active_window().unwrap().clone();
+        let end = window.inner_width() - 2;
+        let line_background = editor.theme.line_highlight_style.as_ref().unwrap().bg;
+
+        let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
+        editor.render(&mut frame).unwrap();
+        assert_eq!(frame.cells[end].style.bg, line_background);
+
+        let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
+        editor.render_line_highlight_rows_in_window(&mut frame, &window, &[0]);
+        assert_eq!(frame.cells[end].style.bg, line_background);
     }
 
     #[test]

@@ -708,10 +708,19 @@ impl Buffer {
             return Ok(None);
         };
         let disk_contents = Self::read_disk_contents(&backing_file.path)?;
-        Ok(Self::disk_change(
+        Ok(self.external_change_to(disk_contents.as_deref()))
+    }
+
+    /// How the file's current contents differ from what this buffer knows of it.
+    pub(crate) fn external_change_to(
+        &self,
+        disk_contents: Option<impl AsRef<[u8]>>,
+    ) -> Option<ExternalFileChange> {
+        let backing_file = self.backing_file.as_ref()?;
+        Self::disk_change(
             backing_file.contents.as_ref(),
-            disk_contents.as_deref(),
-        ))
+            disk_contents.as_ref().map(AsRef::as_ref),
+        )
     }
 
     fn disk_change(expected: Option<&Rope>, actual: Option<&[u8]>) -> Option<ExternalFileChange> {

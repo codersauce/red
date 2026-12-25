@@ -353,6 +353,56 @@ class JsonWorkbenchTest(unittest.TestCase):
         plugin.reply(content)
         plugin.expect_status(f"JSON: ready ({len(output.encode('utf-8'))} B)")
 
+    def complete_replaced_queries(
+        self, plugin, query, source, output, changes, started_output=None
+    ):
+        """Answers the runs that `changes` cause until the last one is ready.
+
+        A change cancels the running query once the plugin handles the event. Its reply
+        takes another way, so the replaced run may do more steps before that. Every run
+        has to keep the order of its steps, and the last one has to show `output`.
+        With `started_output`, a run whose query is already answered comes first.
+        """
+        steps = ["query", "source", "running", "content", "ready"]
+        runs = 0
+        shown = None
+        current = started_output
+        step = 1 if started_output is not None else len(steps)
+        while True:
+            try:
+                # Longer than the plugin waits for further changes.
+                timeout = 2 if step < len(steps) or runs == 0 else 0.5
+                request = plugin.receive(timeout=timeout)
+            except queue.Empty:
+                break
+            params = request["params"]
+            kind = {
+                ("red/DocumentSnapshot", "9"): "query",
+                ("red/DocumentSnapshot", "7"): "source",
+                ("red/StatuslineSet", "JSON: running"): "running",
+                ("red/TextPanelSetContent", None): "content",
+                (
+                    "red/StatuslineSet",
+                    f"JSON: ready ({len((current or output).encode('utf-8'))} B)",
+                ): "ready",
+            }.get(
+                (request["method"], params.get("document_id", params.get("text")))
+            )
+            if kind == "query":
+                runs += 1
+                self.assertLessEqual(runs, changes)
+                step, current = 0, output
+            self.assertLess(step, len(steps), request)
+            self.assertEqual(kind, steps[step], request)
+            step += 1
+            result = {"query": query, "source": source}.get(kind)
+            if kind == "content":
+                shown = params["blocks"][1]["text"]
+                self.assertEqual(shown, current)
+            plugin.reply(request, result)
+        self.assertGreaterEqual(runs, 1)
+        self.assertEqual((step, shown), (len(steps), output))
+
     def test_end_position_uses_red_unicode_scalar_coordinates(self):
         for text, expected in [
             ("", {"line": 0, "character": 0}),
@@ -999,12 +1049,13 @@ class JsonWorkbenchTest(unittest.TestCase):
                 {"document_id": "9", "event": "changed", "revision": "2"},
             )
             plugin.reply(stale, {"path": None, "revision": "1", "text": "."})
-            next_snapshot = plugin.expect_host_request("red/DocumentSnapshot")
-            if next_snapshot["params"] == {"document_id": "7"}:
-                plugin.reply(next_snapshot, source)
-                next_snapshot = plugin.expect_host_request("red/DocumentSnapshot")
-            self.complete_background_query(
-                plugin, query, source, "1\n2\n", query_snapshot=next_snapshot
+            self.complete_replaced_queries(
+                plugin,
+                query,
+                source,
+                "1\n2\n",
+                changes=1,
+                started_output='{"ok":true}\n',
             )
 
             plugin.send_notification(
@@ -1036,11 +1087,13 @@ class JsonWorkbenchTest(unittest.TestCase):
                 "revision": "6",
                 "text": '{"n":6}',
             }
-            self.complete_background_query(
-                plugin, latest_query, latest_source, latest_source["text"]
+            self.complete_replaced_queries(
+                plugin,
+                latest_query,
+                latest_source,
+                latest_source["text"],
+                changes=3,
             )
-            with self.assertRaises(queue.Empty):
-                plugin.receive(timeout=0.25)
 
     def test_live_cancel_and_document_close_reap_work(self):
         pid_file = Path(self.tempdir.name) / "live-slow.pid"

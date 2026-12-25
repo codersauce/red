@@ -1936,6 +1936,58 @@ fn known_top_level_field(field: &str) -> bool {
     )
 }
 
+/// Merges a plugin's settings over Red's defaults for that plugin, so that one setting of
+/// the user doesn't take away the others. Plugins can define any settings, so only those
+/// that have a default can be checked.
+fn apply_plugin_config_value(
+    base: &mut toml::Value,
+    value: toml::Value,
+    path: &[String],
+    contents: &str,
+    source: &ConfigDiagnosticSource,
+    diagnostics: &mut Vec<ConfigDiagnostic>,
+) {
+    let expected = match value_at_path(base, path) {
+        Some(default) if !same_toml_kind(default, &value) => default.type_str(),
+        None if path.len() == 1 && !value.is_table() => "table",
+        Some(toml::Value::Table(_)) => {
+            if let toml::Value::Table(table) = &value {
+                for (key, child) in sorted_table_entries(table) {
+                    let mut child_path = path.to_vec();
+                    child_path.push(key.to_string());
+                    apply_plugin_config_value(
+                        base,
+                        child.clone(),
+                        &child_path,
+                        contents,
+                        source,
+                        diagnostics,
+                    );
+                }
+            }
+            return;
+        }
+        _ => {
+            merge_at_path(base, path, value);
+            return;
+        }
+    };
+    diagnostics.push(diagnostic_for_path(
+        contents,
+        source.clone(),
+        "CFG102",
+        ConfigDiagnosticSeverity::Error,
+        path,
+        format!("expected a {expected}, found a {}", value.type_str()),
+        "kept the previous valid value".to_string(),
+    ));
+}
+
+fn same_toml_kind(left: &toml::Value, right: &toml::Value) -> bool {
+    let number = |value: &toml::Value| value.is_integer() || value.is_float();
+    left.same_type(right) || (number(left) && number(right))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_user_value(
     base: &mut toml::Value,
@@ -1969,11 +2021,7 @@ fn apply_user_value(
     }
 
     if path.first().is_some_and(|part| part == "plugin_config") {
-        let mut candidate = base.clone();
-        merge_at_path(&mut candidate, path, value);
-        if deserialize_config(candidate.clone()).is_ok() {
-            *base = candidate;
-        }
+        apply_plugin_config_value(base, value, path, contents, source, diagnostics);
         return;
     }
 
@@ -2107,7 +2155,7 @@ fn known_schema_path(path: &[String]) -> bool {
             *field,
             "enabled" | "command" | "args" | "debounce_ms" | "max_file_bytes" | "excluded_patterns"
         ),
-        ["picker", field] => matches!(*field, "input_position" | "tree_guides"),
+        ["picker", field] => matches!(*field, "input_position" | "tree_guides" | "icons"),
         ["picker", "icons", field] => matches!(*field, "style" | "color"),
         ["statusline", field] => matches!(*field, "left" | "right" | "icons"),
         ["statusline", "icons", field] => matches!(*field, "style" | "color"),
@@ -2760,13 +2808,70 @@ fn update_statusline_config_contents(
 ) -> anyhow::Result<String> {
     let mut document = parse_config_for_update(contents)?;
     let mut layout = toml_edit::ser::to_document(statusline)?;
-    // Keep the editable [statusline.icons] subsection in the saved file.
+    // Comments belong to the table's header and keys, so change only the values.
+    if let Some(table) = document
+        .get_mut("statusline")
+        .and_then(toml_edit::Item::as_inline_table_mut)
+    {
+        for (key, item) in std::mem::take(layout.as_table_mut()) {
+            if let Ok(value) = item.into_value() {
+                table.insert(&key, value);
+            }
+        }
+        return Ok(document.to_string());
+    }
+    if let Some(table) = document
+        .get_mut("statusline")
+        .and_then(toml_edit::Item::as_table_mut)
+    {
+        if !table.is_dotted() && !table.contains_key("icons") {
+            // Keep the editable [statusline.icons] subsection in the saved file.
+            table["icons"] = toml_edit::table();
+        }
+        table.set_implicit(false);
+        for (key, item) in std::mem::take(layout.as_table_mut()) {
+            set_toml_value(table, &key, item);
+        }
+        return Ok(document.to_string());
+    }
     let icons = std::mem::take(&mut layout["icons"])
         .into_table()
         .map_err(|_| anyhow::anyhow!("invalid statusline icons"))?;
     layout["icons"] = toml_edit::Item::Table(icons);
+    // A new key too, since the old one can have a comment that a table header can't hold.
+    document.remove("statusline");
     document["statusline"] = layout.into_item();
     Ok(document.to_string())
+}
+
+/// Sets a value and keeps the comments around the one that it replaces.
+fn set_toml_value(table: &mut toml_edit::Table, key: &str, item: toml_edit::Item) {
+    let item = match (table.get_mut(key), item) {
+        (Some(toml_edit::Item::Table(old)), toml_edit::Item::Table(new)) => {
+            for (key, item) in new {
+                set_toml_value(old, &key, item);
+            }
+            return;
+        }
+        (Some(toml_edit::Item::Table(old)), toml_edit::Item::Value(new))
+            if new.is_inline_table() =>
+        {
+            let toml_edit::Value::InlineTable(new) = new else {
+                unreachable!("checked above");
+            };
+            for (key, value) in new {
+                set_toml_value(old, &key, toml_edit::Item::Value(value));
+            }
+            return;
+        }
+        (Some(toml_edit::Item::Value(old)), toml_edit::Item::Value(mut new)) => {
+            *new.decor_mut() = old.decor().clone();
+            *old = new;
+            return;
+        }
+        (_, item) => item,
+    };
+    table.insert(key, item);
 }
 
 /// Update a user settings file while holding Red's lock on the resolved target.
@@ -3561,6 +3666,52 @@ color = false
         assert_eq!(value["statusline"]["icons"]["color"].as_bool(), Some(true));
         assert_eq!(updated.matches("[statusline]").count(), 1);
         assert!(updated.contains("[statusline.icons]"));
+    }
+
+    #[test]
+    fn update_statusline_config_keeps_comments_in_every_spelling() {
+        let new = StatuslineConfig {
+            left: vec![StatuslineSection::Mode],
+            right: vec![StatuslineSection::Position],
+            icons: PickerIconsConfig {
+                style: PickerIconStyle::Unicode,
+                color: true,
+            },
+        };
+        for contents in [
+            r#"# top of the file
+
+# about the status line
+[statusline] # header
+# about left
+left = ["filename"] # short
+right = ["position"]
+
+# about icons
+[statusline.icons]
+# about style
+style = "ascii" # plain
+color = false # no color
+
+# about keys
+[keys.normal]
+"x" = "DeleteChar"
+"#,
+            "[statusline]\n# about left\nleft = [] # short\nicons = { style = \"ascii\" } # icons\n",
+            "# only icons\n[statusline.icons]\nstyle = \"ascii\" # plain\n",
+            "# inline\nstatusline = { left = [] } # after\ntheme = \"mocha.json\"\n",
+            "statusline = 3\n",
+            "# dotted\nstatusline.left = [] # after\ntheme = \"mocha.json\"\n",
+        ] {
+            let updated = update_statusline_config_contents(contents, &new).unwrap();
+            let config: Config = Config::load_user_toml(&updated, Path::new("config.toml"), &[])
+                .unwrap()
+                .config;
+            assert_eq!(config.statusline, new, "{updated}");
+            for comment in contents.lines().filter_map(|line| line.split_once('#')) {
+                assert!(updated.contains(comment.1), "{comment:?} in:\n{updated}");
+            }
+        }
     }
 
     #[test]
@@ -5163,6 +5314,134 @@ inherit_env = ["PROJECT_SEARCH_TOKEN"]
                 inherit_env: vec!["PROJECT_SEARCH_TOKEN".to_string()],
             })
         );
+    }
+
+    #[test]
+    fn plugin_settings_of_the_user_keep_the_other_defaults() {
+        let load =
+            |contents| Config::load_user_toml(contents, Path::new("config.toml"), &[]).unwrap();
+        let default = load("").config.plugin_config;
+
+        let loaded = load("[plugin_config.mine]\nanswer = 42\n");
+        assert!(loaded.diagnostics.is_empty());
+        assert_eq!(loaded.config.plugin_config["mine"]["answer"], json!(42));
+        for (plugin, settings) in &default {
+            assert_eq!(&loaded.config.plugin_config[plugin], settings);
+        }
+
+        let loaded = load("[plugin_config.git.signs]\nadd = \"A\"\n");
+        let git = &loaded.config.plugin_config["git"];
+        assert_eq!(git["signs"]["add"], json!("A"));
+        assert_eq!(git["signs"]["change"], default["git"]["signs"]["change"]);
+        assert_eq!(git["signs_staged"], default["git"]["signs_staged"]);
+
+        for contents in [
+            "plugin_config = 3",
+            "[plugin_config]\nlsp_symbols = 3",
+            "[plugin_config.lsp_symbols]\nicons = false",
+            "[plugin_config.lsp_symbols.icons]\nenabled = \"yes\"",
+        ] {
+            let loaded = load(contents);
+            assert_eq!(loaded.diagnostics.len(), 1, "{contents}");
+            assert_eq!(loaded.diagnostics[0].code, "CFG102", "{contents}");
+            assert_eq!(loaded.config.plugin_config, default, "{contents}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_kind_of_value_is_always_reported() {
+        let fields = [
+            "keys",
+            "theme",
+            "appearance",
+            "cursor",
+            "revide",
+            "plugins",
+            "disabled_plugins",
+            "plugin_permissions",
+            "plugin_config",
+            "log_file",
+            "mouse_scroll_lines",
+            "scrolloff",
+            "wrap",
+            "markdown_tables",
+            "markdown_conceal",
+            "markdown_extended_marks",
+            "markdown_mermaid",
+            "markdown_frontmatter",
+            "markdown_math",
+            "markdown_images",
+            "markdown_image_max_height",
+            "markdown_link_split_focus",
+            "wrap_window_navigation",
+            "relative_line_numbers",
+            "breakindent",
+            "tabstop",
+            "shiftwidth",
+            "softtabstop",
+            "expandtab",
+            "smarttab",
+            "shiftround",
+            "copyindent",
+            "preserveindent",
+            "vartabstop",
+            "varsofttabstop",
+            "sidescroll",
+            "sidescrolloff",
+            "splash",
+            "show_whats_new",
+            "fetch_release_notes",
+            "updates",
+            "persist_inline_history",
+            "search",
+            "completion",
+            "signature_help",
+            "copilot",
+            "picker",
+            "statusline",
+            "key_hints",
+            "clipboard",
+            "lsp",
+            "formatting",
+            "filetypes",
+            "languages",
+            "commenting",
+            "matchit",
+            "editing_model",
+            "disable_ai",
+            "agent",
+            "diagnostics",
+            "show_diagnostics",
+            "window_borders_ascii",
+        ];
+        let silent = fields
+            .into_iter()
+            .filter(|field| {
+                assert!(known_top_level_field(field));
+                ["3.5", "\"no such value\"", "[[1]]", "true"]
+                    .iter()
+                    .all(|value| {
+                        Config::load_user_toml(
+                            &format!("{field} = {value}"),
+                            Path::new("config.toml"),
+                            &[],
+                        )
+                        .unwrap()
+                        .diagnostics
+                        .is_empty()
+                    })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(silent, [] as [&str; 0]);
+    }
+
+    #[test]
+    fn picker_icons_are_a_known_setting() {
+        let contents = "[picker.icons]\nstyle = \"ascii\"\ncolor = false\n";
+        let loaded = Config::load_user_toml(contents, Path::new("config.toml"), &[]).unwrap();
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        assert_eq!(loaded.config.picker.icons.style, PickerIconStyle::Ascii);
+        assert!(!loaded.config.picker.icons.color);
     }
 
     #[test]

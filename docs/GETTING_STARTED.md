@@ -704,6 +704,8 @@ disabled_plugins = ["barbecue"]
 enabled = false
 ```
 
+Settings that you leave out keep their defaults.
+
 Plugins that spawn processes need an explicit allowlist. For example, the Git
 plugin uses:
 
