@@ -224,7 +224,18 @@ fn holds_text(folder: &Path, text: &str) -> bool {
 
 #[test]
 fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
-    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+    use Signal::{SIGHUP, SIGINT, SIGTERM};
+    // More than one at once is still one request. When a window closes, the system and the
+    // shell send a hangup each.
+    for signals in [
+        &[SIGTERM][..],
+        &[SIGHUP],
+        &[SIGINT],
+        &[SIGHUP; 4],
+        &[SIGTERM; 4],
+        &[SIGHUP, SIGTERM],
+    ] {
+        let signal = signals[0];
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
@@ -237,16 +248,20 @@ fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
         terminal.keys(":w ready.txt\r");
         terminal.wait_for("handled keys", |_| ready.exists());
 
-        kill(Pid::from_raw(terminal.red.id() as i32), signal).unwrap();
+        for signal in signals {
+            kill(Pid::from_raw(terminal.red.id() as i32), *signal).unwrap();
+            // The system merges those that the editor has not seen yet.
+            std::thread::sleep(Duration::from_millis(5));
+        }
 
         assert_eq!(terminal.end().signal(), Some(signal as i32));
-        assert!(!terminal.is_raw(), "{signal}: raw mode is still on");
+        assert!(!terminal.is_raw(), "{signals:?}: raw mode is still on");
         for sequence in ["\x1b[?1049l", "\x1b[?25h", "\x1b[?1000l", "\x1b[?2004l"] {
-            terminal.wait_for(&format!("{sequence:?} after {signal}"), |terminal| {
+            terminal.wait_for(&format!("{sequence:?} after {signals:?}"), |terminal| {
                 terminal.wrote(sequence)
             });
         }
-        assert!(holds_text(home.path(), "unsaved one"), "{signal}");
+        assert!(holds_text(home.path(), "unsaved one"), "{signals:?}");
     }
 }
 
@@ -298,8 +313,14 @@ fn keys_and_a_paste_during_the_questions_arrive() {
 #[test]
 fn a_signal_ends_the_editor_when_the_terminal_takes_no_output() {
     // The editor may take five seconds to end by itself, and one to give the terminal back.
-    // A second signal ends the first wait.
-    for (signals, limit) in [(1, 12), (2, 5)] {
+    // A second signal ends the first wait, unless it is a hangup.
+    use Signal::{SIGHUP, SIGTERM};
+    for (signals, end, seconds) in [
+        (&[SIGTERM][..], SIGTERM, 5..12),
+        (&[SIGTERM, SIGTERM], SIGTERM, 0..5),
+        (&[SIGHUP, SIGTERM], SIGTERM, 0..5),
+        (&[SIGHUP, SIGHUP], SIGHUP, 5..12),
+    ] {
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), "some text\n".repeat(300)).unwrap();
@@ -311,18 +332,19 @@ fn a_signal_ends_the_editor_when_the_terminal_takes_no_output() {
         terminal.fill();
         terminal.keys("\x06");
         let start = Instant::now();
-        for _ in 0..signals {
+        for signal in signals {
             assert!(
                 terminal.red.try_wait().unwrap().is_none(),
                 "the terminal still takes output"
             );
-            kill(Pid::from_raw(terminal.red.id() as i32), Signal::SIGTERM).unwrap();
-            std::thread::sleep(Duration::from_millis(500));
+            kill(Pid::from_raw(terminal.red.id() as i32), *signal).unwrap();
+            // Long enough to be a request of its own.
+            std::thread::sleep(Duration::from_secs(1));
         }
 
-        assert_eq!(terminal.end().signal(), Some(Signal::SIGTERM as i32));
+        assert_eq!(terminal.end().signal(), Some(end as i32));
         let time = start.elapsed();
-        assert!(time < Duration::from_secs(limit), "{signals}: {time:?}");
+        assert!(seconds.contains(&time.as_secs()), "{signals:?}: {time:?}");
         assert!(!terminal.is_raw(), "raw mode is still on");
         drop(stopped);
     }
