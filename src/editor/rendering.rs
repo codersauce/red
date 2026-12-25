@@ -1396,6 +1396,14 @@ impl Editor {
         buffer.diff(previous)
     }
 
+    /// Sends the cells that differ from the last frame and remembers them.
+    pub(super) fn flush_frame(&mut self, buffer: &RenderBuffer) -> anyhow::Result<()> {
+        let changes = self.render_buffer_changes(buffer);
+        self.render_diff(&changes)?;
+        self.commit_render_buffer_changes(&changes);
+        Ok(())
+    }
+
     fn commit_render_buffer_changes(&mut self, changes: &[Change<'_>]) {
         if !self.terminal_output_enabled {
             self.last_detached_changed_rows.clear();
@@ -1557,9 +1565,7 @@ impl Editor {
         self.commit_images(buffer);
         // Flush changes to terminal
         let diff_span = crate::perf::PerfSpan::start("render:diff+flush");
-        let changes = self.render_buffer_changes(buffer);
-        self.render_diff(&changes)?;
-        self.commit_render_buffer_changes(&changes);
+        self.present_frame(buffer)?;
         drop(diff_span);
         self.last_rendered_window = self.window_manager.active_stable_window_id();
         self.render_generation = self.render_generation.wrapping_add(1);
@@ -1669,6 +1675,7 @@ impl Editor {
                     > 0);
         self.previous_render_buffer.is_some()
             && self.learn_session.is_none()
+            && !self.blood_is_moving()
             && !self.force_full_redraw
             && self.last_rendered_window == self.window_manager.active_stable_window_id()
             && self.current_dialog.as_ref().is_none_or(|dialog| {
@@ -1719,9 +1726,7 @@ impl Editor {
         self.last_rendered_cursor_position = cursor_position;
 
         self.commit_images(buffer);
-        let changes = self.render_buffer_changes(buffer);
-        self.render_diff(&changes)?;
-        self.commit_render_buffer_changes(&changes);
+        self.present_frame(buffer)?;
         self.last_rendered_window = self.window_manager.active_stable_window_id();
         self.render_generation = self.render_generation.wrapping_add(1);
 

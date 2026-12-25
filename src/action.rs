@@ -464,6 +464,8 @@ pub enum Action {
     ToggleMarkdownFrontmatter,
     /// Shows or hides rendered LaTeX math in the current window.
     ToggleMarkdownMath,
+    /// Spills blood over the page and wears the Blood theme until it is used again.
+    ToggleBloodMode,
     SetRelativeLineNumbers(bool),
 
     DeletePreviousChar,

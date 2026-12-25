@@ -789,6 +789,15 @@ silent or the chosen theme cannot be loaded. The appearance report protocol
 is available through Red's Unix terminal input path. Delivery through a
 multiplexer or remote connection depends on the terminal and that connection.
 
+### Blood mode
+
+Type `:blood` to spill blood over the page and switch to the bundled Blood
+theme. Type it again to send the blood back into the cursor and return to your
+theme. You can keep working while it moves. Your saved theme does not change.
+
+With `reduced_motion = true` under `[agent]`, and in Revide and detached
+sessions, only the theme changes.
+
 ## Plugins and themes
 
 Bundled plugins are enabled by default. Disable or configure them by ID:
