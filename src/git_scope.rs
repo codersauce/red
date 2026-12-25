@@ -41,14 +41,15 @@ pub(crate) fn limit(directory: &Path, args: Vec<OsString>) -> anyhow::Result<Vec
     let Some(subcommand) = subcommand(&args).filter(|_| APPLIES) else {
         return Ok(args);
     };
-    let folders = known_folders(directory);
-    if let Err(error) = &folders {
-        crate::log_warn!(
-            "Git shows no new files in {}, because Red can't tell which folders to leave out: {error}",
-            directory.display()
-        );
+    let limited = known_folders(directory)
+        .map_err(|error| {
+            anyhow::anyhow!("Red can't tell which folders Git has to leave out: {error}")
+        })
+        .and_then(|folders| limit_to(&folders, subcommand, args));
+    if let Err(error) = &limited {
+        crate::log_warn!("Git doesn't run in {}: {error}", directory.display());
     }
-    limit_to(folders, subcommand, args)
+    limited
 }
 
 /// [`limit`] without holding up the caller's thread.
@@ -72,7 +73,8 @@ enum Subcommand {
     Commit,
 }
 
-fn subcommand(args: &[OsString]) -> Option<Subcommand> {
+/// The subcommand of Git, and what comes after it.
+fn arguments(args: &[OsString]) -> (Option<&OsString>, &[OsString]) {
     let mut rest = args;
     while let [option, _, after @ ..] = rest {
         if option != "-c" {
@@ -80,12 +82,17 @@ fn subcommand(args: &[OsString]) -> Option<Subcommand> {
         }
         rest = after;
     }
-    let (name, options) = rest.split_first()?;
+    rest.split_first()
+        .map_or((None, rest), |(name, options)| (Some(name), options))
+}
+
+fn subcommand(args: &[OsString]) -> Option<Subcommand> {
+    let (name, options) = arguments(args);
     let has = |names: &[&str]| {
         let mut options = options.iter().take_while(|option| *option != "--");
         options.any(|option| names.iter().any(|name| option == name))
     };
-    match name.to_str()? {
+    match name?.to_str()? {
         "status" => Some(Subcommand::Status),
         "diff" if !has(&["--cached", "--staged", "--no-index"]) => Some(Subcommand::Diff),
         "stash" if has(&["-u", "--include-untracked", "-a", "--all"]) => {
@@ -100,52 +107,48 @@ fn subcommand(args: &[OsString]) -> Option<Subcommand> {
 }
 
 fn limit_to(
-    folders: io::Result<Vec<Folder>>,
+    folders: &[Folder],
     subcommand: Subcommand,
     mut args: Vec<OsString>,
 ) -> anyhow::Result<Vec<OsString>> {
-    let named = folders.ok().filter(|folders| {
-        let length = |folder: &Folder| folder.path.as_os_str().len() + 32;
-        folders.iter().map(length).sum::<usize>() <= MAX_NAMES
-    });
-    if named.as_ref().is_some_and(Vec::is_empty) {
+    if folders.is_empty() {
         return Ok(args);
     }
-    if subcommand == Subcommand::Commit {
-        args.splice(0..0, ["-c", "commit.status=false"].map(OsString::from));
-        return Ok(args);
-    }
-    if subcommand == Subcommand::StashBack {
-        let action = args.iter().position(|arg| arg == "pop" || arg == "apply");
-        args.insert(
-            action.map_or(args.len(), |action| action + 1),
-            "--quiet".into(),
-        );
-        return Ok(args);
-    }
-    if subcommand == Subcommand::StashUntracked {
-        // Git saves the stash, and then stops at the name of an ignored folder.
-        anyhow::ensure!(
-            named.iter().flatten().all(|folder| !folder.ignored) && named.is_some(),
-            "Git can't stash untracked files here, because a folder of this project \
+    match subcommand {
+        Subcommand::Commit => {
+            args.splice(0..0, ["-c", "commit.status=false"].map(OsString::from));
+            return Ok(args);
+        }
+        Subcommand::StashBack => {
+            let action = args.iter().position(|arg| arg == "pop" || arg == "apply");
+            args.insert(
+                action.map_or(args.len(), |action| action + 1),
+                "--quiet".into(),
+            );
+            return Ok(args);
+        }
+        // Git saves the stash, and then stops at the name of an ignored folder, or if
+        // the call names files itself.
+        Subcommand::StashUntracked => anyhow::ensure!(
+            stashes_everything(&args) && folders.iter().all(|folder| !folder.ignored),
+            "Git can't stash these untracked files, because a folder of this project \
              has its repository in another place"
-        );
+        ),
+        Subcommand::Status | Subcommand::Diff => {}
     }
-    let end = args.iter().position(|arg| arg == "--");
-    let options = end.unwrap_or(args.len());
-    let Some(folders) = named else {
-        let untracked = (subcommand == Subcommand::Status).then_some("--untracked-files=no");
-        let fewer = untracked.into_iter().chain(["--ignore-submodules=all"]);
-        args.splice(options..options, fewer.map(OsString::from));
-        remove_ignored(&mut args);
-        return Ok(args);
-    };
-    if end.is_none() {
+    let length = |folder: &Folder| folder.path.as_os_str().len() + 32;
+    anyhow::ensure!(
+        folders.iter().map(length).sum::<usize>() <= MAX_NAMES,
+        "too many folders of this project have their repository in another place"
+    );
+    // Git takes the first word after `diff` for a revision or a file, and after `--` only
+    // for a file. So there is none if the call has words without it.
+    let is_word = |arg: &OsString| !arg.as_encoded_bytes().starts_with(b"-");
+    let has_words = arguments(&args).1.iter().any(is_word);
+    if !args.iter().any(|arg| arg == "--") && !(subcommand == Subcommand::Diff && has_words) {
         args.push("--".into());
     }
-    if end.is_none_or(|end| end + 1 == args.len()) {
-        args.push(":(top)".into());
-    }
+    // Without other names, Git leaves these out of the whole project.
     for folder in folders {
         let mut name = OsString::from(":(top,exclude,literal)");
         name.push(git_name(&folder.path));
@@ -153,6 +156,22 @@ fn limit_to(
     }
     remove_ignored(&mut args);
     Ok(args)
+}
+
+/// Whether a stash has only options that name no files.
+fn stashes_everything(args: &[OsString]) -> bool {
+    let mut options = arguments(args).1.iter();
+    while let Some(option) = options.next() {
+        match option.to_str() {
+            Some("push" | "-u" | "--include-untracked" | "-q" | "--quiet") => {}
+            Some("-k" | "--keep-index") => {}
+            Some("-m" | "--message") => {
+                options.next();
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// For ignored files, Git looks into an ignored folder even if it is left out.
@@ -656,7 +675,7 @@ mod project_tests {
             let mut names = args.split_off(STATUS.len());
             names.sort();
             let left_out = folders.map(|folder| format!(":(top,exclude,literal){folder}").into());
-            let mut expected: Vec<OsString> = vec!["--".into(), ":(top)".into()];
+            let mut expected: Vec<OsString> = vec!["--".into()];
             expected.extend(left_out);
             expected.sort();
             assert_eq!(names, expected);
@@ -693,8 +712,8 @@ mod project_tests {
         let error = known_folders(&root).unwrap_err().to_string();
         assert!(error.starts_with("git ls-files: "), "{error}");
         assert!(error.contains("index"), "{error}");
-        let args = limit(&root, STATUS.map(OsString::from).to_vec()).unwrap();
-        assert!(args.contains(&"--untracked-files=no".into()));
+        let error = limit(&root, STATUS.map(OsString::from).to_vec()).unwrap_err();
+        assert!(error.to_string().contains("git ls-files: "), "{error}");
 
         fs::write(root.join(".git/HEAD"), "no branch").unwrap();
         let error = known_folders(&root).unwrap_err().to_string();
@@ -980,12 +999,12 @@ pub(crate) mod tests {
         place.write("ignored/a/file", "");
         assert_eq!(place.limit(FOR_THE_TREE), FOR_THE_TREE);
         place.lead_elsewhere("a/b/one");
-        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 2);
+        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 1);
         // Now Git goes into the folder that it has ignored.
         place.lead_elsewhere("ignored/a/two");
-        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 2);
+        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 1);
         place.write(".gitignore", "other/\n");
-        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 3);
+        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 2);
         fs::remove_file(place.root().join("a/b/one/.git")).unwrap();
         fs::remove_file(place.root().join("ignored/a/two/.git")).unwrap();
         assert_eq!(place.limit(FOR_THE_TREE), FOR_THE_TREE);
@@ -993,7 +1012,7 @@ pub(crate) mod tests {
         place.write(".gitignore", "ignored/\n");
         assert_eq!(place.limit(FOR_THE_TREE), FOR_THE_TREE);
         place.lead_elsewhere("ignored");
-        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 2);
+        assert_eq!(place.limit(FOR_THE_TREE).len(), FOR_THE_TREE.len() + 1);
         assert!(!place.was_read());
     }
 
@@ -1021,7 +1040,7 @@ pub(crate) mod tests {
         place.lead_elsewhere("ignored");
         let args = args.iter().map(OsString::from).collect();
         let message = limit(&place.root(), args).unwrap_err().to_string();
-        assert!(message.starts_with("Git can't stash untracked files here"));
+        assert!(message.starts_with("Git can't stash these untracked files"));
         assert!(!place.was_read());
     }
 
@@ -1054,20 +1073,82 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn git_shows_no_new_files_if_it_can_not_be_told_what_to_leave_out() {
+    fn a_call_keeps_the_files_and_revisions_that_it_names() {
+        let place = Place::new();
+        for name in ["a", "b", "folder/a", ":(top,exclude,literal)one"] {
+            place.write(name, "one\n");
+        }
+        place.git(&["--literal-pathspecs", "add", "."]);
+        place.commit();
+        for name in ["a", "b", "folder/a"] {
+            place.write(name, "two\n");
+        }
+        place.write("folder/new", "");
+        place.write("new", "");
+        place.write("order", "b\na\n");
+        let calls: &[&[&str]] = &[
+            &["diff", "--name-only"],
+            &["diff", "--name-only", "a"],
+            &["diff", "--name-only", "HEAD"],
+            &["diff", "--name-only", "HEAD", "a"],
+            &["diff", "--name-only", "HEAD~1", "HEAD"],
+            &["diff", "--name-only", "HEAD~1..HEAD", "--", "b"],
+            &["diff", "--name-only", "-O", "order"],
+            &["diff", "--name-only", "-O", "order", "a", "b"],
+            &["diff", "--name-only", "-G", "two", "HEAD", "folder"],
+            &["diff", "--name-only", "HEAD", "--"],
+            &["status", "--short"],
+            &["status", "--short", "a"],
+            &["status", "--short", "folder"],
+            &["status", "--short", "a", "new"],
+            &["status", "--short", "--", "a"],
+        ];
+        let show = |args: Vec<OsString>| {
+            let output = place.run(args.clone());
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let before = calls
+            .iter()
+            .map(|call| place.limited(call))
+            .collect::<Vec<_>>();
+        assert_eq!(before[1], "a\n");
+        for folder in ["one", "folder/one"] {
+            place.lead_elsewhere(folder);
+        }
+        for (call, before) in calls.iter().zip(before) {
+            let args = place.limit(call);
+            assert!(args.len() > call.len(), "{call:?}");
+            assert_eq!(show(args), before, "{call:?}");
+        }
+        assert!(!place.was_read());
+    }
+
+    #[test]
+    fn git_does_not_run_if_it_can_not_be_told_what_to_leave_out() {
         let folder = Folder {
             path: "a".repeat(100).into(),
             ignored: false,
         };
-        for folders in [Ok(vec![folder; 200]), Err(io::Error::other("no list"))] {
-            let args = FOR_THE_TREE.iter().map(OsString::from).collect();
-            let args = limit_to(folders, Subcommand::Status, args).unwrap();
-            let place = Place::new();
-            place.write("tracked", "two\n");
-            place.lead_elsewhere("one");
-            let shown = String::from_utf8(place.run(args).stdout).unwrap();
-            assert_eq!(shown, " M tracked\0");
-            assert!(!place.was_read());
+        let limit = |args: &[&str], count| {
+            let args: Vec<_> = args.iter().map(OsString::from).collect();
+            limit_to(
+                &vec![folder.clone(); count],
+                subcommand(&args).unwrap(),
+                args,
+            )
+        };
+        assert!(limit(FOR_THE_TREE, 100).is_ok());
+        assert!(limit(FOR_THE_TREE, 200).is_err());
+        assert!(limit(&["stash", "-u"], 1).is_ok());
+        assert!(limit(&["stash", "push", "-u", "-m", "a"], 1).is_ok());
+        for args in [
+            &["stash", "push", "-u", "a"][..],
+            &["stash", "push", "-u", "--", "a"],
+            &["stash", "save", "-u", "a"],
+            &["stash", "push", "--all"],
+        ] {
+            assert!(limit(args, 1).is_err(), "{args:?}");
         }
     }
 }
