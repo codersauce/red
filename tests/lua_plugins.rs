@@ -4,13 +4,15 @@ use serde_json::Value;
 use std::{
     fs,
     path::Path,
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
 };
 
+fn binary() -> std::ffi::OsString {
+    std::env::var_os("CARGO_BIN_EXE_red").unwrap_or_else(|| env!("CARGO_BIN_EXE_red").into())
+}
 fn red(dir: &Path, args: &[&str]) -> Output {
-    let binary =
-        std::env::var_os("CARGO_BIN_EXE_red").unwrap_or_else(|| env!("CARGO_BIN_EXE_red").into());
-    Command::new(binary)
+    Command::new(binary())
         .current_dir(dir)
         .env("XDG_CONFIG_HOME", dir.join("config"))
         .env_remove("RED_RUNTIME")
@@ -134,9 +136,7 @@ fn skill_setup_adds_claude_code_launchers_when_claude_code_is_set_up() {
     let home = dir.join("home");
     fs::create_dir_all(&home).unwrap();
     let setup = |claude_config: Option<&Path>| {
-        let binary = std::env::var_os("CARGO_BIN_EXE_red")
-            .unwrap_or_else(|| env!("CARGO_BIN_EXE_red").into());
-        let mut command = Command::new(binary);
+        let mut command = Command::new(binary());
         command
             .current_dir(dir)
             .env("HOME", &home)
@@ -186,4 +186,90 @@ fn every_bundled_plugin_has_an_executable_example() {
         let result = data(tmp.path(), &["test", &target, "--json"]);
         assert!(result["passed"].as_u64().unwrap() > 0);
     }
+}
+
+/// Far longer than a worker with a limit of one second needs.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// Writes the job of checking a plugin that never finishes loading.
+fn endless_job(dir: &Path) -> std::path::PathBuf {
+    ok(dir, &["new", "endless"]);
+    // One call that runs almost forever, so that the instruction limit never sees it.
+    fs::write(
+        dir.join("endless/init.lua"),
+        "table.move({}, 1, math.maxinteger - 1, 2)\n",
+    )
+    .unwrap();
+    let job = dir.join("job.json");
+    let input = serde_json::json!({"path": dir.join("endless"), "job": {"op": "check"}});
+    fs::write(&job, input.to_string()).unwrap();
+    job
+}
+
+#[test]
+fn a_stuck_worker_ends_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut worker = Command::new(binary())
+        .args(["plugin", "__worker"])
+        .arg(endless_job(tmp.path()))
+        .env("RED_PLUGIN_WORKER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = worker.try_wait().unwrap() {
+            break Some(status);
+        }
+        if started.elapsed() > PATIENCE {
+            worker.kill().unwrap();
+            worker.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let status = status.expect("the worker ran on");
+    assert_eq!(status.code(), Some(124));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stuck_worker_goes_away_after_its_parent_was_killed() {
+    use nix::{
+        sys::signal::{kill, Signal},
+        unistd::Pid,
+    };
+    use std::io::{BufRead as _, BufReader, Read as _};
+
+    let tmp = tempfile::tempdir().unwrap();
+    // The shell stands in for red. It starts the worker, says its number and waits.
+    let mut parent = Command::new("/bin/sh")
+        .args(["-c", r#""$0" plugin __worker "$1" 2>&1 & echo $!; wait"#])
+        .arg(binary())
+        .arg(endless_job(tmp.path()))
+        .env("RED_PLUGIN_WORKER", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(parent.stdout.take().unwrap());
+    let mut number = String::new();
+    output.read_line(&mut number).unwrap();
+    let worker = Pid::from_raw(number.trim().parse().unwrap());
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+
+    // The worker holds the only other end of this pipe, so its end closes it.
+    let (send, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        let _ = send.send(rest);
+    });
+    let rest = ended.recv_timeout(PATIENCE).unwrap_or_else(|_| {
+        let _ = kill(worker, Signal::SIGKILL);
+        panic!("the worker ran on without its parent")
+    });
+    assert_eq!(rest, "", "the worker was not stuck");
 }
