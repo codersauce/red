@@ -253,7 +253,11 @@ impl ImageFrame {
             staged.rows = staged.rows.saturating_add(1);
             return;
         }
-        let (width, height) = raster::graphics_pixel_size(image, row.cols, row.rows, cell);
+        let (width, height) = if protocol == GraphicsProtocol::Sixel {
+            raster::sixel_pixel_size(row.cols, row.rows, cell)
+        } else {
+            raster::graphics_pixel_size(image, row.cols, row.rows, cell)
+        };
         self.staged.push(StagedImage {
             slot: row.slot,
             x,
