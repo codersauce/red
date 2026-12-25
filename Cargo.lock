@@ -5880,6 +5880,7 @@ dependencies = [
  "lazy_static",
  "libc",
  "libloading",
+ "libm",
  "memchr",
  "merman",
  "minisign-verify",

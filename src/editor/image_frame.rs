@@ -110,6 +110,8 @@ struct Raster {
     width: u32,
     height: u32,
     protocol: GraphicsProtocol,
+    /// Columns and rows of an image that text cells show.
+    in_text: Option<(u16, u16)>,
 }
 
 impl Raster {
@@ -167,9 +169,19 @@ struct PendingDraw {
     placement: Placement,
 }
 
+/// Whether the terminal has the pixels of an image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pixels {
+    Missing,
+    /// They were sent, but maybe tmux dropped them.
+    Uncertain,
+    Sent,
+}
+
 /// Pixels that a Kitty terminal holds.
 struct Resident {
     id: u32,
+    pixels: Pixels,
     last_used: u64,
 }
 
@@ -237,6 +249,7 @@ impl ImageFrame {
         protocol: GraphicsProtocol,
         cell: CellPixels,
         overlays_below: usize,
+        in_text: bool,
     ) {
         let (Ok(x), Ok(y)) = (u16::try_from(row.x), u16::try_from(row.y)) else {
             return;
@@ -272,10 +285,44 @@ impl ImageFrame {
                 width,
                 height,
                 protocol,
+                in_text: in_text.then_some((row.cols, row.rows)),
             },
             cells: None,
             overlays_below,
         });
+    }
+
+    /// Writes the text cells that show one row of an image.
+    fn paint_in_text(&mut self, buffer: &mut RenderBuffer, row: ImageRow, max_cols: usize) {
+        let Some(image) = self.staged.iter().find(|image| image.slot == row.slot) else {
+            return;
+        };
+        let id = image_id(&mut self.resident, &mut self.next_id, image.raster);
+        let cols = usize::from(row.cols)
+            .min(max_cols)
+            .min(buffer.width.saturating_sub(row.x));
+        for col in 0..cols {
+            let (x, y) = (row.x + col, row.y);
+            // There are marks for 297 columns, and none fit into the last one.
+            let marked = (x + 1 < buffer.width)
+                .then(|| encode::placeholder(row.index, col as u16))
+                .flatten();
+            let text = match (marked, col) {
+                (Some(text), _) => text,
+                // Nothing to its left to continue, so this column stays empty.
+                (None, 0) => return,
+                (None, _) => encode::NEXT_PLACEHOLDER.to_string(),
+            };
+            let Some(cell) = buffer.cells.get(y * buffer.width + x) else {
+                return;
+            };
+            let style = crate::theme::Style {
+                fg: Some(encode::placeholder_color(id)),
+                bg: cell.style.bg,
+                ..crate::theme::Style::default()
+            };
+            buffer.set_text(x, y, &text, &style);
+        }
     }
 
     /// Remembers the cells below finished images, before overlays paint.
@@ -295,6 +342,9 @@ impl ImageFrame {
         }
         self.pending.clear();
         for (staged, image) in self.staged.iter().enumerate() {
+            if image.raster.in_text.is_some() {
+                continue;
+            }
             let rect = image.rect();
             let source = image.source();
             let overlays = buffer
@@ -351,6 +401,20 @@ impl ImageFrame {
         let mut placed = HashMap::new();
         let mut drawn = Vec::new();
         let mut copies: HashMap<u32, u32> = HashMap::new();
+        for image in &self.staged {
+            let Some((cols, rows)) = image.raster.in_text else {
+                continue;
+            };
+            let id = image_id(&mut self.resident, &mut self.next_id, image.raster);
+            let Some(resident) = self.resident.get_mut(&image.raster) else {
+                continue;
+            };
+            resident.last_used = self.count;
+            if std::mem::replace(&mut resident.pixels, Pixels::Sent) != Pixels::Sent {
+                out.push_str(&terminal.wrap(&transmit(id, image)));
+                out.push_str(&terminal.wrap(&encode::kitty_place_in_text(id, cols, rows)));
+            }
+        }
         for draw in std::mem::take(&mut self.pending) {
             let placement = draw.placement;
             let image = &self.staged[draw.staged];
@@ -363,25 +427,17 @@ impl ImageFrame {
                 drawn.push(placement);
                 continue;
             }
-            let count = self.count;
-            let resident = self.resident.entry(placement.raster).or_insert_with(|| {
-                let _span = crate::perf::PerfSpan::start("markdown_images:encode");
-                self.next_id = self.next_id.wrapping_add(1).max(1);
-                out.push_str(&terminal.wrap(&encode::kitty_transmit(
-                    self.next_id,
-                    &image.pixels(),
-                    placement.raster.width,
-                    placement.raster.height,
-                )));
-                Resident {
-                    id: self.next_id,
-                    last_used: count,
-                }
-            });
-            resident.last_used = count;
-            let copy = copies.entry(resident.id).or_insert(0);
+            let id = image_id(&mut self.resident, &mut self.next_id, placement.raster);
+            let Some(resident) = self.resident.get_mut(&placement.raster) else {
+                continue;
+            };
+            resident.last_used = self.count;
+            if std::mem::replace(&mut resident.pixels, Pixels::Sent) != Pixels::Sent {
+                out.push_str(&terminal.wrap(&transmit(id, image)));
+            }
+            let copy = copies.entry(id).or_insert(0);
             *copy += 1;
-            let key = (resident.id, *copy);
+            let key = (id, *copy);
             if self.placed.get(&key) != Some(&placement) {
                 out.push_str(&move_cursor);
                 out.push_str(&terminal.wrap(&encode::kitty_place(
@@ -405,11 +461,26 @@ impl ImageFrame {
 
     /// Deletes every image and forgets that the terminal ever had it.
     fn forget(&mut self, terminal: &TerminalGraphics, out: &mut String) {
-        for (_, resident) in self.resident.drain() {
-            out.push_str(&terminal.wrap(&encode::kitty_delete_image(resident.id)));
-        }
+        let staged = &self.staged;
+        self.resident.retain(|raster, resident| {
+            if std::mem::replace(&mut resident.pixels, Pixels::Missing) != Pixels::Missing {
+                out.push_str(&terminal.wrap(&encode::kitty_delete_image(resident.id)));
+            }
+            // Cells on the screen still name these.
+            raster.in_text.is_some() && staged.iter().any(|image| image.raster == *raster)
+        });
         self.placed.clear();
         self.drawn.clear();
+    }
+
+    /// Sends images that text cells show once more. tmux drops what a window
+    /// sends while another one is in front.
+    fn resend_in_text(&mut self) {
+        for (raster, resident) in &mut self.resident {
+            if raster.in_text.is_some() && resident.pixels == Pixels::Sent {
+                resident.pixels = Pixels::Uncertain;
+            }
+        }
     }
 
     fn free_terminal_memory(&mut self, terminal: &TerminalGraphics, out: &mut String) {
@@ -456,6 +527,29 @@ impl ImageFrame {
             })
             .collect()
     }
+}
+
+/// The number of an image in the terminal, which it keeps while it is in use.
+fn image_id(resident: &mut HashMap<Raster, Resident>, next: &mut u32, raster: Raster) -> u32 {
+    resident
+        .entry(raster)
+        .or_insert_with(|| {
+            // 24 bits, so that the color of a text cell can name it.
+            *next = (*next + 1) & 0x00ff_ffff;
+            *next = (*next).max(1);
+            Resident {
+                id: *next,
+                pixels: Pixels::Missing,
+                last_used: 0,
+            }
+        })
+        .id
+}
+
+fn transmit(id: u32, image: &StagedImage) -> String {
+    let _span = crate::perf::PerfSpan::start("markdown_images:encode");
+    let raster = image.raster;
+    encode::kitty_transmit(id, &image.pixels(), raster.width, raster.height)
 }
 
 fn placement(raster: Raster, rect: ScreenRect, source: Option<KittySourceRect>) -> Placement {
@@ -692,8 +786,13 @@ impl EditorImages {
                         0
                     }
                 };
+                let in_text = protocol == GraphicsProtocol::Kitty && self.terminal.images_in_text();
+                let cell = self.terminal.cell();
                 self.frame
-                    .observe(row, &image, protocol, self.terminal.cell(), overlays_below);
+                    .observe(row, &image, protocol, cell, overlays_below, in_text);
+                if in_text {
+                    self.frame.paint_in_text(buffer, row, max_cols);
+                }
             }
             ImagePresentation::Halfblocks => {
                 let grid = self.halfblocks.samples(&image, row.cols, row.rows);
@@ -718,6 +817,11 @@ impl EditorImages {
 }
 
 impl super::Editor {
+    /// Call when the terminal gets the focus, before drawing.
+    pub(super) fn resend_hidden_images(&self) {
+        self.images.borrow_mut().frame.resend_in_text();
+    }
+
     /// Leaves out the images of a window that something else is drawn over.
     pub(super) fn drop_window_images(&self, window: WindowId) {
         let staged = &mut self.images.borrow_mut().frame.staged;
@@ -886,6 +990,7 @@ mod tests {
         terminal: TerminalGraphics,
         buffer: RenderBuffer,
         protocol: GraphicsProtocol,
+        cols: u16,
     }
 
     impl Screen {
@@ -895,6 +1000,7 @@ mod tests {
                 terminal: TerminalGraphics::outside_tmux(),
                 buffer: RenderBuffer::new(20, 20, &Style::default()),
                 protocol,
+                cols: 4,
             }
         }
 
@@ -903,7 +1009,7 @@ mod tests {
             self.buffer.overlay_rects.clear();
         }
 
-        /// Paints `visible` rows of a 4 by 4 cell image from screen row `y`.
+        /// Paints `visible` rows of an image that is 4 cells high from screen row `y`.
         fn paint(
             &mut self,
             surface: ImageSurface,
@@ -911,24 +1017,25 @@ mod tests {
             y: usize,
             visible: std::ops::Range<u16>,
         ) {
+            let in_text = self.terminal.images_in_text();
             for (offset, index) in visible.enumerate() {
-                self.frame.observe(
-                    ImageRow {
-                        slot: ImageSlot {
-                            surface,
-                            item: (image.content_hash(), 0),
-                        },
-                        x: 2,
-                        y: y + offset,
-                        cols: 4,
-                        rows: 4,
-                        index,
+                let row = ImageRow {
+                    slot: ImageSlot {
+                        surface,
+                        item: (image.content_hash(), 0),
                     },
-                    image,
-                    self.protocol,
-                    CellPixels::default(),
-                    0,
-                );
+                    x: 2,
+                    y: y + offset,
+                    cols: self.cols,
+                    rows: 4,
+                    index,
+                };
+                self.frame
+                    .observe(row, image, self.protocol, CellPixels::default(), 0, in_text);
+                if in_text {
+                    let cols = usize::from(self.cols);
+                    self.frame.paint_in_text(&mut self.buffer, row, cols);
+                }
             }
             self.frame.seal(&self.buffer);
         }
@@ -1175,19 +1282,102 @@ mod tests {
     }
 
     #[test]
-    fn tmux_passes_every_sequence_through() {
+    fn in_tmux_text_cells_show_the_image_where_the_text_goes() {
         let mut screen = Screen::new(GraphicsProtocol::Kitty);
         screen.terminal = TerminalGraphics::inside_tmux();
-        let shown = screen.show(&image(1), 4);
+        let image = image(1);
+        let named = |screen: &Screen, x: usize, y: usize| {
+            let cell = &screen.buffer.cells[y * screen.buffer.width + x];
+            (cell.text.clone(), cell.style.fg)
+        };
+        let shown = screen.show(&image, 4);
+        assert_eq!((count(&shown, TRANSMIT), count(&shown, "a=p,U=1,")), (1, 1));
+        assert_eq!(count(&shown, "\u{1b}_G"), count(&shown, "\u{1b}\u{1b}_G"));
+        assert!(shown.starts_with("\u{1b}Ptmux;"), "no cursor movement");
+        let id = screen.frame.resident.values().next().unwrap().id;
+        let color = Some(encode::placeholder_color(id));
+        assert_eq!(
+            named(&screen, 2, 4),
+            (encode::placeholder(0, 0).unwrap(), color)
+        );
+        assert_eq!(
+            named(&screen, 5, 7),
+            (encode::placeholder(3, 3).unwrap(), color)
+        );
+
+        // Moving and clipping are only text, and so is a popup above it.
+        screen.buffer.reset(80, 24, &crate::theme::Style::default());
         screen.begin(Repaint::Everything);
-        let (deleted, _) = screen.finish();
-        for output in [shown, deleted] {
-            assert!(output.contains("Ptmux;"), "{output}");
-            assert_eq!(
-                count(&output, "\u{1b}_G"),
-                count(&output, "\u{1b}\u{1b}_G"),
-                "{output}"
-            );
+        screen.paint(LEFT, &image, 0, 2..4);
+        assert_eq!(screen.finish(), (String::new(), false));
+        assert_eq!(named(&screen, 2, 0).0, encode::placeholder(2, 0).unwrap());
+
+        // The cells keep naming the same image when it is sent once more.
+        for again in [false, true] {
+            screen.begin(Repaint::Window(WindowId(2)));
+            screen.frame.commit(&screen.buffer);
+            if !again {
+                screen.frame.resend_in_text();
+            }
+            let sent = screen.frame.payload(again, &screen.terminal);
+            assert_eq!(count(&sent, TRANSMIT), 1, "{sent}");
+            assert!(sent.contains(&format!("i={id},")), "{sent}");
+            assert_eq!(count(&sent, DELETE_IMAGE), usize::from(again));
+        }
+    }
+
+    #[test]
+    fn in_tmux_an_image_that_waits_to_be_sent_again_is_deleted_too() {
+        let mut screen = Screen::new(GraphicsProtocol::Kitty);
+        screen.terminal = TerminalGraphics::inside_tmux();
+        screen.show(&image(1), 0);
+        screen.frame.resend_in_text();
+        let mut left = String::new();
+        screen.frame.forget(&screen.terminal, &mut left);
+        assert_eq!(count(&left, DELETE_IMAGE), 1, "{left}");
+        left.clear();
+        screen.frame.forget(&screen.terminal, &mut left);
+        assert_eq!(left, "", "the terminal has none any more");
+    }
+
+    #[test]
+    fn in_tmux_an_image_goes_on_where_the_marks_end() {
+        let mut screen = Screen::new(GraphicsProtocol::Kitty);
+        screen.terminal = TerminalGraphics::inside_tmux();
+        screen.buffer = RenderBuffer::new(330, 20, &Style::default());
+        screen.cols = 320;
+        screen.show(&image(1), 0);
+        let row = &screen.buffer.cells[330..660];
+        assert_eq!(row[2 + 296].text, encode::placeholder(1, 296).unwrap());
+        for col in 297..320 {
+            assert_eq!(row[2 + col].text, encode::NEXT_PLACEHOLDER, "{col}");
+            assert_eq!(row[2 + col].style.fg, row[2].style.fg, "{col}");
+        }
+        assert_eq!(row[2 + 320].text, " ");
+    }
+
+    #[test]
+    fn in_tmux_the_last_column_continues_the_image_to_its_left() {
+        let mut screen = Screen::new(GraphicsProtocol::Kitty);
+        screen.terminal = TerminalGraphics::inside_tmux();
+        for (width, texts) in [
+            (
+                6,
+                vec![
+                    encode::placeholder(1, 2).unwrap(),
+                    encode::NEXT_PLACEHOLDER.into(),
+                ],
+            ),
+            (3, vec![" ".to_string()]),
+        ] {
+            screen.buffer = RenderBuffer::new(width, 20, &Style::default());
+            screen.show(&image(1), 0);
+            let row = &screen.buffer.cells[width..2 * width];
+            let last: Vec<_> = row[width - texts.len()..]
+                .iter()
+                .map(|cell| cell.text.to_string())
+                .collect();
+            assert_eq!(last, texts, "{width}");
         }
     }
 

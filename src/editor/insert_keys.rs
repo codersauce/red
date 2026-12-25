@@ -371,6 +371,7 @@ impl Editor {
         let range = self
             .take_selected_snippet_range()
             .unwrap_or_else(|| TextRange::insertion(self.cursor_text_position()));
+        let text = self.with_line_ending_near(&text, range.start.line);
         let end = self.current_buffer().range_for_text(range.start, &text).end;
         self.replace_range(range, &text);
         self.move_to_insert_text_position(end);
@@ -424,8 +425,11 @@ impl Editor {
     /// Makes the edit at the cursor. Returns whether it changed the text.
     pub(super) fn apply_insert_edit(&mut self, edit: &InsertEdit, copies: usize) -> bool {
         let revision = self.current_buffer().revision();
-        self.insertion_edit_starts();
         let from = self.cursor_text_position();
+        // As in Neovim, whole lines and blocks don't count as typing for the stop.
+        if !matches!(edit, InsertEdit::Lines(_) | InsertEdit::Block(_)) {
+            self.insertion_edit_starts();
+        }
         match edit {
             InsertEdit::Delete(kind) => {
                 let cursor = self.cursor_text_position();

@@ -15,7 +15,7 @@ mod unix {
             mpsc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     use nix::sys::signal::{raise, signal as set_handler, SigHandler, Signal};
@@ -27,6 +27,10 @@ mod unix {
 
     /// How long the editor may take to end by itself.
     const GRACE: Duration = Duration::from_secs(5);
+
+    /// Signals this close together are one request. `timeout` sends its signal to the program
+    /// and then to its group, and a parent can pass on what the program got as well.
+    const ONE_REQUEST: Duration = Duration::from_millis(300);
 
     /// How long it may then take to give the terminal back.
     const RESTORE_GRACE: Duration = Duration::from_secs(1);
@@ -55,8 +59,18 @@ mod unix {
                 let number = runtime.block_on(async {
                     let first = next().await;
                     REQUESTED.store(first as i32, Ordering::Relaxed);
-                    // A second request doesn't wait any longer.
-                    timeout(GRACE, next()).await.unwrap_or(first)
+                    let start = Instant::now();
+                    // Someone who asks again doesn't want to wait any longer. A hangup is
+                    // never that: when a window closes, the system and the shell send one each.
+                    let again = async {
+                        loop {
+                            let signal = next().await;
+                            if signal != Signal::SIGHUP && start.elapsed() >= ONE_REQUEST {
+                                return signal;
+                            }
+                        }
+                    };
+                    timeout(GRACE, again).await.unwrap_or(first)
                 });
                 restore_briefly(restore);
                 end_now(number);

@@ -7,6 +7,7 @@ use super::{CellPixels, GraphicsProtocol, ImagePresentation};
 use crate::config::MarkdownImagesMode;
 
 mod asked;
+mod tmux_colors;
 
 use asked::Detection;
 
@@ -129,6 +130,13 @@ impl TerminalGraphics {
             }
             presentation => presentation,
         }
+    }
+
+    /// Whether Kitty images are shown by text cells. tmux moves, clips and
+    /// covers those like any text, while a sequence that it passes through
+    /// draws wherever its cursor happens to be.
+    pub(crate) fn images_in_text(&self) -> bool {
+        self.output == ImageOutput::Terminal && self.detection.in_tmux()
     }
 
     /// The number before that of the first Kitty image. Programs that share a
