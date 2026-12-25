@@ -37,11 +37,15 @@ async fn ask_once(agent: AgentConfig, question: &str, expected: &str) -> Result<
     let asked = Instant::now();
     h.press(KeyCode::Enter, KeyModifiers::NONE).await;
     let mut first_step = None;
-    while h.editor.guide.request.is_running() {
+    // The first step and the end can come together, so it looks once more after the end.
+    loop {
         let stepped =
             !h.editor.guide.layer.exchange.facts.is_empty() || h.editor.guide.consent.is_wanted();
         if stepped && first_step.is_none() {
             first_step = Some(asked.elapsed());
+        }
+        if !h.editor.guide.request.is_running() {
+            break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
         h.settle().await;
