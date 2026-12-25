@@ -152,6 +152,11 @@ impl Editor {
         avoid
     }
 
+    pub(super) fn points_at_something(&self, buffer: &RenderBuffer) -> bool {
+        let mut arrows = self.guide.arrows.iter();
+        arrows.any(|pointer| self.guide_target(buffer, &pointer.target).is_some())
+    }
+
     /// Where a target is in this frame. `None` when it is not on the screen.
     pub(super) fn guide_target(
         &self,

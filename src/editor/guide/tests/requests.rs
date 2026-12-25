@@ -170,3 +170,28 @@ async fn an_answer_that_goes_on_and_on_is_cut_off() {
     let file = h.editor.window().id.0;
     assert_eq!(h.text(file).lines().count(), 2, "{:#?}", h.rows());
 }
+
+#[tokio::test]
+async fn an_arrow_or_an_offer_can_be_the_whole_answer() {
+    for (answer, shows, understood) in [
+        (">point statusline | Look here", "Look here", true),
+        (
+            ">offer window.split_vertical | Split it",
+            "1 Split it",
+            true,
+        ),
+        (
+            ">agent | Look into it",
+            "continue in the agent window",
+            true,
+        ),
+        // Nothing is there to point at.
+        (">point w999999 | nowhere", "I have no answer", false),
+    ] {
+        let mut h = Harness::new();
+        h.ask("where is the status line?").await;
+        h.answer(answer).await;
+        assert!(h.shows(shows), "{answer}: {:#?}", h.rows());
+        assert_eq!(!h.shows("I have no answer"), understood, "{answer}");
+    }
+}

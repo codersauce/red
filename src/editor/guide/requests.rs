@@ -332,7 +332,7 @@ impl Editor {
             self.guide.layer.exchange.note = note;
             self.guide.dirty = true;
         }
-        self.show_answer();
+        self.show_answer(buffer);
         Ok(())
     }
 
@@ -416,7 +416,7 @@ impl Editor {
     }
 
     /// Shows the text as far as it has come, and ends the request with the last step.
-    fn show_answer(&mut self) {
+    fn show_answer(&mut self, buffer: &RenderBuffer) {
         let Some(running) = &self.guide.request.running else {
             return;
         };
@@ -431,7 +431,7 @@ impl Editor {
         }
         let settled = self.guide.late.is_none() && self.guide.search.is_none();
         if running.ended && self.guide.request.queue.is_empty() && settled {
-            self.finish_guide_turn();
+            self.finish_guide_turn(buffer);
         }
     }
 
@@ -527,14 +527,21 @@ impl Editor {
         self.guide.layer.exchange.facts.push(fact);
     }
 
-    fn finish_guide_turn(&mut self) {
+    fn finish_guide_turn(&mut self, buffer: &RenderBuffer) {
+        let points = self.points_at_something(buffer);
         let Some(running) = self.guide.request.running.take() else {
             return;
         };
         self.guide.dirty = true;
         let exchange = &mut self.guide.layer.exchange;
         exchange.phase = Phase::Idle;
-        if exchange.answer.is_empty() && exchange.facts.is_empty() && !exchange.asks_first {
+        // An arrow, an offer or a question can be the whole answer.
+        let says_something = !exchange.answer.is_empty()
+            || !exchange.facts.is_empty()
+            || !exchange.offers.is_empty()
+            || exchange.agent_offered
+            || exchange.asks_first;
+        if !says_something && !points {
             let (_, invented) = self.guide.catalog.fill_in(running.script.prose());
             exchange.answer = if invented > 0 {
                 // All it had to say was a shortcut that does not exist.
