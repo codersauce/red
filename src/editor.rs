@@ -10195,6 +10195,7 @@ impl Editor {
         // queued document updates even when diagnostics are hidden. A bounded
         // batch also keeps progress bursts from holding later responses behind
         // one 10 ms editor tick per message.
+        self.give_up_unwanted_questions();
         for _ in 0..LSP_MESSAGES_PER_TICK {
             match self.lsp.recv_response().await {
                 Ok(Some((msg, method))) => {
@@ -10238,6 +10239,7 @@ impl Editor {
                     );
                     let completed_definition = match &msg {
                         InboundMessage::Message(response) => Some(response.id),
+                        InboundMessage::Error(error) => error.id,
                         InboundMessage::RequestError { id, .. } => Some(*id),
                         _ => None,
                     }
@@ -13442,6 +13444,32 @@ impl Editor {
             .then(|| pending.snapshot.clone())
     }
 
+    /// Ends broken-off questions that wait to be asked again, if their answer would be dropped.
+    fn give_up_unwanted_questions(&mut self) {
+        for (id, method) in self.lsp.broken_off_questions() {
+            if !self.wants_answer(id, &method) {
+                self.lsp.give_up_question(id);
+            }
+        }
+    }
+
+    fn wants_answer(&self, id: i64, method: &str) -> bool {
+        match method {
+            "textDocument/hover" => self.wants_hover(id),
+            "textDocument/signatureHelp" => self.wants_signature_help(id),
+            "textDocument/completion" => self
+                .pending_completions
+                .get(&id)
+                .is_none_or(|pending| self.snapshot_for_completion_response(pending).is_some()),
+            // Jump only to the last one that the user asked for.
+            "textDocument/definition" => {
+                let asked = &self.pending_definition_requests;
+                !asked.contains(&id) || asked.iter().all(|newer| *newer <= id)
+            }
+            _ => true,
+        }
+    }
+
     fn show_completion_fallback(&mut self, pending: PendingCompletion) -> bool {
         if pending.displayed_immediately {
             return false;
@@ -14047,6 +14075,8 @@ impl Editor {
             request.method.as_str(),
             "textDocument/completion" | "textDocument/diagnostic" | "textDocument/inlayHint"
         ) || matches!(error.code, -32800 | -32802)
+            // Red asks again, unless the user has moved on.
+            || error.is_content_modified() && request.is_question()
         {
             return true;
         }
@@ -14123,8 +14153,14 @@ impl Editor {
                 InboundMessage::RequestError { id, .. } => Some(*id),
                 _ => None,
             };
+            let wanted = failed.is_some_and(|id| self.wants_answer(id, "textDocument/hover"));
             self.pending_hover
                 .take_if(|pending| Some(pending.id) == failed);
+            // The user has moved on, so this is no news.
+            if matches!(msg, InboundMessage::Error(error) if error.is_content_modified()) && !wanted
+            {
+                return None;
+            }
         }
         fn parse_diagnostics(
             msg: &ResponseMessage,
@@ -37546,6 +37582,52 @@ red.command {{
         assert_eq!(editor.buffer_line(), 2);
     }
 
+    #[tokio::test]
+    async fn jump_back_works_after_a_definition_request_ends_with_an_error() {
+        // The second one is asked again, until a newer one replaces it.
+        for (code, message) in [(-32603, "it failed"), (-32801, "content modified")] {
+            let (mut editor, responses, _requests) = lsp_progress_test_editor();
+            let mut frame =
+                RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+            let mut runtime = Runtime::new();
+            let mut ask = async || {
+                let id = editor
+                    .lsp
+                    .send_request("textDocument/definition", json!({}), /*force*/ true)
+                    .await
+                    .unwrap();
+                editor.pending_definition_requests.insert(id);
+                id
+            };
+            let ids = [ask().await, ask().await];
+            for (id, code, message) in [(ids[0], code, message), (ids[1], -32603, "it failed")] {
+                let error = crate::lsp::ResponseError {
+                    id: Some(id),
+                    code,
+                    message: message.to_string(),
+                    data: None,
+                    request: None,
+                };
+                responses.try_send(InboundMessage::Error(error)).unwrap();
+                for _ in 0..2 {
+                    editor
+                        .service_background(&mut frame, &mut runtime)
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    !editor.pending_definition_requests.contains(&id),
+                    "{message}"
+                );
+            }
+            editor
+                .execute(&Action::JumpBack, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert!(editor.deferred_jump_navigation.is_empty(), "{message}");
+        }
+    }
+
     /// Types plain characters into a file, after running `first`.
     async fn text_after(contents: &str, first: &[Action], keys: &str) -> String {
         let mut config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
@@ -37706,6 +37788,58 @@ red.command {{
             .join("\n")
             .contains("Hover after progress"));
         assert!(editor.lsp.recv_response().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_broken_off_hover_is_asked_again_until_the_user_moves_on() {
+        for (moves_on, asked_again) in [(false, true), (true, false)] {
+            let (mut editor, responses, mut requests) = lsp_progress_test_editor();
+            let mut buffer =
+                RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+            let mut runtime = Runtime::new();
+            let id = editor
+                .lsp
+                .send_request("textDocument/hover", json!({}), /*force*/ true)
+                .await
+                .unwrap();
+            editor.track_hover(id);
+            while requests.try_recv().is_ok() {}
+            responses
+                .try_send(InboundMessage::Error(
+                    crate::lsp::ResponseError::content_modified(crate::lsp::Request {
+                        id,
+                        ..crate::lsp::Request::new("textDocument/hover", json!({}))
+                    }),
+                ))
+                .unwrap();
+            editor
+                .service_background(&mut buffer, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(editor.lsp.broken_off_questions().len(), 1);
+
+            if moves_on {
+                let key = Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+                editor.handle_event(&key).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            for _ in 0..2 {
+                editor
+                    .service_background(&mut buffer, &mut runtime)
+                    .await
+                    .unwrap();
+            }
+            let sent = std::iter::from_fn(|| requests.try_recv().ok());
+            let again = sent
+                .filter(|sent| {
+                    matches!(sent, crate::lsp::OutboundMessage::Request(sent) if sent.id == id)
+                })
+                .count();
+            assert_eq!(again, usize::from(asked_again));
+            assert_eq!(editor.pending_hover.is_some(), asked_again);
+            assert!(editor.lsp.broken_off_questions().is_empty());
+            assert!(editor.last_error.is_none(), "{:?}", editor.last_error);
+        }
     }
 
     #[tokio::test]
@@ -45380,6 +45514,40 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
             .last_error
             .as_deref()
             .is_some_and(|error| error.contains("timed out")));
+    }
+
+    #[test]
+    fn a_newer_question_replaces_only_one_of_the_same_owner() {
+        let mut editor = test_editor(80, 10);
+        editor.pending_definition_requests.extend([3, 5]);
+        editor.track_hover(7);
+        for (id, method, wanted) in [
+            (3, "textDocument/definition", false),
+            (5, "textDocument/definition", true),
+            // Asked by the agent.
+            (4, "textDocument/definition", true),
+            (6, "textDocument/hover", false),
+            (7, "textDocument/hover", true),
+            (8, "textDocument/documentSymbol", true),
+        ] {
+            assert_eq!(editor.wants_answer(id, method), wanted, "{id} {method}");
+        }
+    }
+
+    #[test]
+    fn an_outdated_question_ends_quietly_but_a_failed_edit_does_not() {
+        for (method, quiet) in [
+            ("textDocument/definition", true),
+            ("textDocument/completion", true),
+            ("textDocument/rename", false),
+        ] {
+            let mut editor = test_editor(80, 10);
+            let request = crate::lsp::Request::new(method, json!({}));
+            let error = crate::lsp::ResponseError::content_modified(request);
+            editor.handle_lsp_message(&InboundMessage::Error(error), Some(method.to_string()));
+            assert_eq!(editor.last_error.is_none(), quiet, "{method}");
+            assert_eq!(editor.notifications.records().len(), usize::from(!quiet));
+        }
     }
 
     #[test]

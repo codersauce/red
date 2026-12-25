@@ -69,6 +69,11 @@ const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(500);
 /// diagnostics for each is wasted server work.
 const DIAGNOSTICS_DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// How long to wait before asking a question again that the server broke off. The pause
+/// doubles each time, up to the longest one.
+const BROKEN_OFF_PAUSE: Duration = Duration::from_millis(100);
+const LONGEST_BROKEN_OFF_PAUSE: Duration = Duration::from_secs(1);
+
 /// Apply the negotiated save options, including to saves queued before initialize.
 fn prepare_did_save(params: &mut Value, capabilities: Option<&ServerCapabilities>) -> bool {
     let Some(include_text) = capabilities
@@ -400,6 +405,7 @@ impl RealLspClient {
             failed_pending_requests: Vec::new(),
             server_capabilities: None,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             child: None,
             process_monitor: None,
             config,
@@ -562,6 +568,7 @@ impl RealLspClient {
             initialize_failed: false,
             failure_reason: None,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             server_capabilities: None,
             child: Some(child),
             process_monitor: Some(LspProcessMonitor {
@@ -783,6 +790,24 @@ async fn process_lsp_message(
     Ok(())
 }
 
+/// Questions that the server broke off with `ContentModified`.
+#[derive(Default)]
+struct BrokenOff {
+    questions: HashMap<i64, Question>,
+    /// When the text of a document last changed.
+    changes: HashMap<String, Instant>,
+}
+
+#[derive(Default)]
+struct Question {
+    /// When to ask again, if not done yet.
+    retry_at: Option<Instant>,
+    /// How often the server broke it off.
+    times: u32,
+    /// Whether nobody waits for the answer any more.
+    given_up: bool,
+}
+
 pub struct RealLspClient {
     instance_id: u64,
     request_tx: mpsc::Sender<OutboundMessage>,
@@ -800,6 +825,7 @@ pub struct RealLspClient {
     server_capabilities: Option<ServerCapabilities>,
     /// Debounced diagnostics requests keyed by normalized document URI.
     pending_diagnostics: HashMap<String, Instant>,
+    broken_off: BrokenOff,
     child: Option<tokio::process::Child>,
     process_monitor: Option<LspProcessMonitor>,
     config: LanguageServerConfig,
@@ -1160,6 +1186,35 @@ impl RealLspClient {
         Ok(())
     }
 
+    /// Whether to ask again later, because the server broke off a question with
+    /// `ContentModified`. rust-analyzer does so while it loads a project, whenever its own
+    /// data changes. Other servers use this code with a message about what is wrong.
+    fn retry_broken_off(&mut self, request: &Request, error: &ResponseError) -> bool {
+        if !error.is_content_modified() || !request.is_question() || self.is_outdated(request) {
+            return false;
+        }
+        let question = self.broken_off.questions.entry(request.id).or_default();
+        let pause = BROKEN_OFF_PAUSE.saturating_mul(1 << question.times.min(8));
+        question.retry_at = Some(Instant::now() + pause.min(LONGEST_BROKEN_OFF_PAUSE));
+        question.times += 1;
+        // Keeps its time, so all attempts together end with REQUEST_TIMEOUT.
+        self.pending_responses.insert(request.id, request.clone());
+        true
+    }
+
+    /// Whether the text has changed since the question, or nobody waits for the answer.
+    fn is_outdated(&self, request: &Request) -> bool {
+        let uri = request.params.pointer("/textDocument/uri");
+        uri.and_then(Value::as_str)
+            .and_then(|uri| self.broken_off.changes.get(uri))
+            .is_some_and(|changed| *changed > request.timestamp)
+            || self
+                .broken_off
+                .questions
+                .get(&request.id)
+                .is_some_and(|question| question.given_up)
+    }
+
     /// Consume expected background diagnostic cancellations without hiding
     /// failures of user commands or leaving their request owners unresolved.
     fn handle_diagnostic_cancellation(&mut self, request: &Request, error: &ResponseError) -> bool {
@@ -1507,6 +1562,27 @@ impl LspClient for RealLspClient {
             self.request_diagnostics(&uri).await?;
         }
 
+        let pending = &self.pending_responses;
+        let questions = &mut self.broken_off.questions;
+        questions.retain(|id, _| pending.contains_key(id));
+        let due = questions
+            .iter()
+            .filter(|(_, question)| question.retry_at.is_some_and(|at| now >= at))
+            .map(|(id, _)| pending[id].clone())
+            .collect::<Vec<_>>();
+        for request in due {
+            if self.is_outdated(&request) {
+                self.pending_responses.remove(&request.id);
+                let method = request.method.clone();
+                let error = ResponseError::content_modified(request);
+                return Ok(Some((InboundMessage::Error(error), Some(method))));
+            }
+            if let Some(question) = self.broken_off.questions.get_mut(&request.id) {
+                question.retry_at = None;
+            }
+            self.deliver(OutboundMessage::Request(request)).await?;
+        }
+
         // Check for timeouts
         let now = Instant::now();
         let timed_out: Vec<_> = self
@@ -1635,7 +1711,9 @@ impl LspClient for RealLspClient {
                                     error.message
                                 );
 
-                                if self.handle_diagnostic_cancellation(&request, error) {
+                                if self.handle_diagnostic_cancellation(&request, error)
+                                    || self.retry_broken_off(&request, error)
+                                {
                                     return Ok(None);
                                 }
                                 if method == "initialize" {
@@ -1820,6 +1898,8 @@ impl LspClient for RealLspClient {
         }
 
         // Get or create version for this file
+        let changes = &mut self.broken_off.changes;
+        changes.insert(uri.clone(), Instant::now());
         let version = self.files_versions.entry(uri.clone()).or_insert(0);
         *version += 1;
         let version = *version;
@@ -1913,6 +1993,8 @@ impl LspClient for RealLspClient {
         if let Some(mut watch) = self.stderr_watch() {
             watch.edited(Instant::now());
         }
+        let changes = &mut self.broken_off.changes;
+        changes.insert(uri.clone(), Instant::now());
         let version = self.files_versions.entry(uri.clone()).or_insert(0);
         *version += 1;
         let version = *version;
@@ -1952,6 +2034,7 @@ impl LspClient for RealLspClient {
         self.files_content.remove(&uri);
         self.files_versions.remove(&uri);
         self.pending_diagnostics.remove(&uri);
+        self.broken_off.changes.remove(&uri);
         self.send_notification(
             "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
@@ -2014,7 +2097,23 @@ impl LspClient for RealLspClient {
         (self.server_status_for_file(file) == "ready").then_some(self.instance_id)
     }
 
+    fn broken_off_questions(&self) -> Vec<(i64, String)> {
+        let waiting = self.broken_off.questions.iter();
+        waiting
+            .filter(|(_, question)| question.retry_at.is_some() && !question.given_up)
+            .filter_map(|(id, _)| Some((*id, self.pending_responses.get(id)?.method.clone())))
+            .collect()
+    }
+
+    fn give_up_question(&mut self, id: i64) {
+        if let Some(question) = self.broken_off.questions.get_mut(&id) {
+            question.given_up = true;
+            question.retry_at = question.retry_at.map(|_| Instant::now());
+        }
+    }
+
     async fn cancel_request_for_file(&mut self, _file: &str, id: i64) -> Result<(), LspError> {
+        self.give_up_question(id);
         self.send_notification("$/cancelRequest", json!({"id": id}), false)
             .await
     }
@@ -2888,6 +2987,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3207,6 +3307,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3289,6 +3390,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3415,6 +3517,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3517,6 +3620,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3579,6 +3683,7 @@ mod test {
             initialize_id: Some(800),
             initialized: false,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3643,6 +3748,7 @@ mod test {
             initialize_id: Some(800),
             initialized: false,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3706,6 +3812,7 @@ mod test {
             initialize_id: None,
             initialized: false,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3769,6 +3876,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),
@@ -3840,7 +3948,11 @@ mod test {
         InboundMessage::Error(ResponseError {
             id: Some(id),
             code,
-            message: "server cancelled the request".to_string(),
+            message: match code {
+                -32801 => "content modified",
+                _ => "server cancelled the request",
+            }
+            .to_string(),
             data,
             request: None,
         })
@@ -4097,6 +4209,139 @@ mod test {
     }
 
     #[tokio::test]
+    async fn a_question_that_the_server_broke_off_is_asked_again() {
+        let params = || json!({ "textDocument": { "uri": DIAGNOSTIC_URI } });
+        for method in ["textDocument/hover", "textDocument/completion"] {
+            let (mut client, mut requests, responses) = diagnostic_test_client(DIAGNOSTIC_URI);
+            let id = client.send_request(method, params(), false).await.unwrap();
+            requests.recv().await.unwrap();
+            for pause in [100, 200, 400, 800, 1000, 1000].map(Duration::from_millis) {
+                let before = Instant::now();
+                responses
+                    .send(diagnostic_error(id, -32801, None))
+                    .await
+                    .unwrap();
+                assert!(client.recv_response().await.unwrap().is_none());
+                assert!(requests.try_recv().is_err(), "waits before it asks again");
+
+                // Expire the deadline directly so the test does not sleep.
+                let question = client.broken_off.questions.get_mut(&id).unwrap();
+                let due = question.retry_at.unwrap();
+                assert!(due >= before + pause && due <= Instant::now() + pause);
+                question.retry_at = Some(Instant::now());
+                assert!(client.recv_response().await.unwrap().is_none());
+                let Some(OutboundMessage::Request(again)) = requests.recv().await else {
+                    panic!("expected the same question");
+                };
+                assert_eq!((again.id, again.params), (id, params()));
+                assert!(client.recv_response().await.unwrap().is_none());
+                assert!(requests.try_recv().is_err(), "asks only once");
+            }
+
+            // All attempts share one time limit.
+            responses
+                .send(diagnostic_error(id, -32801, None))
+                .await
+                .unwrap();
+            client.recv_response().await.unwrap();
+            client.pending_responses.get_mut(&id).unwrap().timestamp -= REQUEST_TIMEOUT * 2;
+            assert!(matches!(
+                client.recv_response().await.unwrap(),
+                Some((InboundMessage::RequestError { id: failed, error: LspError::RequestTimeout(_) }, _))
+                    if failed == id
+            ));
+            assert!(client.pending_responses.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn questions_about_several_documents_are_all_asked_again() {
+        let (mut client, mut requests, responses) = diagnostic_test_client(DIAGNOSTIC_URI);
+        let mut ids = Vec::new();
+        for uri in [DIAGNOSTIC_URI, "file:///tmp/other.rs"] {
+            let params = json!({ "textDocument": { "uri": uri } });
+            let method = "textDocument/documentSymbol";
+            ids.push(client.send_request(method, params, false).await.unwrap());
+            requests.recv().await.unwrap();
+        }
+        for id in &ids {
+            let error = diagnostic_error(*id, -32801, None);
+            responses.send(error).await.unwrap();
+            assert!(client.recv_response().await.unwrap().is_none());
+        }
+        for question in client.broken_off.questions.values_mut() {
+            question.retry_at = Some(Instant::now());
+        }
+        assert!(client.recv_response().await.unwrap().is_none());
+        let mut again = Vec::new();
+        while let Ok(OutboundMessage::Request(request)) = requests.try_recv() {
+            again.push(request.id);
+        }
+        again.sort_unstable();
+        assert_eq!(again, ids);
+    }
+
+    #[tokio::test]
+    async fn an_outdated_question_is_not_asked_again() {
+        let file = std::env::temp_dir().join("outdated.rs");
+        let file = file.to_str().unwrap();
+        let uri = file_uri(file).unwrap();
+        // The last value says whether it becomes outdated only during the pause.
+        for (method, reason, in_pause) in [
+            ("textDocument/hover", "change", false),
+            ("textDocument/definition", "change", true),
+            ("textDocument/hover", "given up", true),
+            ("textDocument/references", "cancelled", true),
+            ("textDocument/formatting", "no question", false),
+            ("textDocument/definition", "other message", false),
+        ] {
+            let (mut client, mut requests, responses) = diagnostic_test_client(&uri);
+            let params = json!({ "textDocument": { "uri": uri } });
+            let id = client.send_request(method, params, false).await.unwrap();
+            let broken_off = || diagnostic_error(id, -32801, None);
+            if in_pause {
+                responses.send(broken_off()).await.unwrap();
+                assert!(client.recv_response().await.unwrap().is_none());
+            }
+            if reason == "given up" {
+                assert_eq!(client.broken_off_questions(), [(id, method.to_string())]);
+                client.give_up_question(id);
+                assert!(client.broken_off_questions().is_empty());
+            }
+            if reason == "cancelled" {
+                client.cancel_request_for_file(file, id).await.unwrap();
+            }
+            if reason == "change" {
+                client
+                    .did_change(file, "fn changed() {}".into())
+                    .await
+                    .unwrap();
+            }
+            client.pending_diagnostics.clear();
+            while requests.try_recv().is_ok() {}
+            if in_pause {
+                let question = client.broken_off.questions.get_mut(&id).unwrap();
+                question.retry_at = Some(Instant::now());
+            } else {
+                let mut error = broken_off();
+                if let (InboundMessage::Error(error), "other message") = (&mut error, reason) {
+                    error.message = "could not locate Cargo workspace".to_string();
+                }
+                responses.send(error).await.unwrap();
+            }
+            assert!(matches!(
+                client.recv_response().await.unwrap(),
+                Some((InboundMessage::Error(error), _)) if error.id == Some(id)
+            ));
+            assert!(
+                !client.pending_responses.contains_key(&id),
+                "{method} {reason}"
+            );
+            assert!(requests.try_recv().is_err(), "{method} {reason}");
+        }
+    }
+
+    #[tokio::test]
     async fn did_save_honors_negotiated_options_and_queued_initialization() {
         for (sync, expected_text) in [
             (json!({ "save": true }), Some(false)),
@@ -4228,6 +4473,7 @@ mod test {
             pending_responses: HashMap::new(),
             initialize_id: None,
             initialized: true,
+            broken_off: BrokenOff::default(),
             pending_diagnostics: HashMap::from([
                 (
                     "file:///tmp/one.rs".to_string(),
@@ -4293,6 +4539,7 @@ mod test {
             initialize_id: None,
             initialized: true,
             pending_diagnostics: HashMap::new(),
+            broken_off: BrokenOff::default(),
             pending_messages: Vec::new(),
             pending_message_bytes: 0,
             failed_pending_requests: Vec::new(),

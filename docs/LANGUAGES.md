@@ -334,6 +334,22 @@ server. Explicit `initialization_options` or `settings` in your Red configuratio
 take precedence. Other VS Code settings, including executable and environment
 overrides, are not imported.
 
+After loading a project, rust-analyzer prepares its data so that the first hover and
+completion come quickly. In a large project this takes several gigabytes of memory; to
+save them, and wait for the first answer instead, switch the preparation off:
+
+```toml
+[lsp.servers.rust]
+command = "rust-analyzer"
+args = ["-v"]
+language_id = "rust"
+file_extensions = ["rs"]
+root_markers = ["Cargo.toml", ".git"]
+
+[lsp.servers.rust.initialization_options.cachePriming]
+enable = false
+```
+
 To use Rust Glancer as an alternative Rust language server, see the
 [setup guide](RUST_GLANCER.md) and [configuration example](../examples/rust-glancer.toml).
 

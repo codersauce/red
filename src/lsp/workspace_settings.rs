@@ -82,13 +82,17 @@ pub(super) fn apply_workspace_settings(
     }
 }
 
-/// Keep rust-analyzer responsive unless explicit configuration requests eager priming.
-pub(super) fn apply_fast_startup_defaults(config: &mut LanguageServerConfig, language_id: &str) {
+/// Passes on whether rust-analyzer prepares its data right after loading. It only reads its
+/// start options, so a value in `settings` has to go there, too.
+///
+/// Red sets no value of its own: without the preparation, the first completion after a `.`
+/// takes as long as all of it.
+pub(super) fn apply_cache_priming(config: &mut LanguageServerConfig, language_id: &str) {
     if language_id != "rust" || !is_rust_analyzer(config) {
         return;
     }
 
-    let configured = config
+    let Some(configured) = config
         .initialization_options
         .as_ref()
         .and_then(|options| options.get("cachePriming")?.get("enable"))
@@ -107,7 +111,9 @@ pub(super) fn apply_fast_startup_defaults(config: &mut LanguageServerConfig, lan
                 .get("rust-analyzer.cachePriming.enable")
         })
         .cloned()
-        .unwrap_or(Value::Bool(false));
+    else {
+        return;
+    };
 
     let _ = insert_missing(
         &mut config.initialization_options,
@@ -430,7 +436,7 @@ mod tests {
         );
         let expected = config.clone();
         apply_workspace_settings(&mut config, &workspace, "rust");
-        apply_fast_startup_defaults(&mut config, "rust");
+        apply_cache_priming(&mut config, "rust");
         assert_eq!(config, expected);
     }
 
@@ -461,14 +467,8 @@ mod tests {
             config.command = command.to_string();
             config.args = args.into_iter().map(str::to_string).collect();
             apply_workspace_settings(&mut config, &workspace, "rust");
-            apply_fast_startup_defaults(&mut config, "rust");
+            apply_cache_priming(&mut config, "rust");
             assert_args(&config, json!(["--edition", "2024"]));
-            assert_eq!(
-                config.initialization_options.as_ref().unwrap()["cachePriming"]["enable"],
-                false,
-                "{command} {:?}",
-                config.args
-            );
         }
     }
 
@@ -503,15 +503,9 @@ mod tests {
             config.args = args.into_iter().map(str::to_string).collect();
             let expected = config.clone();
             apply_workspace_settings(&mut config, &workspace, "rust");
-            apply_fast_startup_defaults(&mut config, "rust");
+            apply_cache_priming(&mut config, "rust");
             if cfg!(windows) {
                 assert_args(&config, json!(["--edition", "2024"]));
-                assert_eq!(
-                    config.initialization_options.as_ref().unwrap()["cachePriming"]["enable"],
-                    false,
-                    "{command} {:?}",
-                    config.args
-                );
             } else {
                 assert_eq!(config, expected);
             }
@@ -541,42 +535,42 @@ mod tests {
             config.settings = Some(json!({"custom": {"enabled": true}}));
             let expected = config.clone();
             apply_workspace_settings(&mut config, &workspace, "rust");
-            apply_fast_startup_defaults(&mut config, "rust");
+            apply_cache_priming(&mut config, "rust");
             assert_eq!(config, expected);
         }
     }
 
     #[test]
-    fn fast_startup_disables_cache_priming_without_overriding_explicit_values() {
+    fn cache_priming_is_only_set_by_the_user() {
         let mut config = rust_server();
-        apply_fast_startup_defaults(&mut config, "rust");
-        assert_eq!(
-            config.initialization_options.as_ref().unwrap()["cachePriming"]["enable"],
-            json!(false)
-        );
-        assert_eq!(
-            config.settings.as_ref().unwrap()["rust-analyzer"]["cachePriming"]["enable"],
-            json!(false)
-        );
+        apply_cache_priming(&mut config, "rust");
+        assert_eq!(config, rust_server());
 
-        let mut explicit = rust_server();
-        explicit.initialization_options = Some(json!({
-            "cachePriming": { "enable": true }
-        }));
-        apply_fast_startup_defaults(&mut explicit, "rust");
-        assert_eq!(
-            explicit.initialization_options.as_ref().unwrap()["cachePriming"]["enable"],
-            json!(true)
-        );
-        assert_eq!(
-            explicit.settings.as_ref().unwrap()["rust-analyzer"]["cachePriming"]["enable"],
-            json!(true)
-        );
+        let nested = json!({ "cachePriming": { "enable": false } });
+        for (options, settings) in [
+            (Some(nested.clone()), None),
+            (None, Some(json!({ "rust-analyzer": nested }))),
+            (
+                None,
+                Some(json!({ "rust-analyzer.cachePriming.enable": false })),
+            ),
+        ] {
+            let mut config = rust_server();
+            config.initialization_options = options;
+            config.settings = settings;
+            apply_cache_priming(&mut config, "rust");
+            assert_eq!(
+                config.initialization_options.as_ref().unwrap()["cachePriming"]["enable"],
+                json!(false),
+                "{:?}",
+                config.settings
+            );
+        }
 
         let mut other_language = rust_server();
-        apply_fast_startup_defaults(&mut other_language, "python");
+        other_language.settings = Some(json!({ "rust-analyzer.cachePriming.enable": false }));
+        apply_cache_priming(&mut other_language, "python");
         assert!(other_language.initialization_options.is_none());
-        assert!(other_language.settings.is_none());
     }
 
     #[test]

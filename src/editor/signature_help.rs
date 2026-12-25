@@ -236,6 +236,12 @@ impl Editor {
         Ok(false)
     }
 
+    pub(super) fn wants_signature_help(&self, id: i64) -> bool {
+        self.signature_help.pending.as_ref().is_some_and(|pending| {
+            pending.id == id && pending.snapshot == self.signature_snapshot()
+        })
+    }
+
     pub(super) fn signature_help_action(&mut self, response: &ResponseMessage) -> Option<Action> {
         if self
             .signature_help

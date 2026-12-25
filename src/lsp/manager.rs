@@ -459,10 +459,7 @@ impl LspManager {
                 &document.workspace_root,
                 &document.language_id,
             );
-            super::workspace_settings::apply_fast_startup_defaults(
-                &mut config,
-                &document.language_id,
-            );
+            super::workspace_settings::apply_cache_priming(&mut config, &document.language_id);
 
             let command = config.command.clone();
             let mut client = match RealLspClient::start(config, document.workspace_root.clone())
@@ -1834,6 +1831,19 @@ impl LspClient for LspManager {
                 .is_some_and(|client| client.server_status_for_file(file) == "ready")
         })?;
         self.clients.get(&key)?.server_instance_for_file(file)
+    }
+
+    fn broken_off_questions(&self) -> Vec<(i64, String)> {
+        let clients = self.clients.values();
+        clients
+            .flat_map(|client| client.broken_off_questions())
+            .collect()
+    }
+
+    fn give_up_question(&mut self, id: i64) {
+        for client in self.clients.values_mut() {
+            client.give_up_question(id);
+        }
     }
 
     async fn cancel_request_for_file(&mut self, file: &str, id: i64) -> Result<(), LspError> {

@@ -179,6 +179,22 @@ pub struct Request {
 static ID: AtomicUsize = AtomicUsize::new(1);
 
 impl Request {
+    /// Whether this only asks about the text, so that it can be asked again or dropped.
+    pub(crate) fn is_question(&self) -> bool {
+        matches!(
+            self.method.as_str(),
+            "textDocument/completion"
+                | "textDocument/declaration"
+                | "textDocument/definition"
+                | "textDocument/documentSymbol"
+                | "textDocument/hover"
+                | "textDocument/implementation"
+                | "textDocument/references"
+                | "textDocument/signatureHelp"
+                | "textDocument/typeDefinition"
+        )
+    }
+
     /// Creates a request with the next process-wide correlation ID.
     pub fn new(method: &str, params: Value) -> Request {
         Request {
@@ -268,6 +284,26 @@ pub struct ResponseError {
     pub(crate) message: String,
     pub(crate) data: Option<Value>,
     pub(crate) request: Option<Request>,
+}
+
+impl ResponseError {
+    const CONTENT_MODIFIED: i64 = -32801;
+
+    /// The answer to a question that is not asked again.
+    pub(crate) fn content_modified(request: Request) -> Self {
+        Self {
+            id: Some(request.id),
+            code: Self::CONTENT_MODIFIED,
+            message: "content modified".to_string(),
+            data: None,
+            request: Some(request),
+        }
+    }
+
+    /// Whether the server broke the question off because its data or the text changed.
+    pub(crate) fn is_content_modified(&self) -> bool {
+        self.code == Self::CONTENT_MODIFIED && self.message.eq_ignore_ascii_case("content modified")
+    }
 }
 
 #[derive(Debug)]
@@ -920,6 +956,14 @@ pub trait LspClient: std::any::Any + Send {
     fn server_instance_for_file(&self, file: &str) -> Option<u64> {
         self.server_capabilities_for_file(file).map(|_| 0)
     }
+
+    /// Questions that the server broke off and that wait to be asked again.
+    fn broken_off_questions(&self) -> Vec<(i64, String)> {
+        Vec::new()
+    }
+
+    /// Ends such a question, because nobody waits for its answer any more.
+    fn give_up_question(&mut self, _id: i64) {}
 
     /// Best-effort cancellation, routed to the same server as the original request.
     async fn cancel_request_for_file(&mut self, _file: &str, _id: i64) -> Result<(), LspError> {
