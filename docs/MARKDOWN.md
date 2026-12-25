@@ -6,7 +6,7 @@ hidden, and images appear in the buffer. Move onto a line to edit it, and that
 line shows its raw Markdown again. None of this changes the file or adds undo
 entries.
 
-![A Markdown file in Red with hidden link markup, an inline chart, and a rendered table](images/markdown.jpg)
+![A Markdown file in Red with hidden link markup, an inline chart, a flowchart drawn from Mermaid and a rendered table](images/markdown.jpg)
 
 Try it with the sample that ships in the repository:
 
