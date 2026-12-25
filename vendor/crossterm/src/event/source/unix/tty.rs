@@ -184,7 +184,9 @@ impl EventSource for UnixInternalEventSource {
     }
 
     fn unread(&mut self, bytes: &[u8]) {
-        self.parser.advance(bytes, false);
+        // The other reader may have stopped inside a sequence, so an Esc at the end waits
+        // a moment for the rest.
+        self.parser.advance(bytes, true);
     }
 
     #[cfg(feature = "event-stream")]
