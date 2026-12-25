@@ -2780,8 +2780,9 @@ impl Picker {
         preview_height: usize,
     ) -> Arc<CachedLocationPreview> {
         let override_contents = self.location_preview_overrides.get(path);
-        let metadata = (override_contents.is_none() && may_preview(path))
-            .then(|| std::fs::metadata(path).ok())
+        let metadata = override_contents
+            .is_none()
+            .then(|| std::fs::metadata(preview_file(path)?).ok())
             .flatten();
         let modified = metadata
             .as_ref()
@@ -3703,16 +3704,13 @@ fn read_location_window(
 
 /// Files on this computer and on the project's own share have a preview. Others show when
 /// the user opens them.
-fn may_preview(path: &str) -> bool {
-    local_path(Path::new(path), &get_workspace_path()).is_some()
+fn preview_file(path: &str) -> Option<PathBuf> {
+    local_path(Path::new(path), &get_workspace_path())
 }
 
 fn open_location_preview(path: &str) -> io::Result<std::fs::File> {
-    if !may_preview(path) {
-        return Err(io::Error::other(
-            "it is on another computer. Open it to see it",
-        ));
-    }
+    let file = preview_file(path)
+        .ok_or_else(|| io::Error::other("it is on another computer. Open it to see it"))?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3721,7 +3719,7 @@ fn open_location_preview(path: &str) -> io::Result<std::fs::File> {
 
         options.custom_flags(nix::libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    let file = options.open(file)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -10,20 +10,20 @@ use std::{
 pub(crate) fn local_path(path: &Path, base: &Path) -> Option<PathBuf> {
     let (path, base) = (&*plain(path), &*plain(base));
     let joined = base.join(path);
-    let own_share = share(&joined).is_some_and(|share| Some(share) == self::share(base));
+    let on_own_share = |path: &Path| share(path).is_some_and(|own| Some(own) == share(base));
     // `//server/share`, where Windows takes both slashes in any mix, and `\??\`,
-    // which can stand for the same.
+    // which can stand for the same. Such a path has to name the share itself.
     let text = path.to_string_lossy();
     let mut start = text.chars();
     let mut slash = || matches!(start.next(), Some('/' | '\\'));
-    if slash() && slash() && !own_share || text.starts_with(r"\??\") {
+    if slash() && slash() && !on_own_share(path) || text.starts_with(r"\??\") {
         return None;
     }
     let local = match other_than_drive(&joined) {
         None => true,
         // Such as a disk without a letter, if `base` is there.
         Some(prefix @ Prefix::Verbatim(_)) => Some(prefix) == other_than_drive(base),
-        Some(_) => own_share,
+        Some(_) => on_own_share(&joined),
     };
     local.then_some(joined)
 }
@@ -125,6 +125,7 @@ mod tests {
                 Path::new(r"C:\UNC\host.example\share\a")
             );
             for other in [
+                "//host.example",
                 "//host.example/share/a",
                 r"\\?\UNC\host.example\share\a",
                 "//?/UNC/host.example/share/a",
@@ -165,6 +166,9 @@ mod tests {
                 r"\\?\UNC\other.example\share\a",
                 r"\\.\pipe\a",
                 "//host.example",
+                "//other.example",
+                "//other.example//share/a",
+                r"\\other.example\",
                 "//?/UNC/other.example/share/a",
                 "//?/pipe/a",
             ] {
