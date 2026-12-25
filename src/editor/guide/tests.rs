@@ -424,3 +424,41 @@ impl Harness {
         entry.action = action;
     }
 }
+
+impl Harness {
+    /// The language server answers the request to format: the first two lines become one.
+    async fn server_formats(&mut self) {
+        let index = self.editor.guide_file_windows(None)[0].1;
+        let text = self.editor.buffer_manager[index].contents();
+        let end = text.lines().next().unwrap().len();
+        let response = crate::lsp::ResponseMessage {
+            id: 7,
+            result: serde_json::json!([{
+                "range": {
+                    "start": {"line": 0, "character": end},
+                    "end": {"line": 1, "character": 0},
+                },
+                "newText": " ",
+            }]),
+            request: None,
+        };
+        if let Some(action) = self.editor.formatting_action(&response) {
+            self.run(action).await;
+        }
+    }
+
+    /// An agent puts a line in front of the active file.
+    fn agent_edits(&mut self) {
+        let origin = crate::undo::EditOrigin::Agent {
+            session_id: "session".into(),
+            turn_id: "turn".into(),
+        };
+        let before = self.editor.current_buffer().contents();
+        let after = format!("from the agent\n{before}");
+        self.editor
+            .begin_transaction_with_origin("agent edit", origin);
+        self.editor
+            .replace_with_line_hunks(&crate::editing::line_hunks(&before, &after));
+        self.editor.commit_transaction_id().expect("a change");
+    }
+}

@@ -2,6 +2,7 @@
 //! through the project. The steps behind it wait.
 
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -17,11 +18,11 @@ use super::{
 };
 use crate::{
     buffer::BufferId,
-    command_palette::Effect,
-    editor::Editor,
+    editor::{save::FORMAT_LABEL, Editor},
     explore::{files_defining, repo_root},
     guide::reach::Command,
     ui::guide_light::Tone,
+    undo::EditOrigin,
     window::WindowId,
 };
 
@@ -58,19 +59,35 @@ impl Drop for Search {
 /// A command whose result comes from a language server or another program.
 pub(super) struct Late {
     pub(super) until: Instant,
-    before: String,
-    pub(super) window: WindowId,
-    pub(super) buffer: BufferId,
-    text: Option<String>,
+    window: WindowId,
+    buffer: BufferId,
     fact: usize,
-    /// Whether the result is a place worth naming.
-    place: bool,
-    /// For a save, the files that have to be on disk afterwards.
-    pub(super) saves: Option<Vec<BufferId>>,
-    /// A formatter that finds nothing to change has done its work. This is the message
-    /// from before, since a new one says that it failed.
-    formats: Option<Option<String>>,
+    awaits: Awaited,
+    /// The revision and the newest change of each file from before the result.
+    texts: HashMap<BufferId, (u64, Option<String>)>,
     look: Look,
+}
+
+/// What has to come. Someone else can change the same file in the meantime, and that is
+/// not the result.
+enum Awaited {
+    /// A jump, away from this place in the window.
+    Jump(Option<Shown>),
+    /// Formatting that finds nothing to change has done its work too. This is the message
+    /// from before, since a new one says that it failed.
+    Format(Option<String>),
+    /// The files that have to be on disk afterwards. They can be formatted first.
+    Save(Vec<BufferId>),
+}
+
+/// The line and column of the cursor in a window, and the buffer there.
+type Shown = (usize, usize, Option<BufferId>);
+
+/// An edit that the awaited request brought, as places in the undo history.
+pub(super) struct LateEdit {
+    pub(super) buffer: BufferId,
+    pub(super) before: Option<String>,
+    pub(super) after: Option<String>,
 }
 
 impl Editor {
@@ -136,23 +153,21 @@ impl Editor {
     }
 
     /// Goes on when the result of a step has come. Its fact is the next one.
-    pub(super) fn wait_for_result(
-        &mut self,
-        command: &Command,
-        effect: Option<Effect>,
-        outcome: &Outcome,
-    ) {
-        let Outcome { window, file, .. } = *outcome;
+    pub(super) fn wait_for_result(&mut self, command: &Command, outcome: &Outcome) {
+        let files = self.buffer_manager.iter();
         self.guide.late = Some(Late {
             until: Instant::now() + LATE,
-            before: self.late_print(window, file),
-            window,
-            buffer: file,
-            text: outcome.text.clone(),
+            window: outcome.window,
+            buffer: outcome.file,
             fact: self.guide.layer.exchange.facts.len(),
-            place: matches!(effect, Some(Effect::Moves | Effect::Edits)),
-            saves: outcome.saves.clone(),
-            formats: (command.id == FORMAT).then(|| self.last_error.clone()),
+            awaits: match &outcome.saves {
+                Some(files) => Awaited::Save(files.clone()),
+                None if command.id == FORMAT => Awaited::Format(self.last_error.clone()),
+                None => Awaited::Jump(self.shown_in(outcome.window)),
+            },
+            texts: files
+                .map(|file| (file.id(), (file.revision(), latest_change(file))))
+                .collect(),
             look: self.guide_look(),
         });
     }
@@ -170,61 +185,122 @@ impl Editor {
 
     /// Finishes a command whose result arrives after it ran.
     pub(super) fn look_for_late_result(&mut self) {
-        let Some(late) = &self.guide.late else {
+        let Some(mut late) = self.guide.late.take() else {
             return;
         };
-        let changed = self.late_print(late.window, late.buffer) != late.before;
-        // Formatting changes the text before the file is written, and that can fail.
-        let (over, worked) = match &late.saves {
-            Some(files) => {
+        let edits = self.edits_that_came(&late);
+        let formatted = !edits.is_empty();
+        let (over, worked) = match &mut late.awaits {
+            Awaited::Jump(from) => {
+                let now = self.shown_in(late.window);
+                let over = self.pending_definition_requests.is_empty();
+                let moved = now != *from;
+                // Without an answer yet, someone else moved it.
+                *from = now;
+                (over, over && moved)
+            }
+            Awaited::Format(message) => {
+                let over = !self.is_formatting(late.buffer);
+                (over, over && (formatted || *message == self.last_error))
+            }
+            Awaited::Save(files) => {
                 let over = !self.save_is_pending(files);
+                // Formatting changes the text before the file is written, and that can fail.
                 (over, over && !self.has_unsaved(files))
             }
-            None if changed => (true, true),
-            None => match &late.formats {
-                Some(message) => {
-                    let over = !self.is_formatting(late.buffer);
-                    (over, over && *message == self.last_error)
-                }
-                None => (false, false),
-            },
         };
+        let jumped = worked && matches!(late.awaits, Awaited::Jump(_));
+        self.note_late_places(&late, &edits, jumped);
         if !over && late.until > Instant::now() {
+            // What is different without the result was someone else's doing.
+            self.check_places();
+            self.guide.late = Some(late);
             return;
         }
-        let late = self.guide.late.take().expect("checked above");
         self.guide.dirty = true;
-        self.note_late_places(&late);
-        if changed {
-            self.note_guide_change(late.window, late.buffer, late.text);
+        if jumped || formatted {
+            self.note_guide_change(late.window, edits);
             self.light_up_changes(&late.look, None, Tone::Ember);
         }
-        if worked {
-            let name = self.guide_window_name(late.window);
-            let line = self
-                .window_manager
-                .window(late.window)
-                .map_or(0, |window| window.cursor_line() + 1);
-            if let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) {
-                fact.done = true;
-                if late.formats.is_some() && !changed {
-                    fact.text = format!("{}: nothing to change", fact.text);
-                } else if late.place {
-                    fact.text = format!("{}, line {line} of {name}", fact.text);
-                }
+        self.finish_late_fact(&late, worked, formatted);
+    }
+
+    /// Says what came of it.
+    fn finish_late_fact(&mut self, late: &Late, worked: bool, formatted: bool) {
+        let name = self.guide_window_name(late.window);
+        let line = self.shown_in(late.window).map_or(0, |shown| shown.0 + 1);
+        let message = self.message_after_command().map(|(_, text)| text);
+        self.guide.request.so_far.broken |= !worked;
+        let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) else {
+            return;
+        };
+        fact.done = worked;
+        if !worked {
+            let why = message.unwrap_or_else(|| match late.awaits {
+                Awaited::Save(_) => "not saved yet".into(),
+                _ => "nothing changed".into(),
+            });
+            fact.told = Some(fact.text.clone());
+            fact.text = format!("{}: {why}", fact.text);
+            return;
+        }
+        match late.awaits {
+            Awaited::Save(_) => {}
+            Awaited::Format(_) if !formatted => {
+                fact.text = format!("{}: nothing to change", fact.text);
             }
-        } else {
-            self.guide.request.so_far.broken = true;
-            let message = self.message_after_command().map(|(_, text)| text);
-            if let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) {
-                let why = message.unwrap_or_else(|| match late.saves {
-                    Some(_) => "not saved yet".into(),
-                    None => "nothing changed".into(),
-                });
-                fact.told = Some(fact.text.clone());
-                fact.text = format!("{}: {why}", fact.text);
+            _ => fact.text = format!("{}, line {line} of {name}", fact.text),
+        }
+    }
+
+    /// The edits of the awaited request. A server's answer counts only for the text that
+    /// it was asked about, so they come directly after that in the undo history.
+    fn edits_that_came(&self, late: &Late) -> Vec<LateEdit> {
+        let files = match &late.awaits {
+            Awaited::Jump(_) => &[],
+            Awaited::Format(_) => std::slice::from_ref(&late.buffer),
+            Awaited::Save(files) => files.as_slice(),
+        };
+        let edit = |id: &BufferId| {
+            let file = self.buffer_manager.iter().find(|file| file.id() == *id)?;
+            let (_, before) = late.texts.get(id)?;
+            let change = file.undo_history.first_change_since(before.as_deref())?;
+            let came =
+                matches!(change.origin, EditOrigin::Lsp { .. }) && change.label == FORMAT_LABEL;
+            came.then(|| LateEdit {
+                buffer: *id,
+                before: before.clone(),
+                after: Some(change.id.clone()),
+            })
+        };
+        files.iter().filter_map(edit).collect()
+    }
+
+    /// A result came late. The places that it left are certain, unless someone else
+    /// changed the text too.
+    fn note_late_places(&mut self, late: &Late, edits: &[LateEdit], jumped: bool) {
+        let now = self.text_places();
+        let edited = |id| edits.iter().find(|edit| edit.buffer == id);
+        let only_ours = |id| {
+            let file = self.buffer_manager.iter().find(|file| file.id() == id);
+            file.is_some_and(|file| match (edited(id), late.texts.get(&id)) {
+                (Some(edit), _) => latest_change(file) == edit.after,
+                (None, Some((revision, _))) => file.revision() == *revision,
+                // The jump opened it.
+                (None, None) => true,
+            })
+        };
+        let mut places = std::mem::take(&mut self.guide.places.cursors);
+        for (window, place) in &mut places {
+            let new = now.get(window).copied().flatten();
+            let ours = new.is_some_and(|(id, ..)| {
+                (edited(id).is_some() || (jumped && *window == late.window)) && only_ours(id)
+            });
+            if place.is_some() && ours {
+                *place = new;
             }
         }
+        self.guide.places.cursors = places;
     }
 
     /// Whether a save still waits for a language server to format the text.
@@ -244,22 +320,9 @@ impl Editor {
             .any(|file| files.contains(&file.id()) && file.is_dirty())
     }
 
-    /// What a late result can change, for comparing: the cursor and the file of one window,
-    /// and the text of one buffer.
-    fn late_print(&self, window: WindowId, buffer: BufferId) -> String {
-        let shown = self.window_manager.window(window).map(|window| {
-            let shows = self.buffer_manager.get(window.buffer_index);
-            (
-                window.cursor_line(),
-                window.cx,
-                shows.map(|buffer| buffer.id()),
-            )
-        });
-        let text = self
-            .buffer_manager
-            .iter()
-            .find(|file| file.id() == buffer)
-            .map(|file| (latest_change(file), file.is_dirty()));
-        format!("{shown:?} {text:?}")
+    fn shown_in(&self, window: WindowId) -> Option<Shown> {
+        let buffer = self.buffer_in(Some(window.0));
+        let window = self.window_manager.window(window)?;
+        Some((window.cursor_line(), window.cx, buffer))
     }
 }

@@ -10,11 +10,7 @@ use std::{
 
 use ropey::Rope;
 
-use super::{
-    done,
-    late::{Late, SEARCH},
-    refused,
-};
+use super::{done, late::SEARCH, refused};
 use crate::{
     buffer::BufferId,
     editor::{render_buffer::RenderBuffer, Action, ActiveBufferView, Editor, FocusTarget},
@@ -34,7 +30,7 @@ pub(super) struct Places {
     /// Where the cursor of each window with a file is, as the last step left it. `None`
     /// after someone else moved it or changed the text: then nobody knows which lines
     /// the next edit was meant for, until a step goes to a place again.
-    cursors: HashMap<WindowId, Option<TextPlace>>,
+    pub(super) cursors: HashMap<WindowId, Option<TextPlace>>,
 }
 
 impl Places {
@@ -54,7 +50,7 @@ struct Definition {
 }
 
 /// A buffer, its revision, and the line and column of the cursor.
-type TextPlace = (BufferId, u64, usize, usize);
+pub(super) type TextPlace = (BufferId, u64, usize, usize);
 
 /// A place to come back to.
 pub(super) struct Spot {
@@ -74,7 +70,7 @@ impl Editor {
         self.guide.places.cursors = self.text_places();
     }
 
-    fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
+    pub(super) fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
         let files = self.guide_file_windows(None).into_iter();
         files
             .filter_map(|(id, index)| {
@@ -84,19 +80,6 @@ impl Editor {
                 Some((id, Some(place)))
             })
             .collect()
-    }
-
-    /// A result came late. Red refuses the answer of a language server if someone else
-    /// changed the text in the meantime, so what changed is the work of the step.
-    pub(super) fn note_late_places(&mut self, late: &Late) {
-        let now = self.text_places();
-        let ours = |id| id == late.buffer || late.saves.iter().flatten().any(|one| *one == id);
-        for (window, place) in &mut self.guide.places.cursors {
-            let new = now.get(window).copied().flatten();
-            if place.is_some() && new.is_some_and(|new| *window == late.window || ours(new.0)) {
-                *place = new;
-            }
-        }
     }
 
     /// Before a step: whatever is not as the last one left it was someone else's doing.

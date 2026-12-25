@@ -515,10 +515,8 @@ async fn u_waits_for_a_late_result_of_a_running_answer() {
     assert!(h.is_answering() && h.editor.guide.late.is_some());
     assert!(!h.editor.window().wrap);
 
-    // Stands in for the edits that the language server sends.
     h.press(KeyCode::Backspace, KeyModifiers::NONE).await;
-    h.editor.pending_lsp_edit_requests.clear();
-    h.run(Action::JoinLines(2)).await;
+    h.server_formats().await;
     h.settle().await;
     assert!(h.is_answering() && h.text(file) != before);
     assert!(h.shows("u undo"), "{:#?}", h.rows());

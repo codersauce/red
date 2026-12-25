@@ -6,6 +6,7 @@ use ropey::Rope;
 
 use super::{
     done,
+    late::LateEdit,
     places::{line_after_changes, Spot},
     refused,
 };
@@ -125,14 +126,13 @@ impl Editor {
 
     /// Notes that a buffer's text changed since `before`, so that undo can go back.
     pub(super) fn note_guide_edit(&mut self, id: BufferId, before: Option<String>) {
-        let Some(after) = self
-            .buffer_manager
-            .iter()
-            .find(|buffer| buffer.id() == id)
-            .map(latest_change)
-        else {
-            return;
-        };
+        let mut files = self.buffer_manager.iter();
+        if let Some(after) = files.find(|file| file.id() == id).map(latest_change) {
+            self.note_edit_between(id, before, after);
+        }
+    }
+
+    fn note_edit_between(&mut self, id: BufferId, before: Option<String>, after: Option<String>) {
         let Some(checkpoint) = &mut self.guide.undo.checkpoint else {
             return;
         };
@@ -179,13 +179,10 @@ impl Editor {
     }
 
     /// Takes over a change that arrived after its command.
-    pub(super) fn note_guide_change(
-        &mut self,
-        window: WindowId,
-        buffer: BufferId,
-        text: Option<String>,
-    ) {
-        self.note_guide_edit(buffer, text);
+    pub(super) fn note_guide_change(&mut self, window: WindowId, edits: Vec<LateEdit>) {
+        for edit in edits {
+            self.note_edit_between(edit.buffer, edit.before, edit.after);
+        }
         let shows = self.buffer_in(Some(window.0));
         self.note_guide_windows();
         if let Some(checkpoint) = &mut self.guide.undo.checkpoint {

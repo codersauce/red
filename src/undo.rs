@@ -417,6 +417,19 @@ impl UndoHistory {
             .or_else(|| steps_up(target, self.current).map(|steps| (HistoryDirection::Redo, steps)))
     }
 
+    /// The transaction that came directly after another one, or after the oldest state with
+    /// `None`, on the way to the current state.
+    #[must_use]
+    pub(crate) fn first_change_since(
+        &self,
+        transaction_id: Option<&str>,
+    ) -> Option<&EditTransaction> {
+        let id_of = |index: usize| self.nodes[index].transaction.id.as_str();
+        std::iter::successors(self.current, |index| self.nodes[*index].parent)
+            .find(|index| self.nodes[*index].parent.map(id_of) == transaction_id)
+            .map(|index| &self.nodes[index].transaction)
+    }
+
     /// Borrows one node's transaction.
     #[must_use]
     pub fn node_transaction(&self, index: usize) -> Option<&EditTransaction> {

@@ -29,8 +29,6 @@ pub(super) struct Outcome {
     /// Where it ran, and the buffer that was there.
     pub(super) window: WindowId,
     pub(super) file: BufferId,
-    /// The newest change in that buffer from before.
-    pub(super) text: Option<String>,
     /// The line of the cursor afterwards.
     line: usize,
     /// Something is different, apart from going to its window.
@@ -293,7 +291,7 @@ impl Editor {
         };
         let title = self.title_of_step(command, entry, window);
         let from = self.guide_spot();
-        let (file, text) = (from.view.id, latest_change(self.current_buffer()));
+        let file = from.view.id;
         // Going to the window that it acts on is not yet what the user asked for.
         let untouched = self.guide_fingerprint();
         let place = self.guide_place();
@@ -334,7 +332,6 @@ impl Editor {
         let outcome = Outcome {
             window,
             file,
-            text,
             line,
             acted,
             arrived,
@@ -349,7 +346,7 @@ impl Editor {
             StepResult::Done(text) => (true, text),
             StepResult::Failed(text) => (false, text),
             StepResult::Later => {
-                self.wait_for_result(command, entry.effect, &outcome);
+                self.wait_for_result(command, &outcome);
                 (false, title.clone())
             }
         };
