@@ -10233,6 +10233,7 @@ impl Editor {
                     );
                     let completed_definition = match &msg {
                         InboundMessage::Message(response) => Some(response.id),
+                        InboundMessage::Error(error) => error.id,
                         InboundMessage::RequestError { id, .. } => Some(*id),
                         _ => None,
                     }
@@ -37528,6 +37529,52 @@ red.command {{
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 2);
+    }
+
+    #[tokio::test]
+    async fn jump_back_works_after_a_definition_request_ends_with_an_error() {
+        // The second one is asked again, until a newer one replaces it.
+        for (code, message) in [(-32603, "it failed"), (-32801, "content modified")] {
+            let (mut editor, responses, _requests) = lsp_progress_test_editor();
+            let mut frame =
+                RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+            let mut runtime = Runtime::new();
+            let mut ask = async || {
+                let id = editor
+                    .lsp
+                    .send_request("textDocument/definition", json!({}), /*force*/ true)
+                    .await
+                    .unwrap();
+                editor.pending_definition_requests.insert(id);
+                id
+            };
+            let ids = [ask().await, ask().await];
+            for (id, code, message) in [(ids[0], code, message), (ids[1], -32603, "it failed")] {
+                let error = crate::lsp::ResponseError {
+                    id: Some(id),
+                    code,
+                    message: message.to_string(),
+                    data: None,
+                    request: None,
+                };
+                responses.try_send(InboundMessage::Error(error)).unwrap();
+                for _ in 0..2 {
+                    editor
+                        .service_background(&mut frame, &mut runtime)
+                        .await
+                        .unwrap();
+                }
+                assert!(
+                    !editor.pending_definition_requests.contains(&id),
+                    "{message}"
+                );
+            }
+            editor
+                .execute(&Action::JumpBack, &mut frame, &mut runtime)
+                .await
+                .unwrap();
+            assert!(editor.deferred_jump_navigation.is_empty(), "{message}");
+        }
     }
 
     /// Types plain characters into a file, after running `first`.
