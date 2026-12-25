@@ -145,6 +145,27 @@ impl TerminalPane {
             && self.job.as_ref().is_none_or(|job| !job.is_running())
     }
 
+    /// Whether what a program prints here may write the user's clipboard. After an agent's
+    /// command it may not, even once the user has the terminal back, because something
+    /// the command left in the background can still print.
+    pub(super) fn may_copy(&self) -> bool {
+        let share = self.share.as_ref();
+        let is_handed_over = share.is_some_and(|share| share.access == TerminalAccess::Run);
+        self.agent.is_none() && !is_handed_over && !self.agent_ran
+    }
+
+    /// Called before the user's Enter. At the prompt it starts a command of their own, and
+    /// anywhere else it may only answer the agent's.
+    pub(super) fn note_enter(&mut self) {
+        let is_running = self.job.as_ref().is_some_and(Job::is_running);
+        // A job counts as running until the shell was quiet for a while. A shell that
+        // edits its line is back already.
+        let is_at_prompt = !self.session.is_busy()
+            && !self.session.is_in_command()
+            && (self.session.edits_line() || !is_running);
+        self.agent_ran &= !is_at_prompt;
+    }
+
     /// What the title says about the agent's command.
     pub(super) fn job_status(&self, now: Instant) -> (&'static str, String) {
         let Some(job) = &self.job else {
@@ -239,6 +260,7 @@ impl TerminalPane {
                 if is_there && (still || since(at) >= TYPING) {
                     let (done, _) = self.session.commands_done();
                     self.session.submit_command()?;
+                    self.agent_ran = true;
                     job.step = Step::Running(now, done);
                 } else if !is_there && since(at) >= ECHO_WAIT {
                     // Whatever the shell made of it is not what was asked for.

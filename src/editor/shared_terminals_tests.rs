@@ -5,6 +5,7 @@ use super::{
     },
     *,
 };
+use crate::clipboard::MemoryClipboardProvider;
 
 const WIDTH: usize = 130;
 
@@ -585,4 +586,53 @@ async fn a_program_that_replaced_the_shell_never_gets_the_agents_line() {
     assert!(error.is_ok_and(|error| error.contains("busy")));
     // Closing it would end a program, so Red asks first.
     assert!(s.pane().session.is_busy());
+}
+
+/// Programs copy with OSC 52.
+#[tokio::test]
+async fn the_agents_commands_never_write_the_users_clipboard() {
+    const COPY: &str = r"printf '\033]52;c;YWdlbnQ=\007'";
+    let mut s = Shell::new().await;
+    let clipboard = Arc::new(std::sync::Mutex::new(None));
+    s.h.editor.config.clipboard.enabled = true;
+    s.h.editor.clipboard = Box::new(MemoryClipboardProvider::from(Arc::clone(&clipboard)));
+    let nothing_copied = || clipboard.lock().unwrap().is_none();
+
+    // While the agent has the terminal.
+    s.hand_over();
+    let reply = s.run(&format!("{COPY}; echo sho''wn"));
+    s.reply(reply).await.unwrap();
+    assert!(s.text().contains("\nshown"));
+    assert!(nothing_copied());
+
+    // Taken back while the command waits for an answer: the user's Enter starts nothing new.
+    let reply = s.run(&format!("printf 'go? '; read -r x; {COPY}; echo rea''d"));
+    s.until(|s| s.text().contains("\ngo? ")).await;
+    s.take_back().await;
+    s.reply(reply).await.unwrap();
+    s.type_text("on\n");
+    s.until(|s| s.text().contains("\nread")).await;
+    assert!(nothing_copied());
+
+    // After the command ended, from something it left in the background.
+    s.until(|s| s.pane().is_idle()).await;
+    s.hand_over();
+    let folder = tempfile::tempdir().unwrap();
+    let go = folder.path().join("go");
+    let reply = s.run(&format!(
+        "(until [ -e '{}' ]; do sleep 0.05; done; {COPY}; echo la''te) &",
+        go.display()
+    ));
+    s.reply(reply).await.unwrap();
+    s.take_back().await;
+    s.take_back().await;
+    assert!(s.pane().share.is_none() && s.pane().job.is_none());
+    std::fs::write(&go, "").unwrap();
+    s.until(|s| s.text().contains("late\n")).await;
+    assert!(nothing_copied());
+
+    // The user's own command copies as before.
+    s.type_text("printf '\\033]52;c;bWluZQ==\\007'; echo mi''ne\n");
+    s.until(|s| s.text().contains("\nmine")).await;
+    assert_eq!(clipboard.lock().unwrap().as_deref(), Some("mine"));
 }
