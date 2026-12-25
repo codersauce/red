@@ -42,8 +42,11 @@ const READ_CHUNK: usize = 64 * 1024;
 const QUEUED_CHUNKS: usize = 16;
 /// A program that starts a synchronized frame and stalls must not freeze the window.
 const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
-/// A background job can keep the PTY open after the shell exits.
-const EXIT_DRAIN: Duration = Duration::from_millis(100);
+/// A background job can keep the PTY open after the shell exits. On a busy computer the
+/// last output of the program itself can also take a while.
+const EXIT_DRAIN: Duration = Duration::from_millis(500);
+/// The same for a background job that never stops printing.
+const MAX_EXIT_DRAIN: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const HANGUP_GRACE: Duration = Duration::from_millis(500);
 
@@ -319,6 +322,11 @@ impl TerminalSession {
         for name in ["LINES", "COLUMNS", "TERMCAP"] {
             command.env_remove(name);
         }
+        // First, because macOS drops the output of a program that ends before anyone reads
+        // it, while this side of the terminal is still open here.
+        let reader = pair.master.try_clone_reader()?;
+        let (output_tx, output) = mpsc::sync_channel(QUEUED_CHUNKS);
+        spawn_thread("terminal-read", move || read_output(reader, &output_tx))?;
         let mut child = pair
             .slave
             .spawn_command(command)
@@ -327,12 +335,9 @@ impl TerminalSession {
 
         let pid = child.process_id();
         let killer = child.clone_killer();
-        let reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
-        let (output_tx, output) = mpsc::sync_channel(QUEUED_CHUNKS);
         let (input, input_rx) = mpsc::channel();
         let (exit_tx, exit) = mpsc::channel();
-        spawn_thread("terminal-read", move || read_output(reader, &output_tx))?;
         spawn_thread("terminal-write", move || write_input(writer, &input_rx))?;
         spawn_thread("terminal-wait", move || {
             let code = child.wait().map_or(1, |status| status.exit_code());
@@ -667,10 +672,8 @@ impl TerminalSession {
         let mut pumped = Pumped::default();
         let started = Instant::now();
         let mut drained = self.process.is_none();
-        while started.elapsed() < PUMP_BUDGET {
-            let Some(process) = &mut self.process else {
-                break;
-            };
+        let mut waits_for_more = false;
+        while let Some(process) = &mut self.process {
             match process.output.try_recv() {
                 Ok(bytes) => {
                     if matches!(
@@ -686,11 +689,17 @@ impl TerminalSession {
                     self.dirty = true;
                     self.apply_events(&mut pumped);
                 }
-                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Empty) => {
+                    waits_for_more = true;
+                    break;
+                }
                 Err(TryRecvError::Disconnected) => {
                     drained = true;
                     break;
                 }
+            }
+            if started.elapsed() >= PUMP_BUDGET {
+                break;
             }
         }
         if self.exited.is_none() {
@@ -705,7 +714,12 @@ impl TerminalSession {
             }
         }
         if let Some((status, at)) = self.exited {
-            if !self.exit_reported && (drained || at.elapsed() >= EXIT_DRAIN) {
+            let patience = if waits_for_more {
+                EXIT_DRAIN
+            } else {
+                MAX_EXIT_DRAIN
+            };
+            if !self.exit_reported && (drained || at.elapsed() >= patience) {
                 self.exit_reported = true;
                 pumped.exited = Some(status);
             }

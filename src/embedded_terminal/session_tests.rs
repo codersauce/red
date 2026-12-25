@@ -658,3 +658,58 @@ fn a_command_typed_for_the_user_runs_in_their_shell() {
         assert!(output.contains("it's 42\na  b"), "{shell}: {output}");
     }
 }
+
+/// The exit and the last output come from different threads.
+#[test]
+fn the_exit_waits_for_output_that_is_late() {
+    let (output, output_rx) = tokio::sync::mpsc::channel(4);
+    let (exit, exit_rx) = mpsc::channel();
+    let (control, _control_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut session = TerminalSession::screen(&ScreenOptions {
+        cols: 20,
+        rows: 4,
+        scrollback_lines: 10,
+        colors: TerminalColors::default(),
+    })
+    .unwrap();
+    session.attach(RemoteProcess {
+        output: output_rx,
+        exit: exit_rx,
+        control,
+    });
+    exit.send(ExitStatus { code: 2 }).unwrap();
+    assert_eq!(session.pump().exited, None);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(session.pump().exited, None);
+    output.try_send(b"built".to_vec()).unwrap();
+    drop(output);
+    assert_eq!(session.pump().exited, Some(ExitStatus { code: 2 }));
+    assert!(session.output().unwrap().contains("built"));
+}
+
+/// A job left in the background keeps the output open.
+#[test]
+fn a_silent_background_job_does_not_hide_the_exit() {
+    let mut session = TerminalSession::spawn(SpawnOptions {
+        shell: "/bin/sh".into(),
+        command: Some("sleep 5 & exit 3".into()),
+        cwd: std::env::temp_dir(),
+        for_agent: false,
+        screen: ScreenOptions {
+            cols: 20,
+            rows: 4,
+            scrollback_lines: 10,
+            colors: TerminalColors::default(),
+        },
+    })
+    .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = session.pump().exited {
+            break status;
+        }
+        assert!(started.elapsed() < Duration::from_secs(4), "still waits");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(status.code, 3);
+}
