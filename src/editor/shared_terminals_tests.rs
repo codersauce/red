@@ -8,6 +8,9 @@ use super::{
 use crate::clipboard::MemoryClipboardProvider;
 
 const WIDTH: usize = 130;
+/// Rounds of 5 ms to wait for something. Only a test that fails needs all of them, so there
+/// are enough for a busy computer.
+const PATIENCE: usize = 6000;
 
 /// An editor with a real shell of the user's, and an agent that knows nothing of it.
 struct Shell {
@@ -25,6 +28,8 @@ impl Shell {
         let mut screen = RenderBuffer::new(WIDTH, 24, &Style::default());
         h.editor.open_terminal(None, &mut screen).await.unwrap();
         let id = h.editor.current_buffer().id();
+        let error = &h.editor.last_error;
+        assert!(h.editor.terminals.pane(id).is_some(), "{error:?}");
         let mut shell = Self {
             h,
             screen,
@@ -43,7 +48,7 @@ impl Shell {
 
     /// Lets real time pass until something is so.
     async fn until(&mut self, done: impl Fn(&mut Self) -> bool) {
-        for _ in 0..1000 {
+        for _ in 0..PATIENCE {
             self.h.now = Instant::now();
             self.h
                 .editor
@@ -59,8 +64,42 @@ impl Shell {
         panic!("timed out: {}", self.text());
     }
 
+    /// Lets real time pass until a prompt shows below `row`, where the cursor was. An older
+    /// prompt says nothing about what the shell still does.
+    async fn until_prompt_below(&mut self, row: usize) {
+        self.until(|s| s.pane().session.position().cursor.0 > row && s.is_at_prompt())
+            .await;
+    }
+
+    /// An idle shell alone can still be about to show its prompt.
+    fn is_at_prompt(&mut self) -> bool {
+        self.pane().is_idle() && self.pane().session.prompt().is_some()
+    }
+
+    /// Sets when the agent's line began to appear at the prompt, if it is there.
+    fn line_appears_from(&mut self, start: Instant) -> bool {
+        let step = self.pane().job.as_mut().map(|job| &mut job.step);
+        let Some(Step::Typed(at, _)) = step else {
+            return false;
+        };
+        *at = start;
+        true
+    }
+
+    /// Lets the agent's line arrive at the prompt, but not appear or run. A slow computer
+    /// could otherwise look too late.
+    async fn until_line_is_held(&mut self) {
+        self.until(|s| s.line_appears_from(Instant::now() + Duration::from_secs(3600)))
+            .await;
+        self.until(|s| {
+            let line = s.pane().job.as_ref().map(|job| job.line.clone());
+            line.is_some_and(|line| s.text().contains(&line))
+        })
+        .await;
+    }
+
     async fn reply(&mut self, mut reply: Reply) -> Result<Value, String> {
-        for _ in 0..1000 {
+        for _ in 0..PATIENCE {
             if let Ok(result) = reply.try_recv() {
                 return result;
             }
@@ -244,16 +283,10 @@ async fn a_shell_handed_over_runs_whole_lines_until_it_is_taken_back() {
 
     let reply = s.run("cd / && pwd && echo \"it's done\"");
     // The line uncovers itself before it runs.
-    s.until(|s| {
-        matches!(
-            s.pane().job.as_ref().map(|job| job.step),
-            Some(Step::Typed(..))
-        )
-    })
-    .await;
-    s.until(|s| s.text().contains("it's done\"")).await;
+    s.until_line_is_held().await;
     let first = s.drawn();
     assert!(!first.contains("it's done"), "{first}");
+    assert!(s.line_appears_from(Instant::now()));
     let report = s.reply(reply).await.unwrap();
     assert_eq!(report["terminal"], "@shell");
     assert_eq!(report["folder"], "/");
@@ -290,13 +323,9 @@ async fn a_shell_handed_over_runs_whole_lines_until_it_is_taken_back() {
 #[tokio::test]
 async fn nothing_runs_if_the_prompt_does_not_show_the_line() {
     let mut s = Shell::new().await;
+    let row = s.pane().session.position().cursor.0;
     s.type_text("stty -echo\n");
-    let first = s.pane().session.position().cursor.0;
-    s.until(|s| {
-        let is_next = s.pane().session.position().cursor.0 > first;
-        is_next && s.pane().is_idle() && s.pane().session.prompt().is_some()
-    })
-    .await;
+    s.until_prompt_below(row).await;
     s.hand_over();
     let reply = s.run("echo unseen > /dev/null; echo ran");
     let error = s.reply(reply).await.unwrap_err();
@@ -377,20 +406,21 @@ async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
     let mut s = Shell::new().await;
     for typed in [true, false] {
         s.hand_over();
-        let row = s.pane().session.position().cursor.0;
         let reply = s.run("echo mis''placed");
         if typed {
-            s.until(|s| s.text().contains("mis''placed")).await;
+            s.until_line_is_held().await;
+            // From here on, it would run if nothing stopped it.
+            assert!(s.line_appears_from(Instant::now()));
         }
+        // The agent's command can already have got a new prompt. Taking the terminal back
+        // then leads to another one.
+        let row = s.pane().session.position().cursor.0;
         s.take_back().await;
         let error = s.reply(reply).await.unwrap_err();
         assert!(error.contains("before the command ran"), "{error}");
         // The user gets a clean prompt, and longer than the typing takes nothing runs. A
         // shell can drop what arrives while it still handles the Ctrl-C.
-        s.until(|s| {
-            s.pane().session.position().cursor.0 > row && s.pane().session.prompt().is_some()
-        })
-        .await;
+        s.until_prompt_below(row).await;
         s.type_text("echo mi''ne\n");
         s.until(|s| s.text().contains("mine")).await;
         std::thread::sleep(TYPING + Duration::from_millis(100));
@@ -399,7 +429,7 @@ async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
         assert!(s.pane().job.is_none());
         s.type_text("clear\n");
         s.take_back().await;
-        s.until(|s| s.pane().is_idle() && !s.text().contains("mine"))
+        s.until(|s| s.is_at_prompt() && !s.text().contains("mine"))
             .await;
     }
 }
@@ -414,8 +444,11 @@ async fn a_command_that_did_not_start_never_runs_after_the_turn_is_stopped() {
         s.hand_over();
         let reply = s.run("echo mis''placed");
         if typed {
-            s.until(|s| s.text().contains("mis''placed")).await;
+            s.until_line_is_held().await;
+            // From here on, it would run if nothing stopped it.
+            assert!(s.line_appears_from(Instant::now()));
         }
+        let row = s.pane().session.position().cursor.0;
         drop(reply);
         let stopped = Instant::now();
         let enough = CLEARING + TYPING + Duration::from_millis(200);
@@ -424,6 +457,7 @@ async fn a_command_that_did_not_start_never_runs_after_the_turn_is_stopped() {
         assert!(s.pane().job.is_none());
 
         // The terminal is still the agent's, with a clean prompt.
+        s.until_prompt_below(row).await;
         let reply = s.run("echo fi''ne");
         let report = s.reply(reply).await.unwrap();
         assert!(
@@ -432,7 +466,7 @@ async fn a_command_that_did_not_start_never_runs_after_the_turn_is_stopped() {
         );
         s.take_back().await;
         s.type_text("clear\n");
-        s.until(|s| s.pane().is_idle() && !s.text().contains("fine"))
+        s.until(|s| s.is_at_prompt() && !s.text().contains("fine"))
             .await;
     }
 }
@@ -497,13 +531,16 @@ async fn text_before_a_read_is_not_taken_for_a_prompt() {
     assert!(busy.try_recv().unwrap().unwrap_err().contains("busy"));
     s.take_back().await;
     s.type_text("teal\n");
-    s.until(|s| s.text().contains("\ngot teal")).await;
+    s.until(|s| s.text().contains("\ngot teal\n") && s.is_at_prompt())
+        .await;
     drop(reply);
 
-    // One the user left waiting does not get the agent's command either.
-    s.until(|s| s.pane().is_idle()).await;
+    // One the user left waiting does not get the agent's command either. Some shells never
+    // edit their line, so that alone does not say that this one reads.
+    let row = s.pane().session.position().cursor.0;
     s.type_text("read -r y\n");
-    s.until(|s| !s.pane().session.edits_line()).await;
+    s.until(|s| s.pane().session.position().cursor.0 > row && !s.pane().session.edits_line())
+        .await;
     s.hand_over();
     let reply = s.run("echo \"y is $y.\"");
     let report = s.reply(reply).await.unwrap();
@@ -539,7 +576,7 @@ async fn a_shell_that_ends_answers_the_agent() {
     let mut reply = s.run("exit");
     // Its window closes with it, as after any `exit`.
     let mut result = None;
-    for _ in 0..1000 {
+    for _ in 0..PATIENCE {
         s.h.now = Instant::now();
         s.h.editor.service_terminals(&mut s.screen).await.unwrap();
         s.h.wait(0);
@@ -618,10 +655,9 @@ async fn the_agents_commands_never_write_the_users_clipboard() {
         }
         assert_eq!(s.reply(reply).await.is_ok(), taken == 1);
         s.type_text(&format!("{answer}\n"));
-        s.until(|s| s.text().contains(&format!("\ngot-{answer}")))
+        s.until(|s| s.text().contains(&format!("\ngot-{answer}\n")) && s.is_at_prompt())
             .await;
         assert!(nothing_copied(), "{answer}");
-        s.until(|s| s.pane().is_idle()).await;
         s.hand_over();
     }
 
