@@ -706,25 +706,9 @@ async fn run<H: CodexToolHost>(
     let mut output = BufReader::new(child.stdout.take().context("Codex stdout is unavailable")?);
 
     let result: Result<()> = async {
-        let initialized = request(
-        &mut input,
-        &mut output,
-        json!({
-            "id": "red-initialize",
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "red",
-                    "title": "Red Editor",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {"experimentalApi": true}
-            }
-        }),
-        "red-initialize",
-    )
-        .await
-        .context("Codex app-server initialization failed")?;
+        let initialized = initialize(&mut input, &mut output)
+            .await
+            .context("Codex app-server initialization failed")?;
         if let Some((_, version)) = initialized
             .pointer("/result/userAgent")
             .and_then(Value::as_str)
@@ -2787,6 +2771,26 @@ async fn send_tool_error(
     message: impl Into<String>,
 ) -> Result<()> {
     send_tool_result(input, id, Err(tool_error::encode(tool, context, message))).await
+}
+
+/// The first request of every session. Codex waits for `initialized` after it.
+pub(crate) async fn initialize(
+    input: &mut (impl AsyncWrite + Unpin),
+    output: &mut (impl AsyncBufRead + Unpin),
+) -> Result<Value> {
+    let message = json!({
+        "id": "red-initialize",
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "red",
+                "title": "Red Editor",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "capabilities": {"experimentalApi": true}
+        }
+    });
+    request(input, output, message, "red-initialize").await
 }
 
 pub(crate) async fn request(

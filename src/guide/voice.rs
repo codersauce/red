@@ -13,7 +13,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::mpsc,
 };
@@ -23,6 +23,7 @@ use crate::{
     claude::launch::MINIMUM_VERSION,
     codex::{self, SETUP_TIMEOUT},
     config::AgentConfig,
+    framing,
     ui::guide::NAME,
     utils,
 };
@@ -337,13 +338,7 @@ async fn codex(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result
     let output = &mut program.output;
     let cwd = program.directory.path();
     let setup = tokio::time::timeout(SETUP_TIMEOUT, async {
-        codex::request(input, output, json!({
-            "id": "red-initialize", "method": "initialize",
-            "params": {
-                "clientInfo": {"name": "red", "title": "Red Editor", "version": env!("CARGO_PKG_VERSION")},
-                "capabilities": {"experimentalApi": true},
-            },
-        }), "red-initialize").await?;
+        codex::initialize(input, output).await?;
         codex::write_message(input, &json!({"method": "initialized", "params": {}})).await?;
         let config = codex::request(
             input,
@@ -569,10 +564,7 @@ fn codex_model(models: &[Value]) -> (Option<String>, Option<String>) {
 // Framing ----------------------------------------------------------------------
 
 async fn send(input: &mut ChildStdin, frame: &Value) -> Result<()> {
-    let mut line = serde_json::to_vec(frame)?;
-    line.push(b'\n');
-    input.write_all(&line).await?;
-    input.flush().await?;
+    framing::write_frame(input, &framing::json_line(frame)?).await?;
     Ok(())
 }
 
