@@ -532,9 +532,12 @@ impl Confirmation {
     /// Whether a key is part of what the user did before they saw the options: one that
     /// came too early, is held down, or belongs to words still being typed.
     fn is_early(&mut self, key: &KeyEvent) -> bool {
-        let ConfirmationTarget::Choices { .. } = self.target else {
+        // Arrows and Tab only move, so holding them down is fine.
+        if !matches!(self.target, ConfirmationTarget::Choices { .. })
+            || !matches!(key.code, KeyCode::Char(_) | KeyCode::Enter)
+        {
             return false;
-        };
+        }
         let now = Instant::now();
         let earlier = self.early_key.filter(|early| early.code == key.code);
         // It takes a while until a key begins to repeat. Then it does so quickly.
@@ -1292,6 +1295,15 @@ mod tests {
             KeyEventKind::Repeat,
         ));
         assert_eq!(dialog.handle_event(&repeat), ignored);
+
+        // Holding an arrow down moves as soon as the options count.
+        let mut dialog = new();
+        dialog.handle_event(&key(KeyCode::Right));
+        assert_eq!(dialog.selected, 0);
+        dialog.arm_now();
+        dialog.handle_event(&key(KeyCode::Right));
+        assert_eq!(dialog.selected, 1);
+        assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), yes);
 
         // Someone who starts to write over the dialog: "l" moves and Enter accepts.
         let mut dialog = new();
