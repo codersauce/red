@@ -29,7 +29,7 @@ use crate::{
     log,
     plugin::Runtime,
     theme::Style,
-    window::{Window, WindowId, WindowManager},
+    window::{Direction, Window, WindowId, WindowManager},
 };
 use crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
@@ -72,7 +72,7 @@ pub(super) struct TerminalManager {
     /// Oldest first; the last one used is what the toggle returns to.
     panes: Vec<TerminalPane>,
     /// Where the toggle came from.
-    return_to: Option<FocusTarget>,
+    pub(super) return_to: Option<FocusTarget>,
     /// The last terminal that lost its window to another one, and that one.
     covered: Option<(BufferId, BufferId)>,
     /// What the window of the newest terminal showed before, if it is not a new split.
@@ -264,6 +264,35 @@ impl TerminalPane {
     }
 }
 
+/// The word that names the program of a command line. Names are shown, and agents see
+/// them, so it must never be a part of anything else, such as `secret` in
+/// `TOKEN=secret npm start`. `None` if that is not certain.
+fn program_word(line: &str) -> Option<String> {
+    // Only a shell can tell where a word ends that has one of these in it.
+    let is_plain = |word: &str| !word.contains([';', '&', '|', '<', '>', '(', ')', '`', '$', '\\']);
+    let is_name = |name: &str| {
+        let name = name.trim_end_matches('+');
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let first = line.split_whitespace().next()?;
+    if !first.contains(['=', '\'', '"']) {
+        return is_plain(first).then(|| first.to_string());
+    }
+    for word in shlex::split(line)? {
+        if !is_plain(&word) {
+            return None;
+        }
+        match word.split_once('=') {
+            Some((name, _)) if is_name(name) => {}
+            Some(_) => return None,
+            None => return Some(word),
+        }
+    }
+    None
+}
+
 impl TerminalManager {
     /// The window opened from a command the agent runs.
     pub(super) fn agent_pane(&mut self, key: &CommandKey) -> Option<&mut TerminalPane> {
@@ -299,14 +328,17 @@ impl TerminalManager {
         let Some(pane) = self.pane(id) else {
             return;
         };
-        let program = pane.command.as_deref().and_then(|line| {
-            let word = line.split_whitespace().next()?;
+        let program = |line: &str| {
+            let word = program_word(line)?;
             let word = word.rsplit('/').next()?;
             let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
             let word: String = word.chars().filter(|c| is_plain(*c)).take(16).collect();
             (!word.is_empty()).then_some(word)
-        });
-        let base = program.unwrap_or_else(|| "shell".to_string());
+        };
+        let base = match pane.command.as_deref() {
+            Some(line) => program(line).unwrap_or_else(|| "terminal".to_string()),
+            None => "shell".to_string(),
+        };
         let handle = std::iter::once(base.clone())
             .chain((2..).map(|number| format!("{base}-{number}")))
             .find(|handle| {
@@ -346,6 +378,12 @@ impl TerminalManager {
     pub(super) fn clear(&mut self) {
         self.panes.clear();
     }
+
+    /// Ends one terminal. Its buffer and windows are the caller's business.
+    pub(super) fn end(&mut self, id: BufferId) {
+        self.panes.retain(|pane| pane.buffer_id != id);
+        self.covered.take_if(|(_, by)| *by == id);
+    }
 }
 
 impl Editor {
@@ -357,7 +395,7 @@ impl Editor {
     }
 
     /// The live terminal in the active window, whoever has the keyboard.
-    fn active_live_terminal(&self) -> Option<BufferId> {
+    pub(super) fn active_live_terminal(&self) -> Option<BufferId> {
         self.window_terminal(self.window())
             .filter(|id| self.terminals.is_live(*id))
     }
@@ -369,6 +407,7 @@ impl Editor {
             return false;
         }
         self.keyboard_shortcuts.is_none()
+            && !self.guide_has_keyboard()
             && self.substitute_confirmation.is_none()
             && self.pane_resize_mode.is_none()
             && !self.has_term()
@@ -393,6 +432,11 @@ impl Editor {
             if !matches!(event, Event::Paste(_)) {
                 return None;
             }
+        }
+        let pressed = matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release);
+        if pressed && self.pane_resize_mode.is_some() {
+            // The user is resizing this window, not typing into it.
+            return None;
         }
         let Some(id) = self.focused_terminal() else {
             return self.frozen_terminal_key(event);
@@ -785,6 +829,16 @@ impl Editor {
         command: Option<String>,
         screen: &mut RenderBuffer,
     ) -> anyhow::Result<()> {
+        self.open_terminal_at(command, Place::Own, screen).await
+    }
+
+    /// Opens a terminal in the given place and focuses it.
+    pub(super) async fn open_terminal_at(
+        &mut self,
+        command: Option<String>,
+        place: Place,
+        screen: &mut RenderBuffer,
+    ) -> anyhow::Result<()> {
         let shell = self
             .config
             .terminal
@@ -797,7 +851,7 @@ impl Editor {
                 .map_or(shell.clone(), |name| name.to_string_lossy().into_owned())
         });
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.show_new_terminal(&label, Place::Own, command.as_deref()) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, place, command.as_deref()) else {
             return self.render(screen);
         };
 
@@ -987,7 +1041,7 @@ impl Editor {
     }
 
     /// Shows a buffer in the window of another terminal.
-    fn show_in_window(&mut self, at: usize, index: usize, behind: bool) {
+    pub(super) fn show_in_window(&mut self, at: usize, index: usize, behind: bool) {
         let before = self.window_manager.active_stable_window_id();
         self.set_active_window(at);
         let window = self.window().id;
@@ -1029,6 +1083,20 @@ impl Editor {
             Place::Here => {
                 self.select_buffer(index);
                 true
+            }
+            Place::Beside(side) => {
+                self.terminals.replaced = None;
+                self.update_window_layout(|windows| {
+                    // A split puts the new window to the right or below.
+                    match side {
+                        Direction::Left | Direction::Right => windows.split_vertical(index),
+                        Direction::Up | Direction::Down => windows.split_horizontal(index),
+                    }?;
+                    if matches!(side, Direction::Left | Direction::Up) {
+                        windows.swap_adjacent(side);
+                    }
+                    Some(())
+                })
             }
             Place::Own => self.place_terminal(index, /*of_agent*/ false, false, command),
             Place::Split => self.place_terminal(index, /*of_agent*/ true, false, None),
@@ -1491,7 +1559,8 @@ impl Editor {
             })
             .collect();
         for (id, finished) in ids {
-            if finished && self.terminal_window(id).is_none() {
+            let gone = self.terminal_window(id).is_none() && !self.guide_can_bring_back(id);
+            if finished && gone {
                 self.drop_hidden_buffer(id);
             }
             if self.preview_buffer_index(id).is_none() {
@@ -1587,17 +1656,23 @@ impl Editor {
         self.terminals
             .panes
             .iter()
-            .filter(|pane| pane.exit.is_none() && pane.session.is_busy())
-            .map(|pane| {
-                let title = pane.session.title();
-                if pane.command.is_some() || title.is_empty() {
-                    pane.label.clone()
-                } else {
-                    title.to_string()
-                }
-            })
+            .filter_map(|pane| self.busy_terminal_name(pane.buffer_id))
             .chain(self.agent_watch.busy_commands())
             .collect()
+    }
+
+    /// What runs in a terminal. `None` at an idle prompt.
+    pub(super) fn busy_terminal_name(&self, id: BufferId) -> Option<String> {
+        let pane = self.terminals.pane(id)?;
+        if !self.terminal_is_busy(id) {
+            return None;
+        }
+        let title = pane.session.title();
+        Some(if pane.command.is_some() || title.is_empty() {
+            pane.label.clone()
+        } else {
+            title.to_string()
+        })
     }
 
     pub(super) fn terminal_is_busy(&self, id: BufferId) -> bool {

@@ -7,9 +7,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::analyze::{analyze, Analysis, Role};
+use super::analyze::{analyze, definitions_named, spoken_name, Analysis, Role};
 use crate::highlighter::LanguageRegistry;
+use rayon::prelude::*;
 
 pub const MAX_SCAN_FILES: usize = 400;
 const MAX_FILE_BYTES: u64 = 512 * 1024;
@@ -270,7 +272,7 @@ impl Index {
         let paths: Vec<PathBuf> = if let Some(only) = only {
             only.to_vec()
         } else {
-            workspace_files(root, registry)
+            workspace_files(root, registry, &AtomicBool::new(false))
         };
         if paths.len() > MAX_SCAN_FILES {
             self.truncated = true;
@@ -375,7 +377,64 @@ pub fn repo_root(start: &Path) -> Option<PathBuf> {
     git(dir, &["rev-parse", "--show-toplevel"]).map(PathBuf::from)
 }
 
-fn workspace_files(root: &Path, registry: &LanguageRegistry) -> Vec<PathBuf> {
+/// Files of a project that define a name, the likeliest first.
+///
+/// Files like `from` and near it come first, and tests and examples last: a person who says
+/// "the main function" means the one of the program they are working on.
+///
+/// Reads the whole project, so `stop` can end it early. Then the list may be incomplete.
+pub fn files_defining(
+    root: &Path,
+    from: &Path,
+    registry: &LanguageRegistry,
+    wanted: &str,
+    stop: &AtomicBool,
+) -> Vec<PathBuf> {
+    const MAX_BYTES: u64 = 4 * 1024 * 1024;
+    let words: Vec<_> = spoken_name(wanted).split('_').map(regex::escape).collect();
+    let Ok(mention) = regex::Regex::new(&format!(r"(?i)\b_*{}_*\b", words.join("[_-]*"))) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = workspace_files(root, registry, stop)
+        .into_par_iter()
+        .filter(|path| {
+            !stop.load(Ordering::Relaxed)
+                && path.metadata().is_ok_and(|meta| meta.len() <= MAX_BYTES)
+                && std::fs::read_to_string(path).is_ok_and(|source| {
+                    // Reading is cheap and parsing is not.
+                    mention.is_match(&source)
+                        && path_language(registry, path)
+                            .and_then(|id| definitions_named(registry, id, &source, wanted))
+                            .is_some_and(|found| found.iter().any(|one| one.exact))
+                })
+        })
+        .collect();
+    let near = from.parent().unwrap_or(root);
+    found.sort_by_cached_key(|path| {
+        let local = path.strip_prefix(root).unwrap_or(path);
+        let aside = local.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some("test" | "tests" | "examples" | "benches" | "fixtures" | "testdata")
+            )
+        });
+        let shared = path
+            .components()
+            .zip(near.components())
+            .take_while(|(a, b)| a == b)
+            .count();
+        (
+            aside,
+            path.extension() != from.extension(),
+            std::cmp::Reverse(shared),
+            local.components().count(),
+            local.to_path_buf(),
+        )
+    });
+    found
+}
+
+fn workspace_files(root: &Path, registry: &LanguageRegistry, stop: &AtomicBool) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true)
@@ -383,6 +442,9 @@ fn workspace_files(root: &Path, registry: &LanguageRegistry) -> Vec<PathBuf> {
         .max_depth(Some(16))
         .build();
     for entry in walker.flatten() {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
@@ -594,5 +656,33 @@ mod tests {
             .iter()
             .all(|path| path.ends_with("kept.rs")));
         assert!(!index.pr_summary.is_empty() || index.pr_base.as_deref() == Some("HEAD"));
+    }
+
+    #[test]
+    fn finds_the_files_of_names_with_underscores_at_the_edges() {
+        let project = tempfile::tempdir().unwrap();
+        let source =
+            "class Shop:\n    def __init__(self):\n        pass\n\n\ndef _tidy__up_():\n    pass\n";
+        let file = project.path().join("shop.py");
+        std::fs::write(&file, source).unwrap();
+        std::fs::write(
+            project.path().join("other.py"),
+            "def init_all():\n    pass\n",
+        )
+        .unwrap();
+        let find = |name: &str| {
+            let (from, stop) = (project.path().join("-"), AtomicBool::new(false));
+            files_defining(
+                project.path(),
+                &from,
+                &LanguageRegistry::bundled(),
+                name,
+                &stop,
+            )
+        };
+        for name in ["__init__", "init", "_tidy__up_", "tidy up", "Shop"] {
+            assert_eq!(find(name), [file.as_path()], "{name}");
+        }
+        assert!(find("tidy").is_empty());
     }
 }

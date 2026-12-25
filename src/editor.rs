@@ -60,6 +60,7 @@ mod file_vim;
 mod file_watch;
 #[cfg(test)]
 mod filetype_tests;
+mod guide;
 mod hover;
 mod image_frame;
 mod indentation;
@@ -1167,14 +1168,17 @@ fn expanded_path_string(path: &str) -> anyhow::Result<String> {
 fn open_external_url(url: &str) -> std::io::Result<tokio::process::Child> {
     #[cfg(target_os = "macos")]
     {
-        return tokio::process::Command::new("open")
+        // A test must not open a browser.
+        return tokio::process::Command::new(if cfg!(test) { "true" } else { "open" })
             .arg("--")
             .arg(url)
             .spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        return tokio::process::Command::new("xdg-open").arg(url).spawn();
+        return tokio::process::Command::new(if cfg!(test) { "true" } else { "xdg-open" })
+            .arg(url)
+            .spawn();
     }
     #[cfg(windows)]
     {
@@ -2140,6 +2144,7 @@ pub struct Editor {
     current_dialog: Option<Box<dyn Component>>,
     signature_help: signature_help::SignatureHelpState,
     keyboard_shortcuts: Option<crate::ui::KeyboardShortcuts>,
+    guide: guide::GuideState,
     shortcut_help_regions: Vec<crate::ui::ShortcutHelpRegion>,
 
     /// Number prefix for repeating commands
@@ -4059,6 +4064,7 @@ impl Editor {
             current_dialog: None,
             signature_help: signature_help::SignatureHelpState::default(),
             keyboard_shortcuts: None,
+            guide: guide::GuideState::default(),
             shortcut_help_regions: Vec::new(),
             repeater: None,
             selection_start: None,
@@ -9997,6 +10003,7 @@ impl Editor {
         }
         self.service_terminals(buffer).await?;
         self.service_agent_terminals();
+        self.service_guide(buffer, runtime).await?;
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
         for event in std::mem::take(&mut self.pending_panel_events) {
             let topic = format!("panel:event:{}", event.panel_id);
@@ -12075,6 +12082,9 @@ impl Editor {
             .current_dialog
             .as_ref()
             .is_some_and(|dialog| dialog.is_sensitive_input());
+        // What is said to the guide is no part of a macro or of the last change.
+        let for_guide = matches!(ev, Event::Key(_) | Event::Paste(_))
+            && (self.guide_has_keyboard() || self.opens_guide(&ev));
         let _span = perf::enabled().then(|| {
             let detail = if sensitive_input {
                 format!("sensitive_input {render_mode:?}")
@@ -12148,7 +12158,9 @@ impl Editor {
         let started_in_normal = self.is_normal();
         let semantic_can_start = started_in_normal || self.is_visual();
         #[cfg(feature = "helix")]
-        self.record_felix_macro_key(&ev);
+        if !for_guide {
+            self.record_felix_macro_key(&ev);
+        }
         let was_recording_macro = self.file_vim.session.recording().is_some();
         let resolve_span = perf::PerfSpan::start("event:resolve_action");
         let mut action = self.handle_event_with_runtime(&ev, Some(runtime))?;
@@ -12169,7 +12181,7 @@ impl Editor {
                 };
             }
         }
-        if !sensitive_input {
+        if !sensitive_input && !for_guide {
             if was_recording_macro && self.file_vim.session.recording().is_some() {
                 self.record_macro_event(&ev);
             }
@@ -14590,6 +14602,9 @@ impl Editor {
                 self.pending_hover = None;
             }
         }
+        if let Some(handled) = self.guide_event(ev) {
+            return Ok(handled);
+        }
         if let Some(handled) = self.terminal_key_event(ev) {
             return Ok(handled);
         }
@@ -15589,6 +15604,7 @@ impl Editor {
             Action::EnterMode(Mode::Command | Mode::Search)
             | Action::FilePicker
             | Action::CommandPalette
+            | Action::Guide
             | Action::KeyboardShortcuts
             | Action::SearchKeyboardShortcuts(_)
             | Action::OpenLatestInlineCompletion
@@ -19820,6 +19836,11 @@ impl Editor {
                 self.answer_terminal_request(*id, *access);
                 self.render(buffer)?;
             }
+            Action::GuideAnswer { question, accepted } => {
+                let answer = self.answer_for_guide(*question, *accepted, buffer, runtime);
+                let quit = Box::pin(answer).await?;
+                return Ok(Some((true, quit)));
+            }
             Action::AgentUnsavedEditChoice(choice) => {
                 *add_to_history = false;
                 Box::pin(self.resolve_agent_edit_decision(*choice, buffer, runtime)).await?;
@@ -21667,6 +21688,10 @@ impl Editor {
                             self.render(buffer)?;
                         }
                     }
+                }
+                Action::Guide => {
+                    self.toggle_guide();
+                    self.render(buffer)?;
                 }
                 Action::KeyboardShortcuts => {
                     self.open_keyboard_shortcuts(Some(runtime), None);
@@ -27738,6 +27763,9 @@ impl Editor {
     }
 
     fn take_deferred_quit(&mut self) -> bool {
+        if self.guide_quits() {
+            return true;
+        }
         match self.deferred_quit {
             DeferredQuit::Ready => {
                 self.deferred_quit = DeferredQuit::None;

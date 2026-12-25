@@ -129,6 +129,9 @@ pub struct Preferences {
     panel_layouts: HashMap<String, HashMap<String, PanelLayoutPreference>>,
     #[serde(default)]
     copilot_setup_hint_seen: bool,
+    /// The guide has once done something for the user.
+    #[serde(default)]
+    guide_greeted: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     learn_completed_lessons: Vec<String>,
     #[serde(default)]
@@ -150,6 +153,7 @@ impl Preferences {
             last_seen_version,
             panel_layouts,
             copilot_setup_hint_seen,
+            guide_greeted,
             learn_completed_lessons,
             welcome_completed,
             tutorial_progress,
@@ -212,6 +216,7 @@ impl Preferences {
             current.tutorial_progress.clone_from(tutorial_progress);
         }
         current.copilot_setup_hint_seen |= *copilot_setup_hint_seen;
+        current.guide_greeted |= *guide_greeted;
         current.welcome_completed |= *welcome_completed;
         current
     }
@@ -447,6 +452,18 @@ impl PreferencesStore {
         }
         self.preferences.copilot_setup_hint_seen = true;
         self.save()
+    }
+
+    /// Notes the first thing the guide did. Returns true only that one time.
+    pub(crate) fn greet_from_guide(&mut self) -> bool {
+        if self.preferences.guide_greeted {
+            return false;
+        }
+        self.preferences.guide_greeted = true;
+        if let Err(error) = self.save() {
+            crate::log!("could not note the guide's first use: {error:#}");
+        }
+        true
     }
 
     /// Whether the first-run welcome has already received an explicit decision.

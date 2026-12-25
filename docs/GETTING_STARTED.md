@@ -384,6 +384,53 @@ Search respects the tree's Git ignore settings, includes its visible dotfiles,
 and never traverses `.git` metadata. It runs in the background without requiring
 `fd`, `find`, or additional plugin process permissions.
 
+## Asking the editor
+
+`Alt-g` opens Flare, also from a terminal. Say what you want, in your own words:
+
+- "open a terminal next to my file"
+- "comment out the main function"
+- "put @shell on the right"
+- "where is the status line?"
+
+Flare does it, shows it, or tells you the key.
+
+It cannot type into a terminal or read one, but the agent can. Ask for that and press
+`Tab`: your request is waiting in the agent window, and nothing is sent until you send it.
+
+| Keys | Action |
+| --- | --- |
+| `Enter` | Ask |
+| `u` | Take back everything the last request did. If Flare is still answering, stop that too |
+| `1` to `9` | Choose one of the offers |
+| `Tab` | Continue in the agent window |
+| `Ctrl-c` | Stop the answer |
+| `Esc` | Close Flare. You are back where you were |
+
+It asks before it saves, deletes, quits, follows a link out of Red or runs a plugin's
+command. `y` agrees to a save. For a command that throws something away or comes from a
+plugin, move to it and press `Enter`. If you go on typing in your file, Flare waits with its
+remaining steps until you are back.
+
+Flare uses the agent you [configured](#agent-workflow), with a small model. With your
+question it sends:
+
+- the layout of your windows and panels, the mode, and whether a menu is open
+- names of files and terminals, and the name of your shell, such as `fish`
+- the commands and their shortcuts, with the titles and descriptions that your plugins give
+  theirs
+- these settings: `theme`, `editing_model`, `wrap`, `relative_line_numbers`,
+  `mouse_scroll_lines`, `scrolloff`, `wrap_window_navigation`, `show_diagnostics`, and
+  `prefix` and `scrollback_lines` under `[terminal]`
+- what the last request did, with the line and the file it went to
+- after a restart of its process, the question and answer before this one
+
+It never sends what is in your files or terminals. It leaves out names such as `.env` and
+`id_rsa`, unless `allow_sensitive_paths = true` under `[agent]`.
+
+`disable_ai = true` turns Flare off, and `reduced_motion = true` under `[agent]` keeps its
+colors but not its movement.
+
 ## Windows and buffers
 
 - `Ctrl-w s` splits horizontally (top/bottom); `Ctrl-w v` or `Ctrl-w d` splits

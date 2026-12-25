@@ -72,7 +72,7 @@ const APP_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// JSON-RPC error code Red reports for a frame it discarded as too large.
 const FRAME_TOO_LARGE_CODE: i64 = -32099;
 const STDERR_TAIL_BYTES: usize = 32 * 1024;
-const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const COMMIT_MESSAGE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_GENERATED_TEXT_BYTES: usize = 8 * 1024;
@@ -706,25 +706,9 @@ async fn run<H: CodexToolHost>(
     let mut output = BufReader::new(child.stdout.take().context("Codex stdout is unavailable")?);
 
     let result: Result<()> = async {
-        let initialized = request(
-        &mut input,
-        &mut output,
-        json!({
-            "id": "red-initialize",
-            "method": "initialize",
-            "params": {
-                "clientInfo": {
-                    "name": "red",
-                    "title": "Red Editor",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {"experimentalApi": true}
-            }
-        }),
-        "red-initialize",
-    )
-        .await
-        .context("Codex app-server initialization failed")?;
+        let initialized = initialize(&mut input, &mut output)
+            .await
+            .context("Codex app-server initialization failed")?;
         if let Some((_, version)) = initialized
             .pointer("/result/userAgent")
             .and_then(Value::as_str)
@@ -2620,7 +2604,7 @@ async fn handle_tool_call<H: CodexToolHost>(
     Ok(())
 }
 
-fn restricted_config(response: &Value, policy: &AgentRuntimePolicy) -> Option<Value> {
+pub(crate) fn restricted_config(response: &Value, policy: &AgentRuntimePolicy) -> Option<Value> {
     let configured = response
         .pointer("/result/config/mcp_servers")?
         .as_object()?;
@@ -2648,7 +2632,7 @@ fn restricted_config(response: &Value, policy: &AgentRuntimePolicy) -> Option<Va
 
 /// Returns whether hooks must be enabled while rejecting other required
 /// extension features that could escape Red's review boundary.
-fn required_hooks_mode(response: &Value, policy: &AgentRuntimePolicy) -> Option<bool> {
+pub(crate) fn required_hooks_mode(response: &Value, policy: &AgentRuntimePolicy) -> Option<bool> {
     let Some(requirements) = response.pointer("/result/requirements") else {
         return Some(false);
     };
@@ -2789,7 +2773,27 @@ async fn send_tool_error(
     send_tool_result(input, id, Err(tool_error::encode(tool, context, message))).await
 }
 
-async fn request(
+/// The first request of every session. Codex waits for `initialized` after it.
+pub(crate) async fn initialize(
+    input: &mut (impl AsyncWrite + Unpin),
+    output: &mut (impl AsyncBufRead + Unpin),
+) -> Result<Value> {
+    let message = json!({
+        "id": "red-initialize",
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": "red",
+                "title": "Red Editor",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "capabilities": {"experimentalApi": true}
+        }
+    });
+    request(input, output, message, "red-initialize").await
+}
+
+pub(crate) async fn request(
     input: &mut (impl AsyncWrite + Unpin),
     output: &mut (impl AsyncBufRead + Unpin),
     message: Value,
@@ -2829,7 +2833,9 @@ enum Frame {
     },
 }
 
-async fn read_message(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Value>> {
+pub(crate) async fn read_message(
+    reader: &mut (impl AsyncBufRead + Unpin),
+) -> Result<Option<Value>> {
     match read_frame(reader).await? {
         None => Ok(None),
         Some(Frame::Message(message)) => Ok(Some(message)),
@@ -2880,7 +2886,10 @@ fn frame_too_large_message(bytes: usize) -> String {
     )
 }
 
-async fn write_message(writer: &mut (impl AsyncWrite + Unpin), message: &Value) -> Result<()> {
+pub(crate) async fn write_message(
+    writer: &mut (impl AsyncWrite + Unpin),
+    message: &Value,
+) -> Result<()> {
     let bytes = crate::framing::json_line(message)?;
     anyhow::ensure!(
         bytes.len() <= APP_FRAME_BYTES,

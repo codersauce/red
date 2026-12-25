@@ -18,6 +18,7 @@ use crate::{
     agent_tools::presentation::label,
     embedded_terminal::{self, ExitStatus, ScreenOptions, TerminalColors, TerminalSession},
     unicode_utils::{fit_display_width, truncate_display_width},
+    window::Direction,
 };
 
 /// Shorter commands stay in Activity, so listing files does not move the view.
@@ -41,6 +42,8 @@ const MARGIN: usize = 2;
 pub(super) enum Place {
     /// In the active window.
     Here,
+    /// In a split on one side of the active window.
+    Beside(Direction),
     /// Where there is room for one of the user's.
     Own,
     /// Where there is room for one of the agent's.

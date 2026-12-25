@@ -203,6 +203,16 @@ impl Editor {
         self.set_notification_message(Severity::Info, message);
     }
 
+    /// The message a command left, and whether it reports a problem.
+    pub(super) fn message_after_command(&self) -> Option<(bool, String)> {
+        let text = self.last_error.clone().filter(|text| !text.is_empty())?;
+        let problem = self
+            .transient_message
+            .as_ref()
+            .is_some_and(|message| matches!(message.severity, Severity::Warning | Severity::Error));
+        Some((problem, text))
+    }
+
     pub(super) fn set_quiet_message(&mut self, message: Option<String>) {
         self.set_notification_message(Severity::Info, message);
     }

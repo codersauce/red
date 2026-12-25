@@ -714,6 +714,12 @@ impl Editor {
                     self.clear_pane_zoom();
                     self.apply_panel_layout();
                 }
+                // The guide hands over a conversation of its own.
+                let what = if request_id.is_none() && comment_followup.is_none() {
+                    "conversation"
+                } else {
+                    "inline discussion"
+                };
                 match self.panel_manager.load_text_panel_draft(
                     "agent-conversation",
                     prompt,
@@ -730,15 +736,15 @@ impl Editor {
                                 request_id: request.clone(),
                                 comment_followup: comment_followup.clone(),
                             });
-                        self.set_legacy_message(Some(
-                            "inline discussion loaded in Agent; review and send when ready".into(),
-                        ));
+                        self.set_legacy_message(Some(format!(
+                            "{what} loaded in Agent; review and send when ready"
+                        )));
                     }
                     Ok(plugin::panel::TextPanelReuseOutcome::Confirm(revision)) => {
                         self.current_dialog = Some(Box::new(Confirmation::new_actions(
                             self,
                             "Replace unsent Agent draft?",
-                            "The inline discussion will replace the draft as one undoable edit. Nothing will be sent.",
+                            format!("The {what} will replace the draft as one undoable edit. Nothing will be sent."),
                             "Load discussion", "Keep draft",
                             Action::StageInlineAssistHandoff { request_id: request_id.clone(), comment_followup: comment_followup.clone(), prompt: prompt.clone(), expected_draft: Some(revision) },
                             Action::Print("current draft kept; inline discussion remains in history".into()),

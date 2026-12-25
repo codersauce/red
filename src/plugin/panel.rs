@@ -4171,6 +4171,12 @@ impl PanelManager {
         true
     }
 
+    pub(crate) fn any_visible(&self) -> bool {
+        self.z_order
+            .iter()
+            .any(|id| self.panel_config(id).is_some())
+    }
+
     pub fn hide_all_panels(&mut self) -> Vec<String> {
         self.focus_editor();
         std::mem::take(&mut self.z_order)
@@ -6182,7 +6188,7 @@ impl PanelManager {
             })
     }
 
-    fn panel_placements(
+    pub(crate) fn panel_placements(
         &self,
         terminal_width: usize,
         terminal_height: usize,
