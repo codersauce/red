@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Check a release build before it is published.
 
-    check_release.py program PROGRAM    the size of the program
+    check_release.py program PROGRAM    the program's size and the glibc it needs
     check_release.py package DIRECTORY  the same, and the third-party notices beside it
 """
 
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -13,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # MAX_BINARY_BYTES in src/update.rs. Raising it there does not help the versions people
 # have installed: their updaters refuse a larger program.
 MAX_PROGRAM_BYTES = 128 * 1024 * 1024
+
+# The DEB and RPM packages in packaging/linux require this version, and Rocky Linux 9 has it.
+OLDEST_GLIBC = (2, 34)
 
 # The terminal engine that the notices below were copied for. After an update of
 # ghostty-vt, compare them with the sources that its GHOSTTY.lock names: `url` holds
@@ -47,12 +52,42 @@ def locked_engine(lock: str) -> str:
     raise ValueError("Cargo.lock has no ghostty-vt-sys")
 
 
+def glibc_errors(listing: str) -> list[str]:
+    """What in the output of `readelf -W --dyn-syms --version-info` needs a newer glibc."""
+    oldest = ".".join(map(str, OLDEST_GLIBC))
+    versions = re.findall(r"Name: (GLIBC_\S+) +Flags: (\w+)", listing)
+    if not versions:
+        return ["readelf lists no glibc versions, so nobody knows which one Red needs"]
+    errors = []
+    for version, flags in versions:
+        number = re.fullmatch(r"GLIBC_(\d+(?:\.\d+)+)", version)
+        if number and tuple(map(int, number[1].split("."))) <= (*OLDEST_GLIBC, 0):
+            continue
+        # The program starts without a weak version. Rust's standard library then does
+        # without the function.
+        if flags == "WEAK":
+            continue
+        symbols = re.findall(rf" UND (\S+?)@+{re.escape(version)}(?!\S)", listing)
+        errors.append(
+            f"{', '.join(sorted(set(symbols))) or 'The program'} needs {version}, but Red "
+            f"supports glibc {oldest}. It would not start there. See src/glibc.rs."
+        )
+    return errors
+
+
 def program_errors(program: Path) -> list[str]:
     size = program.stat().st_size
     print(f"{program}: {size / 2**20:.1f} of {MAX_PROGRAM_BYTES / 2**20:.0f} MiB")
+    errors = []
+    with program.open("rb") as file:
+        is_linux = file.read(4) == b"\x7fELF"
+    if is_linux:
+        command = ["readelf", "-W", "--dyn-syms", "--version-info", str(program)]
+        listing = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+        errors += glibc_errors(listing)
     if size <= MAX_PROGRAM_BYTES:
-        return []
-    return [
+        return errors
+    return errors + [
         f"{program} has {size} bytes, and the updaters people have installed accept at "
         f"most {MAX_PROGRAM_BYTES}. They could not update to this release. Make the "
         "program smaller."

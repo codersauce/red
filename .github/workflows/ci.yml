@@ -348,6 +348,8 @@ jobs:
                    contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
                   'warp-windows-latest-x64-32x' || 'windows-latest' }}
             target: x86_64-pc-windows-msvc
+          - os: macos-15
+            target: aarch64-apple-darwin
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -373,8 +375,13 @@ jobs:
           # GitHub's D: checkout and WarpBuild's C: checkout share a version.
           cache-targets: ${{ runner.os != 'Windows' }}
           cache-directories: ${{ runner.os == 'Windows' && 'target' || '' }}
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/red
 
       - name: Build release binary
+        # The same flags as in release.yml.
+        env:
+          RUSTFLAGS: --remap-path-prefix=${{ github.workspace }}=/red
         run: cargo build --release --features terminal --target ${{ matrix.target }}
 
       - name: Verify Intel macOS binary
@@ -387,7 +394,7 @@ jobs:
           PROGRAM: target/${{ matrix.target }}/release/red${{ runner.os == 'Windows' && '.exe' || '' }}
           PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
           # A fast Intel build runs on an Apple Silicon Mac.
-          RUNS_HERE: ${{ runner.os != 'macOS' || runner.arch == 'X64' }}
+          RUNS_HERE: ${{ matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64' }}
         run: |
           set -euo pipefail
           "$PYTHON" scripts/check_release.py program "$PROGRAM"
@@ -397,7 +404,23 @@ jobs:
               echo "::error::The terminal of this release build does not work. See the terminal line above."
               exit 1
             fi
+            if grep -Eq '^plugin .+: (pending|disabled|quarantined|active \(reload rejected\)|error.*)$' self-check.log; then
+              echo "::error::A plugin of this release build does not work. See the plugin lines above."
+              exit 1
+            fi
           fi
+          if grep -aFq "$GITHUB_WORKSPACE" "$PROGRAM"; then
+            echo "::error::The program contains the path of the folder it was built in."
+            exit 1
+          fi
+
+      - name: Start it on the oldest supported Linux
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        # As release.yml does before it publishes. Both native packages require glibc 2.34.
+        run: >-
+          docker run --rm --network none
+          -v "$PWD/target/${{ matrix.target }}/release:/red:ro"
+          rockylinux:9 /red/red --self-check
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
