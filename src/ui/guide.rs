@@ -110,7 +110,7 @@ pub(crate) struct Exchange {
 impl Exchange {
     /// The answer, unless it cannot be true.
     ///
-    /// The assistant writes before it can know what its commands did, and small models
+    /// The assistant writes before it can know what its commands did, and models
     /// then say "I closed it" about something that has not happened. If a step failed,
     /// or red still has to ask, red's own lines are the answer.
     pub fn shown_answer(&self) -> &str {

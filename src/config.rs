@@ -586,6 +586,9 @@ pub struct AgentConfig {
     /// Claude Code executable override. Codex-specific arguments and environment
     /// entries are never passed to Claude.
     pub claude_command: Option<String>,
+    /// The model that Flare asks: a name that the configured provider knows, or a Codex
+    /// family such as `luna`. Without it, Red chooses.
+    pub flare_model: Option<String>,
     /// Explicitly granted read-only Lua commands, in plugin-id/Command form.
     #[serde(default)]
     pub plugin_commands: Vec<String>,
@@ -625,6 +628,7 @@ impl Default for AgentConfig {
         Self {
             backend: Default::default(),
             claude_command: None,
+            flare_model: None,
             command: None,
             args: Vec::new(),
             env: HashMap::new(),
@@ -2135,6 +2139,7 @@ fn known_schema_path(path: &[String]) -> bool {
                 | "command"
                 | "args"
                 | "env"
+                | "flare_model"
                 | "follow_tool_calls"
                 | "native_codex"
                 | "reduced_motion"
@@ -4162,6 +4167,9 @@ env = { NO_BROWSER = "1" }
         let config = Config::from_user_toml_with_overrides(
             r#"
 [agent]
+backend = "claude"
+claude_command = "/opt/claude"
+flare_model = "luna"
 follow_tool_calls = true
 auto_apply_inline_edits = false
 allow_sensitive_paths = true
@@ -4172,6 +4180,10 @@ enabled_codex_features = ["apps", "plugins", "orchestrator_mcp"]
         )
         .unwrap();
 
+        let backend = crate::agent_backend::ids::BackendKind::Claude;
+        assert_eq!(config.agent.backend, backend);
+        assert_eq!(config.agent.claude_command.as_deref(), Some("/opt/claude"));
+        assert_eq!(config.agent.flare_model.as_deref(), Some("luna"));
         assert!(config.agent.follow_tool_calls);
         assert!(!config.agent.auto_apply_inline_edits);
         assert!(config.agent.allow_sensitive_paths);

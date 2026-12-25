@@ -27,6 +27,8 @@ A question starts with the most serious command, then lists every step in order,
 
 An answer has at most 20 steps and opens at most three terminals.
 
+If Red cannot read a step or does not know its command, and nothing came of the answer yet, it tells the model what was wrong and asks once more. The user only waits a little longer. A second failure is shown.
+
 Any step that did not work holds back the changes after it, whatever its command. Otherwise "comment out `parse`" would edit whatever is under the cursor when `parse` was not found, and a move to a window that does not exist would edit the wrong file. Only a step that found everything as asked, such as wrapping that is on already, lets the next one go on. A command that moves the focus or the cursor declares that as its `Effect`, and counts as done only if the place changed. An edit after the focus went to a pane without a file has to name its window. When a question holds several steps, each acts where the one before it went. A command that returns an error is a failed step too, never an error of the main loop.
 
 A place in the text counts only for the text that it was found in. If the length of a definition may have changed, Red looks the name up again. If someone else moved the cursor or changed the text between two steps or while a question was open, edits there stop until a step goes to a place again. `u` returns to the line that the user left, wherever it is now, and leaves the cursor alone if that is not certain. The model hears no line numbers from Red, because the next edit makes them wrong.
@@ -51,7 +53,7 @@ The windows with their kind, position and size, the focus, the mode, the command
 
 ### Its own process
 
-The model runs in a process of its own with no tools, no project instructions, a private directory that holds at most Red's own instructions, and nothing saved. It uses the agent the user configured, with the smallest model that offers. It starts when the layer opens, is replaced after 12 requests, and ends ten minutes after the layer was closed. `disable_ai` turns it off.
+The model runs in a process of its own with no tools, no project instructions, a private directory that holds at most Red's own instructions, and nothing saved. It uses the agent the user configured, with the middle family of its models: Sonnet or Sol. Smaller ones made up commands too often. The code names only the family, so it follows new versions. `flare_model` chooses another one. A model that does not exist is an error and never replaced quietly, because the user would not notice a typo. It starts when the layer opens, is replaced after 12 requests, and ends ten minutes after the layer was closed. `disable_ai` turns it off.
 
 ### The light
 

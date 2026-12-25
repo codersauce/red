@@ -8,6 +8,7 @@ import json, os, sys
 
 briefing = sys.argv[sys.argv.index("--system-prompt-file") + 1]
 assert open(briefing).read() == "briefing"
+model = sys.argv[sys.argv.index("--model") + 1]
 
 
 def send(**message):
@@ -23,7 +24,9 @@ for line in sys.stdin:
     message = json.loads(line)
     if message["type"] == "user":
         last = message
-        if message["message"]["content"] not in ("stop me", "cancel me"):
+        if model != "sonnet":
+            send(type="result", is_error=True, api_error_status=404, result=f"no {model}")
+        elif message["message"]["content"] not in ("stop me", "cancel me"):
             say(os.getcwd())
             send(type="result", is_error=False, result="")
         continue

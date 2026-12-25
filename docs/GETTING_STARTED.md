@@ -412,8 +412,26 @@ command. `y` agrees to a save. For a command that throws something away or comes
 plugin, move to it and press `Enter`. If you go on typing in your file, Flare waits with its
 remaining steps until you are back.
 
-Flare uses the agent you [configured](#agent-workflow), with a small model. With your
-question it sends:
+Flare uses the agent you [configured](#agent-workflow): the current Sonnet with Claude Code,
+or the current Sol with Codex. To choose another model, set `flare_model` in your
+`config.toml` and restart Red:
+
+```toml
+[agent]
+backend = "claude"
+flare_model = "haiku" # or "opus", or a full model name
+```
+
+```toml
+[agent]
+backend = "codex"
+flare_model = "luna" # a family, or a full model name
+```
+
+Flare asks for the lowest reasoning effort. If your agent doesn't know the model, Flare says
+so and does not take another one.
+
+With your question it sends:
 
 - the layout of your windows and panels, the mode, and whether a menu is open
 - names of files and terminals, and the name of your shell, such as `fish`

@@ -1,4 +1,4 @@
-//! The small model session behind the layer.
+//! The model session behind the layer.
 //!
 //! It is separate from the agent window: its own process, no tools, no project
 //! settings, nothing saved. It starts when the layer first opens, so it is usually
@@ -32,6 +32,11 @@ use crate::{
 const SILENCE: Duration = Duration::from_secs(40);
 /// Stopping is quick. A session that cannot do it is replaced.
 const STOPPING: Duration = Duration::from_secs(10);
+
+/// The middle family of each provider: smaller models make up commands too often, and
+/// larger ones take longer. Without a version, both stay on the current model.
+const CLAUDE_FAMILY: &str = "sonnet";
+const CODEX_FAMILY: &str = "sol";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Heard {
@@ -77,10 +82,13 @@ pub(crate) struct Choice {
     command: String,
     args: Vec<String>,
     env: Vec<(String, String)>,
+    /// The user's own choice, from the setting `flare_model`.
+    model: Option<String>,
 }
 
 impl Choice {
-    /// Uses the agent the user configured, with a small model.
+    /// Uses the agent the user configured, and the middle family of its models unless
+    /// they chose one.
     pub fn new(config: &AgentConfig) -> Self {
         let kind = config.backend;
         let (command, args, env) = match kind {
@@ -102,6 +110,27 @@ impl Choice {
             }),
             args,
             env,
+            model: config.flare_model.clone(),
+        }
+    }
+
+    /// A model or family by name.
+    fn model(&self) -> Result<&str> {
+        let family = match self.kind {
+            BackendKind::Claude => CLAUDE_FAMILY,
+            BackendKind::Codex => CODEX_FAMILY,
+        };
+        let model = self.model.as_deref().unwrap_or(family).trim();
+        // Claude Code would quietly take another one.
+        ensure!(!model.is_empty(), "{}", self.about_model("it is empty"));
+        Ok(model)
+    }
+
+    /// What is wrong with the model, with the setting that it comes from.
+    fn about_model(&self, problem: &str) -> String {
+        match &self.model {
+            Some(model) => format!("flare_model = {model:?} under [agent]: {problem}"),
+            None => problem.to_string(),
         }
     }
 }
@@ -201,15 +230,17 @@ struct Stopping {
 }
 
 async fn claude(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result<()> {
-    let model = "haiku";
+    let model = choice.model()?;
     let mut program = spawn(choice, |command, directory| {
         // In a file, because Windows limits a command line and others can read it.
         let system_prompt = directory.join("briefing");
         std::fs::write(&system_prompt, briefing).context("Cannot write the briefing")?;
         command
             .env("CLAUDE_CODE_ENTRYPOINT", "red")
-            // Thinking first would delay every visible reaction.
+            // Thinking first would delay every visible reaction. Newer models only think
+            // less, with less effort.
             .env("MAX_THINKING_TOKENS", "0")
+            .args(["--effort", "low"])
             .args(["-p", "--verbose"])
             .args(["--input-format", "stream-json"])
             .args(["--output-format", "stream-json"])
@@ -300,10 +331,11 @@ async fn claude(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Resul
                     // The end of the stopped turn, or else of the running one.
                     "result" if stopping.take().is_none() => {
                         if let Some((turn, _)) = turn.take() {
-                            ensure!(
-                                frame["is_error"] != true,
-                                "{}", frame["result"].as_str().unwrap_or("Claude Code could not answer")
-                            );
+                            if frame["is_error"] == true {
+                                let why = frame["result"].as_str().unwrap_or("Claude Code could not answer");
+                                let unknown = frame["api_error_status"] == 404;
+                                bail!(if unknown { choice.about_model(why) } else { why.to_string() });
+                            }
                             let _ = speaker.heard.send(Heard::Done { turn });
                         }
                     }
@@ -316,9 +348,6 @@ async fn claude(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Resul
 }
 
 // Codex ------------------------------------------------------------------------
-
-/// Small, quick models first. The catalog decides which of them exist.
-const SMALL_CODEX_MODELS: &[&str] = &["spark", "nano", "mini", "luna", "flash"];
 
 async fn codex(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result<()> {
     let mut program = spawn(choice, |command, _| {
@@ -337,7 +366,7 @@ async fn codex(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result
     let input = &mut program.input;
     let output = &mut program.output;
     let cwd = program.directory.path();
-    let setup = open_codex_thread(input, output, cwd, briefing);
+    let setup = open_codex_thread(input, output, cwd, briefing, choice);
     let setup = tokio::time::timeout(SETUP_TIMEOUT, setup).await;
     let (thread, model) = setup.context("Codex did not start in time")??;
     let _ = speaker.heard.send(Heard::Ready(model));
@@ -449,14 +478,15 @@ async fn codex(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result
     }
 }
 
-/// Starts a conversation without tools, with the smallest model there is. Returns its id
-/// and the model.
+/// Starts a conversation without tools. Returns its id and the model.
 async fn open_codex_thread(
     input: &mut ChildStdin,
     output: &mut BufReader<ChildStdout>,
     cwd: &Path,
     briefing: &str,
+    choice: &Choice,
 ) -> Result<(String, String)> {
+    let wanted = choice.model()?;
     codex::initialize(input, output).await?;
     codex::write_message(input, &json!({"method": "initialized", "params": {}})).await?;
     let config = codex::request(
@@ -497,7 +527,12 @@ async fn open_codex_thread(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let (model, effort) = codex_model(&models);
+    let chosen = codex_model(&models, wanted, choice.model.is_none());
+    if chosen.is_none() && choice.model.is_some() {
+        bail!(choice.about_model("Codex offers no such model"));
+    }
+    let (model, effort) = chosen.unzip();
+    let effort = effort.flatten();
     crate::log!(
         "guide: codex offers {:?}, using {model:?} with effort {effort:?}",
         models
@@ -551,24 +586,32 @@ async fn stop_codex(input: &mut ChildStdin, number: u64, thread: &str, turn: &st
     codex::write_message(input, &request).await
 }
 
-/// The model to ask for, with its lowest reasoning effort.
-fn codex_model(models: &[Value]) -> (Option<String>, Option<String>) {
+/// The model to ask for, with its lowest reasoning effort: the one with this name, or
+/// else the first of this family. Without either, a default may take its place.
+fn codex_model(
+    models: &[Value],
+    wanted: &str,
+    or_default: bool,
+) -> Option<(String, Option<String>)> {
     let name = |model: &Value| model["model"].as_str().unwrap_or_default().to_string();
-    let chosen = SMALL_CODEX_MODELS
-        .iter()
-        .find_map(|small| models.iter().find(|model| name(model).contains(small)));
-    let lowest = chosen.and_then(|model| {
-        let offered: Vec<_> = model["supportedReasoningEfforts"]
-            .as_array()?
-            .iter()
-            .filter_map(|effort| effort["reasoningEffort"].as_str())
-            .collect();
-        ["none", "minimal", "low"]
-            .into_iter()
-            .find(|effort| offered.contains(effort))
-            .map(str::to_string)
-    });
-    (chosen.map(name), lowest)
+    // Codex lists the current ones first.
+    let find = |fits: &dyn Fn(&Value) -> bool| {
+        let mut visible = models.iter().filter(|model| model["hidden"] != true);
+        visible.find(|model| fits(model))
+    };
+    let model = find(&|model| name(model) == wanted)
+        .or_else(|| find(&|model| name(model).split('-').any(|part| part == wanted)))
+        .or_else(|| find(&|model| or_default && model["isDefault"] == true))?;
+    let offered: Vec<_> = model["supportedReasoningEfforts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|effort| effort["reasoningEffort"].as_str())
+        .collect();
+    let lowest = ["none", "minimal", "low", "medium", "high"]
+        .into_iter()
+        .find(|effort| offered.contains(effort));
+    Some((name(model), lowest.map(str::to_string)))
 }
 
 // Framing ----------------------------------------------------------------------
@@ -600,26 +643,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn codex_gets_the_smallest_model_it_offers_at_its_lowest_effort() {
+    fn codex_gets_the_first_visible_model_of_the_family_at_its_lowest_effort() {
+        let model = |name: &str, efforts: &[&str]| {
+            let offered = efforts.iter().map(|it| json!({"reasoningEffort": it}));
+            json!({"model": name, "hidden": name.starts_with("old"), "isDefault": name == "x-9-big",
+                "supportedReasoningEfforts": offered.collect::<Vec<_>>()})
+        };
         let models = [
-            json!({"model": "big", "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}),
-            json!({"model": "big-mini", "supportedReasoningEfforts": [
-                {"reasoningEffort": "medium"}, {"reasoningEffort": "low"}]}),
+            model("x-9-solid", &["low"]),
+            model("x-9-big", &["high", "medium"]),
+            model("old-sol", &["low"]),
+            model("x-8-sol", &["medium", "low", "high"]),
+            model("x-7-sol", &["low"]),
         ];
+        let chosen =
+            |model: &str, effort: &str| Some((model.to_string(), Some(effort.to_string())));
+        assert_eq!(codex_model(&models, "sol", true), chosen("x-8-sol", "low"));
         assert_eq!(
-            codex_model(&models),
-            (Some("big-mini".into()), Some("low".into()))
+            codex_model(&models, "x-7-sol", false),
+            chosen("x-7-sol", "low")
         );
-        assert_eq!(codex_model(&models[..1]), (None, None));
+        // Without the family, Codex's own default, but never in place of the user's choice.
+        assert_eq!(
+            codex_model(&models[..3], "sol", true),
+            chosen("x-9-big", "medium")
+        );
+        for wrong in ["sol", "old-sol", "x-9-bi"] {
+            assert_eq!(codex_model(&models[..3], wrong, false), None, "{wrong}");
+        }
+        assert_eq!(codex_model(&models[..1], "sol", true), None);
     }
 
-    /// Stops a question at once, asks another, and returns what was heard of that one.
+    /// A session with a stand-in, and the directory that has to outlive it.
     #[cfg(unix)]
-    async fn stop_and_ask_again(kind: BackendKind, program: &str, first: &str) -> String {
+    fn stand_in(kind: BackendKind, model: Option<&str>) -> (Voice, TempDir) {
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("program");
+        let program = match kind {
+            BackendKind::Claude => include_str!("tests/claude.py"),
+            BackendKind::Codex => include_str!("tests/codex.py"),
+        };
         std::fs::write(&script, program).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
         let choice = Choice {
@@ -627,8 +692,40 @@ mod tests {
             command: script.to_string_lossy().into(),
             args: vec![],
             env: vec![],
+            model: model.map(str::to_string),
         };
-        let mut voice = Voice::start(choice, "briefing".into());
+        (Voice::start(choice, "briefing".into()), directory)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_model_that_does_not_exist_is_an_error_that_names_the_setting() {
+        for kind in [BackendKind::Claude, BackendKind::Codex] {
+            for model in ["sonet", " "] {
+                let (mut voice, _directory) = stand_in(kind, Some(model));
+                let text = "where are you?".to_string();
+                voice.say(Say::Ask { turn: 1, text });
+                let lost = async {
+                    loop {
+                        match voice.heard.recv().await.unwrap() {
+                            Heard::Lost(error) => return error,
+                            Heard::Ready(_) => {}
+                            other => panic!("{other:?}"),
+                        }
+                    }
+                };
+                let error = tokio::time::timeout(Duration::from_secs(20), lost).await;
+                let error = error.expect("an answer");
+                let setting = format!("flare_model = {model:?} under [agent]: ");
+                assert!(error.starts_with(&setting), "{kind:?}: {error}");
+            }
+        }
+    }
+
+    /// Stops a question at once, asks another, and returns what was heard of that one.
+    #[cfg(unix)]
+    async fn stop_and_ask_again(kind: BackendKind, first: &str) -> String {
+        let (mut voice, _directory) = stand_in(kind, None);
         for (turn, text) in [(1, first), (2, "where are you?")] {
             let text = text.to_string();
             assert!(voice.say(Say::Ask { turn, text }));
@@ -674,8 +771,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_can_be_stopped_before_it_names_the_turn() {
-        let program = include_str!("tests/codex.py");
-        let answer = stop_and_ask_again(BackendKind::Codex, program, "stop me").await;
+        let answer = stop_and_ask_again(BackendKind::Codex, "stop me").await;
         // The note only, not the final message that repeats it.
         assert!(answer.contains("red-flare-"), "{answer}");
         assert!(!answer.contains("again"), "{answer}");
@@ -684,10 +780,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_answers_the_next_question_after_a_stop() {
-        let program = include_str!("tests/claude.py");
         // The first one is running, or still in the queue, where it ends without a result.
         for first in ["stop me", "cancel me"] {
-            let answer = stop_and_ask_again(BackendKind::Claude, program, first).await;
+            let answer = stop_and_ask_again(BackendKind::Claude, first).await;
             assert!(answer.contains("red-flare-"), "{answer}");
             assert!(!answer.contains("late"), "{answer}");
         }
