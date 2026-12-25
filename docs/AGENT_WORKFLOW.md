@@ -519,6 +519,35 @@ crash while the agent is idle resumes quietly. A message Red had not yet handed
 to Codex is not treated as cut off: it is sent once the thread is back, or
 waits with the queue if you had pressed Stop.
 
+## Images
+
+In Insert mode, `Ctrl-v` attaches the picture on the clipboard, both in the first
+prompt and in the docked composer. Pasting the path of an image file, or dropping
+the file on terminals that paste its path, attaches that file. PNG, JPEG and GIF
+work. Any other paste stays text.
+
+The draft names each picture, such as `[Image #1]`, and shows it above the text.
+The text decides what is sent: write around the names, move or repeat them, or
+delete one to remove its picture. Deleting any character of a name deletes all of
+it. Terminals that can't draw pictures, and `markdown_images = "off"`, show one
+line with the file names and sizes.
+
+Red saves pictures from the clipboard in `agent-images` in its configuration
+directory. Pasting another one removes those older than 30 days, except pictures
+attached in the current session. Prompt history keeps the text of a message, not
+its pictures. A file that you attach by its path stays where
+it is. Codex reads the files itself. For Claude, Red sends the picture, and
+scales down one that is longer than 2,000 pixels. Several large pictures are
+scaled down further to fit into one message, and the message names any that still
+find no room.
+
+A large screenshot takes a moment to arrive. Red goes on meanwhile, and what you
+type waits, so it lands behind the picture and `Enter` sends both.
+
+`Ctrl-v` reads the clipboard of the computer that runs Red, so it can't reach
+your local clipboard over SSH or in a session started with `--detach`. Attach a
+file by its path there.
+
 ## Followed editing
 
 ### Choosing execution access

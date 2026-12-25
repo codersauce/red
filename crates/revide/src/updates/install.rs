@@ -4,6 +4,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     process::Command,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 
@@ -42,7 +43,7 @@ impl Session {
     /// because a second process can start while the user is saving.
     pub fn can_restart(&self) -> Result<()> {
         self.lock.unlock()?;
-        let exclusive = self.lock.try_lock();
+        let exclusive = self.lock_exclusively();
         if exclusive.is_ok() {
             self.lock.unlock()?;
         }
@@ -55,10 +56,23 @@ impl Session {
         Ok(())
     }
 
+    /// A process that another window starts holds a copy of its lock for an instant. If the
+    /// window closes just then, the lock outlives it, so a single attempt isn't enough.
+    fn lock_exclusively(&self) -> std::result::Result<(), fs::TryLockError> {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match self.lock.try_lock() {
+                Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                result => return result,
+            }
+        }
+    }
+
     pub fn apply(self, staged: Staged, restart: bool) -> Result<()> {
         self.lock.unlock()?;
-        self.lock
-            .try_lock()
+        self.lock_exclusively()
             .context("Another Revide window is open")?;
         ensure!(
             self.identity == same_file::Handle::from_path(&self.executable)?,
@@ -299,7 +313,20 @@ mod tests {
         };
         assert!(session.can_restart().is_err());
         drop(other);
-        session.can_restart()
+        session.can_restart()?;
+
+        // As a process does that the other window started just before it closed.
+        let other = File::open(&session.stamp)?;
+        other.lock_shared()?;
+        let copy = other.try_clone()?;
+        drop(other);
+        let child = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(copy);
+        });
+        let result = session.can_restart();
+        child.join().unwrap();
+        result
     }
 
     #[test]

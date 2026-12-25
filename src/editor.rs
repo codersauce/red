@@ -19,6 +19,7 @@ mod agent_annotations;
 mod agent_changes;
 mod agent_commands;
 mod agent_continuity;
+mod agent_draft_images;
 mod agent_edit_decision;
 mod agent_follow;
 mod agent_terminals;
@@ -237,10 +238,11 @@ use crate::{
     },
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
-        capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
-        RecoveryDivergence, SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint,
-        SessionJump, SessionMark, SessionSnapshot, SessionStore, SessionVisualMode,
-        SessionVisualSelection, SessionWindowJumps, SESSION_SCHEMA_VERSION,
+        capture_session_disk_fingerprint, detect_disk_divergence,
+        read_current_session_disk_contents, read_session_disk_contents, RecoveryDivergence,
+        SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint, SessionJump,
+        SessionMark, SessionSnapshot, SessionStore, SessionVisualMode, SessionVisualSelection,
+        SessionWindowJumps, SESSION_SCHEMA_VERSION,
     },
     textobjects::{ResolvedTextObject, SyntaxObjectKind, SyntaxTextObjectService},
     theme::{Style, Theme},
@@ -2112,6 +2114,8 @@ pub struct Editor {
     config_notification: Option<NotificationId>,
     session_notification: Option<NotificationId>,
     external_file_notifications: HashMap<BufferId, NotificationId>,
+    /// What the open conflict dialog compared with. `None` as text is a deleted file.
+    reviewed_disk_version: Option<(BufferId, Option<String>)>,
     persistent_notification_messages: [Option<String>; 2],
 
     /// Compatibility display slot while existing producers are migrated.
@@ -2140,6 +2144,7 @@ pub struct Editor {
 
     /// System clipboard bridge for the default register.
     clipboard: Box<dyn ClipboardProvider>,
+    picture_paste: agent_draft_images::clipboard::PicturePaste,
     clipboard_notice: Option<String>,
     /// The text panel whose text was written to the clipboard last, if it was one.
     clipboard_source_panel: Option<String>,
@@ -2301,7 +2306,43 @@ impl DetachedEditorCore {
             .service_background(&mut self.render_buffer, &mut self.runtime)
             .await?;
         self.stopped |= self.editor.take_deferred_quit();
+        self.replay_held_input().await
+    }
+
+    /// Handles what was typed while a picture was pasted. The terminal's event loop
+    /// does the same with its own queue.
+    async fn replay_held_input(&mut self) -> anyhow::Result<()> {
+        let mut events = VecDeque::new();
+        while !self.stopped {
+            // One of these events can start another paste, which holds the rest.
+            self.editor.picture_paste.release_into(&mut events);
+            let Some(event) = events.pop_front() else {
+                break;
+            };
+            self.process_event(event).await?;
+        }
         Ok(())
+    }
+
+    /// Returns whether background work was done as well.
+    async fn process_event(&mut self, event: Event) -> anyhow::Result<bool> {
+        let processed = self
+            .editor
+            .process_editor_event(
+                event,
+                &mut self.render_buffer,
+                &mut self.runtime,
+                EventRenderMode::CoalescedNavigation,
+            )
+            .await?;
+        self.stopped = processed.quit;
+        if processed.navigation_deferred {
+            self.editor
+                .finish_navigation_batch(&mut self.render_buffer, &mut self.runtime)
+                .await?;
+            self.stopped |= self.editor.take_deferred_quit();
+        }
+        Ok(processed.navigation_deferred)
     }
 
     #[must_use]
@@ -2409,22 +2450,8 @@ impl DetachedEditorCore {
                     detached_input_to_crossterm(event)
                 }
             };
-            let processed = self
-                .editor
-                .process_editor_event(
-                    event,
-                    &mut self.render_buffer,
-                    &mut self.runtime,
-                    EventRenderMode::CoalescedNavigation,
-                )
-                .await?;
-            self.stopped = processed.quit;
-            if processed.navigation_deferred {
-                self.editor
-                    .finish_navigation_batch(&mut self.render_buffer, &mut self.runtime)
-                    .await?;
-                self.stopped |= self.editor.take_deferred_quit();
-            } else {
+            self.replay_held_input().await?;
+            if !self.stopped && !self.process_event(event).await? {
                 self.service_background().await?;
             }
             if self.editor.persist_session_snapshot(/*force*/ false) {
@@ -4009,6 +4036,7 @@ impl Editor {
             config_notification: None,
             session_notification: None,
             external_file_notifications: HashMap::new(),
+            reviewed_disk_version: None,
             persistent_notification_messages: [None, None],
             last_error: None,
             current_dialog: None,
@@ -4021,6 +4049,7 @@ impl Editor {
             mouse_selection: mouse::MouseSelectionState::default(),
             registers: HashMap::new(),
             clipboard,
+            picture_paste: Default::default(),
             clipboard_notice: None,
             clipboard_source_panel: None,
             diagnostics: HashMap::new(),
@@ -4092,7 +4121,8 @@ impl Editor {
         buffers: Vec<Buffer>,
         preferences: PreferencesStore,
     ) -> anyhow::Result<Self> {
-        let size = terminal::size()?;
+        // Without a terminal, the size query fails with an unrelated system error.
+        let size = anyhow::Context::context(terminal::size(), "Red needs a terminal")?;
         Self::with_size_and_preferences(
             lsp,
             size.0 as usize,
@@ -4522,6 +4552,21 @@ impl Editor {
             self.terminal_flush_generation = self.terminal_flush_generation.wrapping_add(1);
         }
         Ok(())
+    }
+
+    /// Makes the window under the pointer active. The status line has to show that even if
+    /// there is nothing to scroll.
+    fn scroll_window_at(&mut self, x: usize, y: usize, scroll: Action) -> Option<KeyAction> {
+        let window = self
+            .window_manager
+            .window_at_position(x, y)
+            .map(|(id, _)| id);
+        let changed = window.is_some_and(|id| self.set_active_window(id));
+        Some(if changed {
+            KeyAction::Multiple(vec![scroll, Action::Refresh])
+        } else {
+            KeyAction::Single(scroll)
+        })
     }
 
     fn set_active_window(&mut self, window_id: usize) -> bool {
@@ -9615,7 +9660,11 @@ impl Editor {
         let mut last_terminal_size_reconciliation = Instant::now();
 
         'editor_loop: loop {
+            if crate::termination::requested() {
+                break 'editor_loop;
+            }
             pending_events.append(&mut self.edit_batch.pending_input);
+            self.picture_paste.release_into(&mut pending_events);
             // Wait for input, but at most 10ms so LSP messages, timers, and
             // plugin requests are still serviced on a steady tick. Unlike an
             // unconditional sleep, this wakes the moment a key arrives.
@@ -9913,7 +9962,7 @@ impl Editor {
             self.layout_cache.borrow_mut().clear();
             self.bracket_match_cache = None;
         }
-        let images_ready = self.poll_images();
+        let images_ready = self.poll_images() | self.poll_picture_paste();
         if resumed_workspace || detected {
             self.force_full_redraw = true;
         }
@@ -11986,6 +12035,10 @@ impl Editor {
                 repeat_signature: None,
                 navigation_deferred: false,
             });
+        }
+
+        if self.picture_paste.hold(&ev) {
+            return Ok(ProcessedEvent::default());
         }
 
         if let Some(trace) = &mut self.input_trace {
@@ -14637,6 +14690,14 @@ impl Editor {
             return Ok(Some(action));
         }
 
+        if self
+            .current_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.agent_composer().is_some())
+        {
+            return Ok(self.handle_agent_composer_event(ev));
+        }
+
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
             if action.is_none()
@@ -14957,6 +15018,9 @@ impl Editor {
         {
             self.repeater = None;
             return Some(KeyAction::Single(Action::Refresh));
+        }
+        if let Some(action) = self.paste_draft_image(ev) {
+            return Some(action);
         }
         if let Some(event) = self
             .panel_manager
@@ -16034,11 +16098,10 @@ impl Editor {
                     }
                     "quit" | "exit" => vec![Action::ExitTutorial],
                     _ => {
-                        self.last_error = Some(
+                        vec![Action::PrintWarning(
                             "usage: tutorial [quick|resume|restart|essentials|next|quit]"
                                 .to_string(),
-                        );
-                        Vec::new()
+                        )]
                     }
                 };
             }
@@ -19073,8 +19136,9 @@ impl Editor {
                 self.replace_range(range, &c.to_string());
                 drop(replace_span);
 
-                // Move cursor by one character position (not display width)
-                self.window_mut().cx += grapheme_len(&c.to_string());
+                // An accent or a skin tone joins the character before it.
+                let cx = self.char_to_grapheme_on_line(range.start.character + 1, line);
+                self.window_mut().cx = cx;
                 let language =
                     self.highlight_language_id_for_buffer_index(self.buffer_manager.active_index());
                 let should_reindent = self.current_line_contents().is_some_and(|contents| {
@@ -19099,7 +19163,17 @@ impl Editor {
                     self.commit_transaction(self.cursor_snapshot());
                 }
 
-                if completion_dialog_open {
+                // An emptied list stays while Backspace can fill it again, but the next word
+                // needs a new one.
+                let finished_list = !is_keyword_char(*c)
+                    && self
+                        .current_dialog
+                        .as_ref()
+                        .is_some_and(|dialog| dialog.is_empty_completion());
+                if finished_list {
+                    self.scheduled_completion = None;
+                    self.close_completion_popup();
+                } else if completion_dialog_open {
                     self.scheduled_completion = None;
                     self.refresh_completion_snapshot_after_passthrough();
                 } else if is_keyword_char(*c) {
@@ -21254,6 +21328,10 @@ impl Editor {
                     self.sync_inline_change_summaries();
                     self.render(buffer)?;
                 }
+                Action::OverwriteReviewedFile => {
+                    self.overwrite_reviewed_file(buffer, runtime).await?;
+                    self.render(buffer)?;
+                }
                 Action::SaveAll | Action::ForceSaveAll => {
                     self.execute_write_all(buffer, runtime, matches!(action, Action::ForceSaveAll))
                         .await?;
@@ -21527,8 +21605,18 @@ impl Editor {
                 }
                 Action::FilePicker => {
                     self.release_current_dialog_callbacks(runtime).await;
-                    self.current_dialog =
-                        Some(Box::new(FilePicker::new(self, std::env::current_dir()?)?));
+                    let picker = std::env::current_dir()
+                        .map_err(anyhow::Error::from)
+                        .and_then(|root| FilePicker::new(self, root));
+                    match picker {
+                        Ok(picker) => self.current_dialog = Some(Box::new(picker)),
+                        Err(error) => {
+                            self.set_legacy_message(Some(format!(
+                                "Cannot list the files of the current folder: {error}"
+                            )));
+                            self.render(buffer)?;
+                        }
+                    }
                 }
                 Action::KeyboardShortcuts => {
                     self.open_keyboard_shortcuts(Some(runtime), None);
@@ -22330,7 +22418,13 @@ impl Editor {
                         .unwrap_or_else(|| TextRange::insertion(TextPosition::new(line, char_cx)));
                     self.replace_range(range, text);
                     self.notify_change(runtime).await?;
-                    self.window_mut().cx += grapheme_len(text);
+                    let cx = if text.contains('\n') {
+                        cx + grapheme_len(text)
+                    } else {
+                        let end = range.start.character + text.chars().count();
+                        self.char_to_grapheme_on_line(end, line)
+                    };
+                    self.window_mut().cx = cx;
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
                     }
@@ -22440,7 +22534,7 @@ impl Editor {
                         )
                         .await?
                     {
-                        self.apply_completion(item, *commit_character, runtime)
+                        self.apply_completion(item, *commit_character, buffer, runtime)
                             .await?;
                     } else {
                         self.close_completion_popup();
@@ -22452,7 +22546,7 @@ impl Editor {
                     item,
                     commit_character,
                 } => {
-                    self.apply_completion(item, *commit_character, runtime)
+                    self.apply_completion(item, *commit_character, buffer, runtime)
                         .await?;
                     self.render(buffer)?;
                 }
@@ -26198,26 +26292,14 @@ impl Editor {
                         let click_y = *row as usize;
 
                         // Check if scroll is in a window and switch to it
-                        if let Some((window_id, _window)) =
-                            self.window_manager.window_at_position(click_x, click_y)
-                        {
-                            self.set_active_window(window_id);
-                        }
-
-                        Some(KeyAction::Single(Action::ScrollUp))
+                        self.scroll_window_at(click_x, click_y, Action::ScrollUp)
                     }
                     MouseEventKind::ScrollDown => {
                         let click_x = *column as usize;
                         let click_y = *row as usize;
 
                         // Check if scroll is in a window and switch to it
-                        if let Some((window_id, _window)) =
-                            self.window_manager.window_at_position(click_x, click_y)
-                        {
-                            self.set_active_window(window_id);
-                        }
-
-                        Some(KeyAction::Single(Action::ScrollDown))
+                        self.scroll_window_at(click_x, click_y, Action::ScrollDown)
                     }
                     _ => None,
                 }
@@ -27812,10 +27894,10 @@ impl Editor {
             self.restore_inline_history_comments();
         }
         self.restore_agent_annotations();
-        if let Err(error) = self
-            .preferences
-            .merge_plugin_storage_snapshot(&snapshot.plugin_extensions)
-        {
+        if let Err(error) = self.preferences.merge_plugin_storage_snapshot(
+            &snapshot.plugin_extensions,
+            snapshot.plugin_extensions_unsaved,
+        ) {
             log!(
                 "{}",
                 json!({
@@ -27910,7 +27992,26 @@ impl Editor {
                 continue;
             };
             let id = self.buffer_manager[index].id();
-            if divergences.iter().any(|divergence| divergence.path == path) {
+            let diverged = divergences.iter().any(|divergence| divergence.path == path);
+            // The watcher only reports what changes from now on. A later snapshot has the new
+            // disk contents, so the text that the buffer was loaded with decides.
+            let known_base = saved.saved_contents.is_some() || !saved.dirty;
+            let buffer = &mut self.buffer_manager[index];
+            let change = known_base
+                // A pipe or a huge file in its place must not stop the start.
+                .then(|| read_current_session_disk_contents(Path::new(path)).ok())
+                .flatten()
+                .and_then(|disk| buffer.external_change_to(disk.as_deref()));
+            if let Some(change) = change {
+                buffer.set_external_file_change(Some(change));
+                // An unedited buffer is loaded again soon, as for any open file.
+                let kept = buffer.is_dirty() || change == ExternalFileChange::Deleted;
+                if kept && !diverged {
+                    let name = buffer.name().to_string();
+                    self.publish_external_file_notification(id, &name, change);
+                }
+            }
+            if diverged {
                 divergent_buffers.insert(id);
             }
             if self.buffer_manager[index].is_unnamed() {
@@ -28211,6 +28312,7 @@ impl Editor {
                 },
                 agent_session_resumable,
                 plugin_extensions: self.preferences.plugin_storage_snapshot(),
+                plugin_extensions_unsaved: self.preferences.has_unsaved_plugin_storage(),
                 ..SessionSnapshot::editor_view(
                     cwd,
                     buffers,
@@ -29244,6 +29346,7 @@ impl Editor {
         &mut self,
         item: &CompletionResponseItem,
         commit_character: Option<char>,
+        buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let continuation = self.coordinated_completion_continuation(item, commit_character);
@@ -29288,16 +29391,21 @@ impl Editor {
             };
             additional_text_edits.push(edit);
         }
-        if !self
-            .apply_completion_edits(
-                snapshot.as_ref(),
-                &main_text_edit,
-                &additional_text_edits,
-                item,
-                commit_character,
-                runtime,
-            )
-            .await?
+        let typed = additional_text_edits.is_empty()
+            && self
+                .type_completion_in_block(&main_text_edit, item, commit_character, buffer, runtime)
+                .await?;
+        if !typed
+            && !self
+                .apply_completion_edits(
+                    snapshot.as_ref(),
+                    &main_text_edit,
+                    &additional_text_edits,
+                    item,
+                    commit_character,
+                    runtime,
+                )
+                .await?
         {
             return Ok(());
         }
@@ -31883,6 +31991,158 @@ mod test {
     }
 
     #[test]
+    fn wrong_arguments_of_the_lessons_show_the_usage() {
+        let mut editor = test_editor(80, 24);
+        let runtime = Runtime::new();
+        for command in [
+            "learn nope",
+            "learn essentials 9",
+            "tutorial nope",
+            "tutorial essentials 9",
+        ] {
+            let actions = editor.handle_command(command, &runtime);
+            assert!(
+                matches!(actions.as_slice(), [Action::PrintWarning(_)]),
+                "{command}: {actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_wheel_redraws_when_it_makes_another_window_active() {
+        let mut editor = test_editor(80, 24);
+        editor.window_manager.split_vertical(0).unwrap();
+        let active = editor.window_manager.active_window_id();
+        let (other, x, y) = editor
+            .window_manager
+            .windows()
+            .iter()
+            .enumerate()
+            .find(|(id, _)| *id != active)
+            .map(|(id, window)| (id, window.position.x + 2, window.position.y + 1))
+            .unwrap();
+
+        assert_eq!(
+            editor.scroll_window_at(x, y, Action::ScrollDown),
+            Some(KeyAction::Multiple(vec![
+                Action::ScrollDown,
+                Action::Refresh
+            ]))
+        );
+        assert_eq!(editor.window_manager.active_window_id(), other);
+        assert_eq!(
+            editor.scroll_window_at(x, y, Action::ScrollDown),
+            Some(KeyAction::Single(Action::ScrollDown))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_next_word_gets_suggestions_after_one_that_had_none_left() {
+        let mut harness = RenderedCursorHarness::new("const\ncount\n", (0, 0));
+        for key in "Oco".chars() {
+            harness.press_char(key).await;
+        }
+        harness
+            .editor
+            .execute(
+                &Action::RequestCompletion,
+                &mut harness.buffer,
+                &mut harness.runtime,
+            )
+            .await
+            .unwrap();
+        assert!(harness.editor.current_dialog.is_some());
+
+        // Backspace brings the list back while the word goes on.
+        harness.press_char('x').await;
+        assert!(harness.editor.current_dialog.is_some());
+        harness.press_char(' ').await;
+        assert!(harness.editor.current_dialog.is_none());
+        for key in "cou".chars() {
+            harness.press_char(key).await;
+        }
+        assert!(harness.editor.scheduled_completion.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_does_not_stop_the_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let name = path.to_string_lossy().into_owned();
+        let mut first = lsp_test_editor(vec![Buffer::new(Some(name), "old\n".to_string())]);
+        let snapshot = first.test_session_snapshot();
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let (sender, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut resumed = lsp_test_editor(Editor::buffers_from_session_snapshot(&snapshot));
+            let divergences = resumed.restore_session_snapshot(&snapshot).unwrap();
+            let _ = sender.send((divergences.len(), resumed.buffer_manager[0].contents()));
+        });
+        let result = done.recv_timeout(Duration::from_secs(20));
+        assert_eq!(result.unwrap(), (1, "old\n".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_changed_after_a_crash_is_noticed_at_every_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("clean.txt");
+        let edited = dir.path().join("edited.txt");
+        let editor = |buffers| {
+            let config = Config::default();
+            let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+            let mut editor =
+                Editor::with_size(lsp, 80, 24, config, Theme::default(), buffers).unwrap();
+            editor.test_disable_terminal_output();
+            editor
+        };
+        let open = |path: &Path| {
+            std::fs::write(path, "old\n").unwrap();
+            Buffer::new(
+                Some(path.to_string_lossy().into_owned()),
+                "old\n".to_string(),
+            )
+        };
+        let mut first = editor(vec![open(&clean), open(&edited)]);
+        first.buffer_manager[1].replace_range_raw(
+            TextRange::new(TextPosition::new(0, 0), TextPosition::new(1, 0)),
+            "mine\n",
+        );
+        let mut snapshot = first.test_session_snapshot();
+        std::fs::write(&clean, "new\n").unwrap();
+        std::fs::write(&edited, "new\n").unwrap();
+
+        for resume in 1..=2 {
+            let mut resumed = editor(Editor::buffers_from_session_snapshot(&snapshot));
+            resumed.restore_session_snapshot(&snapshot).unwrap();
+            assert!(resumed.buffer_manager[1].has_external_file_conflict());
+            assert!(resumed
+                .notifications
+                .records()
+                .any(|record| !record.is_dismissed()));
+            // The next crash comes before the first redraw.
+            snapshot = resumed.test_session_snapshot();
+
+            let mut buffer = RenderBuffer::new(80, 24, &Style::default());
+            let mut runtime = Runtime::new();
+            resumed
+                .service_open_file_changes(&mut buffer, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(resumed.buffer_manager[0].contents(), "new\n", "{resume}");
+            assert!(resumed
+                .recovery_issue_buffers
+                .values()
+                .all(|buffers| !buffers.contains(&resumed.buffer_manager[0].id())));
+            assert!(!resumed.buffer_manager[0].is_dirty());
+            assert_eq!(resumed.buffer_manager[1].contents(), "mine\n");
+        }
+    }
+
+    #[test]
     fn learn_red_commands_are_explicit_and_discoverable() {
         let mut editor = test_editor(80, 24);
         let runtime = Runtime::new();
@@ -31923,12 +32183,11 @@ mod test {
             }
         }
         for number in ["0", "5", "-1", "not-a-number"] {
-            assert!(editor
-                .handle_command(&format!("learn essentials {number}"), &runtime)
-                .is_empty());
             assert_eq!(
-                editor.last_error.as_deref(),
-                Some("choose an Essentials lesson from 1 to 4")
+                editor.handle_command(&format!("learn essentials {number}"), &runtime),
+                vec![Action::PrintWarning(
+                    "choose an Essentials lesson from 1 to 4".into()
+                )]
             );
         }
     }
@@ -39528,6 +39787,111 @@ end)
         assert!(editor.can_batch_block_replay());
     }
 
+    /// Runs the keys, with `\u{0}` standing for opening the list of suggestions.
+    async fn block_insertion_with_suggestions(keys: &str) -> String {
+        let mut harness = RenderedCursorHarness::new("alpha\n  one\n  two\n  three", (0, 1));
+        harness
+            .press(KeyCode::Char('v'), KeyModifiers::CONTROL, "selecting")
+            .await;
+        for key in keys.chars() {
+            match key {
+                '\0' => {
+                    harness
+                        .editor
+                        .execute(
+                            &Action::RequestCompletion,
+                            &mut harness.buffer,
+                            &mut harness.runtime,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(harness.editor.current_dialog.is_some());
+                }
+                '\t' => {
+                    harness
+                        .press(KeyCode::Tab, KeyModifiers::NONE, "accepting")
+                        .await
+                }
+                key => harness.press_char(key).await,
+            }
+        }
+        harness.escape().await;
+        assert!(harness.editor.is_normal());
+        harness.editor.current_buffer().contents()
+    }
+
+    #[tokio::test]
+    async fn suggestions_keep_a_block_insertion_going() {
+        for (keys, expected) in [
+            ("jjIal\0", "alpha\nal  one\nal  two\nal  three"),
+            ("jjIal\0so", "alpha\nalso  one\nalso  two\nalso  three"),
+            // Neovim gives every row the accepted word too.
+            ("jjIal\0\t", "alpha\nalpha  one\nalpha  two\nalpha  three"),
+            (
+                "jjIal\0\tX",
+                "alpha\nalphaX  one\nalphaX  two\nalphaX  three",
+            ),
+            ("jjcal\0\t", "alpha\nalpha one\nalpha two\nalpha three"),
+        ] {
+            assert_eq!(
+                block_insertion_with_suggestions(keys).await,
+                expected,
+                "{keys:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_an_accent_or_a_skin_tone_keeps_the_cursor_after_the_character() {
+        for typed in ["e\u{301}", "👍🏽", "é"] {
+            let mut harness = RenderedCursorHarness::new("one", (0, 0));
+            for key in format!("i{typed}X").chars() {
+                harness.press_char(key).await;
+            }
+            assert_eq!(
+                harness.editor.current_buffer().contents(),
+                format!("{typed}Xone")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suggestion_in_a_block_replaces_an_accented_letter_as_a_whole() {
+        let mut harness = RenderedCursorHarness::new("one\ntwo", (0, 0));
+        harness
+            .press(KeyCode::Char('v'), KeyModifiers::CONTROL, "selecting")
+            .await;
+        for key in "jIe\u{301}".chars() {
+            harness.press_char(key).await;
+        }
+        let mut item = completion_item("eclair ");
+        item.text_edit = serde_json::from_value(json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 2 },
+            },
+            "newText": "eclair ",
+        }))
+        .unwrap();
+        harness
+            .editor
+            .execute(
+                &Action::ApplyResolvedCompletion {
+                    item: Box::new(item),
+                    commit_character: None,
+                },
+                &mut harness.buffer,
+                &mut harness.runtime,
+            )
+            .await
+            .unwrap();
+        harness.escape().await;
+        assert_eq!(
+            harness.editor.current_buffer().contents(),
+            "eclair one\neclair two"
+        );
+    }
+
     #[tokio::test]
     async fn visual_block_insert_publishes_secondary_rows_on_escape() {
         let mut harness = RenderedCursorHarness::new("one\ntwo\nthree\nfour", (0, 0));
@@ -43995,49 +44359,52 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
 
     #[tokio::test]
     async fn enter_after_python_call_with_filtered_out_completion_inserts_newline() {
-        let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
-        let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
-        let buffer = Buffer::new(Some("example.py".to_string()), "get".to_string());
-        let mut editor =
-            Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
-        editor.test_disable_terminal_output();
-        editor.mode = Mode::Insert;
-        editor.window_mut().cx = 3;
-        editor.refresh_cursor_goal();
+        // The emptied list only waits for Backspace while the word goes on.
+        for (typed, list_stays) in [("(\"something\")", false), ("x", true)] {
+            let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+            let lsp = Box::new(crate::lsp::LspManager::new(config.lsp.clone()));
+            let buffer = Buffer::new(Some("example.py".to_string()), "get".to_string());
+            let mut editor =
+                Editor::with_size(lsp, 40, 10, config, Theme::default(), vec![buffer]).unwrap();
+            editor.test_disable_terminal_output();
+            editor.mode = Mode::Insert;
+            editor.window_mut().cx = 3;
+            editor.refresh_cursor_goal();
 
-        let mut completion = CompletionUI::new();
-        completion.show(vec![completion_item("getattr")], 0, 0);
-        editor.current_dialog = Some(Box::new(completion));
+            let mut completion = CompletionUI::new();
+            completion.show(vec![completion_item("getattr")], 0, 0);
+            editor.current_dialog = Some(Box::new(completion));
 
-        let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
-        let mut runtime = Runtime::new();
-        for character in "(\"something\")".chars() {
+            let mut render_buffer = RenderBuffer::new(40, 10, &Style::default());
+            let mut runtime = Runtime::new();
+            for character in typed.chars() {
+                editor
+                    .process_editor_event(
+                        Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)),
+                        &mut render_buffer,
+                        &mut runtime,
+                        EventRenderMode::Immediate,
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(editor.current_buffer().contents(), format!("get{typed}"));
+            assert_eq!(editor.current_dialog.is_some(), list_stays);
+
             editor
                 .process_editor_event(
-                    Event::Key(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE)),
+                    Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
                     &mut render_buffer,
                     &mut runtime,
                     EventRenderMode::Immediate,
                 )
                 .await
                 .unwrap();
+
+            assert!(editor.current_dialog.is_none());
+            assert_eq!(editor.current_buffer().contents(), format!("get{typed}\n"));
+            assert_eq!((editor.window().cx, editor.buffer_line()), (0, 1));
         }
-        assert_eq!(editor.current_buffer().contents(), "get(\"something\")");
-        assert!(editor.current_dialog.is_some());
-
-        editor
-            .process_editor_event(
-                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-                &mut render_buffer,
-                &mut runtime,
-                EventRenderMode::Immediate,
-            )
-            .await
-            .unwrap();
-
-        assert!(editor.current_dialog.is_none());
-        assert_eq!(editor.current_buffer().contents(), "get(\"something\")\n");
-        assert_eq!((editor.window().cx, editor.buffer_line()), (0, 1));
     }
 
     #[tokio::test]

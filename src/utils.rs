@@ -48,7 +48,23 @@ pub fn same_file_path(left: &Path, right: &Path) -> bool {
         return false;
     };
 
-    left == right || same_file::is_same_file(left.as_ref(), right.as_ref()).unwrap_or(false)
+    left == right || is_same_existing_file(&left, &right)
+}
+
+/// Compares metadata only, because opening a named pipe would wait for another program.
+#[cfg(unix)]
+fn is_same_existing_file(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let identity = |path: &Path| {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some((metadata.dev(), metadata.ino()))
+    };
+    identity(left).is_some_and(|left| identity(right) == Some(left))
+}
+
+#[cfg(not(unix))]
+fn is_same_existing_file(left: &Path, right: &Path) -> bool {
+    same_file::is_same_file(left, right).unwrap_or(false)
 }
 
 /// Tracks normalized file paths and physical aliases while loading a batch of buffers.

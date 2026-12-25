@@ -79,8 +79,41 @@ pub fn merge_package_languages(
 
 /// Loads enabled package languages, quarantines invalid definitions, and expands LSP settings.
 pub fn finalize_language_configuration(loaded: &mut LoadedConfig, config_dir: &Path) -> Result<()> {
-    let packages = PluginPackageManager::new(config_dir).active_packages()?;
+    let packages = active_packages(loaded, config_dir);
     finalize_language_configuration_with_packages(loaded, config_dir, &packages)
+}
+
+/// Returns the usable packages and reports the others. Red has to work without them.
+pub(crate) fn active_packages(loaded: &mut LoadedConfig, config_dir: &Path) -> Vec<ActivePackage> {
+    let mut report = |path: &[String], error: &anyhow::Error, fallback: &str| {
+        loaded.add_runtime_diagnostic(
+            "CFG304",
+            ConfigDiagnosticSeverity::Error,
+            path,
+            format!("{error:#}"),
+            fallback,
+        );
+    };
+    match PluginPackageManager::new(config_dir).active_and_damaged_packages() {
+        Ok((packages, damaged)) => {
+            for package in damaged {
+                report(
+                    &["plugins".to_string(), package.name],
+                    &package.error,
+                    "started without this plugin package; install it again or remove it",
+                );
+            }
+            packages
+        }
+        Err(error) => {
+            report(
+                &["plugins".to_string()],
+                &error,
+                "started without plugin packages",
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Applies the same package snapshot used to select runtime entrypoints and keymaps.

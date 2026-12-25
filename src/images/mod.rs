@@ -8,6 +8,7 @@ pub(crate) mod encode;
 pub(crate) mod raster;
 pub(crate) mod store;
 pub(crate) mod terminal;
+pub(crate) mod upload;
 
 pub(crate) use raster::DecodedImage;
 pub(crate) use store::{ImageSource, ImageState, ImageStore};

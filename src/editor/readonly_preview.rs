@@ -243,6 +243,7 @@ impl Editor {
             action,
             Action::Save
                 | Action::ForceSave
+                | Action::OverwriteReviewedFile
                 | Action::SaveAs(_)
                 | Action::ForceSaveAs(_)
                 | Action::SetBufferName(_)

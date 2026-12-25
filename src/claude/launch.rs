@@ -24,7 +24,7 @@ use crate::{
 pub(crate) const MINIMUM_VERSION: &str = "2.1.322";
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_GUIDANCE: &str = "You are working in Red. Prefer Red's editor tools for reading and editing open buffers so the user can follow changes and undo them. Respect unsaved edits. Native commands see saved files on disk.";
-const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(crate) fn supported(version: &str) -> bool {
     version
@@ -215,14 +215,20 @@ pub(super) struct Process {
     tools: Value,
 }
 
+/// One message to Claude Code as the line that it reads.
+pub(super) fn frame(payload: &Value) -> Result<Vec<u8>> {
+    let mut data = serde_json::to_vec(payload)?;
+    ensure!(
+        data.len() < FRAME_LIMIT,
+        "Claude input exceeds the frame limit"
+    );
+    data.push(b'\n');
+    Ok(data)
+}
+
 impl Process {
     pub async fn write(&mut self, payload: Value) -> Result<()> {
-        let mut data = serde_json::to_vec(&payload)?;
-        ensure!(
-            data.len() < FRAME_LIMIT,
-            "Claude input exceeds the frame limit"
-        );
-        data.push(b'\n');
+        let data = frame(&payload)?;
         timeout(SETUP_TIMEOUT, self.input.write_all(&data))
             .await
             .context("Claude input timed out")??;

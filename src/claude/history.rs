@@ -22,7 +22,10 @@ use crate::{
     private_storage,
 };
 
-const SCAN_LIMIT: u64 = 4 * 1024 * 1024;
+/// How much of a conversation is read, without its image data.
+const SCAN_LIMIT: usize = 4 * 1024 * 1024;
+/// How much of a file is looked at to find that.
+const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const LIST_LIMIT: usize = 100;
 
 fn display_workspace(workspace: &Path) -> String {
@@ -103,7 +106,7 @@ fn open(project: &Path, cwd: &Path, id: &str, entrypoint: &str) -> Result<(fs::F
     // Browsing titles should not read entire conversations. Stop as soon as
     // the first main-session user record identifies the origin and workspace.
     let mut title = None;
-    for line in BufReader::new((&mut file).take(SCAN_LIMIT)).split(b'\n') {
+    for line in BufReader::new((&mut file).take(FILE_LIMIT)).split(b'\n') {
         let Ok(first) = serde_json::from_slice::<Value>(&line?) else {
             continue;
         };
@@ -132,20 +135,45 @@ pub(super) fn read(
     read_history(file, cwd, id, entrypoint)
 }
 
+/// The end of a transcript without image data, and whether its start is missing.
+fn read_end(file: &mut fs::File) -> Result<(Vec<u8>, bool)> {
+    let len = file.metadata()?.len();
+    let mut truncated = len > FILE_LIMIT;
+    file.seek(SeekFrom::Start(len.saturating_sub(FILE_LIMIT)))?;
+    let mut file = file.take(FILE_LIMIT);
+    let mut filter = super::content::WithoutImageData::default();
+    let mut chunk = vec![0; 256 * 1024];
+    let mut bytes = Vec::new();
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        filter.copy(&chunk[..read], &mut bytes);
+        // Cut rarely, so that moving the rest to the front stays cheap.
+        if bytes.len() > 2 * SCAN_LIMIT {
+            bytes.drain(..bytes.len() - SCAN_LIMIT);
+            truncated = true;
+        }
+    }
+    if bytes.len() > SCAN_LIMIT {
+        bytes.drain(..bytes.len() - SCAN_LIMIT);
+        truncated = true;
+    }
+    Ok((bytes, truncated))
+}
+
 fn read_history(
     mut file: fs::File,
     cwd: &Path,
     id: &str,
     entrypoint: &str,
 ) -> Result<RestoredHistory> {
-    let len = file.metadata()?.len();
+    let (bytes, truncated) = read_end(&mut file)?;
     let mut history = RestoredHistory {
-        truncated: len > SCAN_LIMIT,
+        truncated,
         turns: Vec::new(),
     };
-    file.seek(SeekFrom::Start(len.saturating_sub(SCAN_LIMIT)))?;
-    let mut bytes = Vec::new();
-    file.take(SCAN_LIMIT).read_to_end(&mut bytes)?;
     let mut lines = bytes.split(|b| *b == b'\n');
     if history.truncated {
         lines.next();
@@ -419,5 +447,49 @@ mod tests {
         );
         assert!(!valid_id("../session"));
         assert!(!valid_id("--resume"));
+    }
+
+    #[test]
+    fn large_pictures_hide_neither_the_title_nor_the_conversation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = Path::new("example-workspace");
+        let dir = tmp.path().join("projects/example-workspace");
+        fs::create_dir_all(&dir).unwrap();
+        let id = Uuid::new_v4().to_string();
+        let record = |kind: &str, content: Value| {
+            json!({"type":kind,"entrypoint":"red","cwd":root,"sessionId":id,
+                "uuid":"id","message":{"content":content}})
+            .to_string()
+        };
+        let picture = "QUJD".repeat(SCAN_LIMIT / 3);
+        let lines: Vec<_> = (1..=3)
+            .flat_map(|turn| {
+                [
+                    record(
+                        "user",
+                        json!([
+                            {"type":"text","text":format!("Question {turn} [Image #{turn}]")},
+                            {"type":"image","source":{"type":"base64",
+                                "media_type":"image/png","data":picture}}
+                        ]),
+                    ),
+                    record(
+                        "assistant",
+                        json!([{"type":"text","text":format!("Answer {turn}")}]),
+                    ),
+                ]
+            })
+            .collect();
+        fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n")).unwrap();
+
+        let history = read(tmp.path(), root, &id, "red").unwrap();
+        assert!(!history.truncated);
+        assert_eq!(history.turns.len(), 3);
+        let RestoredItem::User { text, .. } = &history.turns[0].items[0] else {
+            panic!("the turn starts with the question");
+        };
+        assert_eq!(text.as_deref(), Some("Question 1 [Image #1]"));
+        let (_, title) = open(&dir, root, &id, "red").unwrap();
+        assert_eq!(title, "Question 1 [Image #1]");
     }
 }

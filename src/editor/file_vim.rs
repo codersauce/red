@@ -12,8 +12,9 @@ pub(super) use targets::syntax_target;
 
 use crate::editing::RopeText;
 
-use super::{Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, TabStops};
+use super::{Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, TabStops, TextPosition};
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation as _;
 use vimlet::{
     Binding, ByteOffset, Command, DocumentVersion, DocumentView, EditTarget, EditingState,
     HostOperation, HostOutcome, HostResult, Input, Key, OperationKind, Operator, Session, Shape,
@@ -33,6 +34,10 @@ pub(super) struct FileVim {
     register: Option<registers::SelectedRegister>,
     last_change: registers::LastChange,
     number_change: Option<number::NumberChange>,
+    /// Whether the last command started from a block selection.
+    from_block: bool,
+    /// Where the running insertion started, if it goes to every row of a block.
+    block_insertion: Option<TextPosition>,
 }
 
 impl FileVim {
@@ -42,6 +47,10 @@ impl FileVim {
 
     pub(super) fn pending(&self) -> bool {
         self.state.has_pending_input() && self.search.is_none()
+    }
+
+    pub(super) fn block_insertion(&self) -> Option<TextPosition> {
+        self.block_insertion.filter(|_| self.inserting())
     }
 
     pub(super) fn cancel_pending(&mut self) {
@@ -245,6 +254,20 @@ impl Editor {
                     .await?;
                 return Ok(true);
             }
+            // The list of suggestions belongs to the insertion. If one of these does change
+            // the text, the next key sees the new version and ends the insertion here.
+            if matches!(
+                action,
+                Action::RequestCompletion
+                    | Action::RequestCompletionWithTrigger(_)
+                    | Action::ApplyCompletion { .. }
+                    | Action::ApplyResolvedCompletion { .. }
+                    | Action::CloseDialog
+                    | Action::SignatureHelp
+            ) && self.file_vim.document == Some(self.file_version())
+            {
+                return Ok(false);
+            }
             self.file_vim
                 .session
                 .lifecycle(&mut self.file_vim.state, vimlet::Lifecycle::LeaveMode);
@@ -253,6 +276,64 @@ impl Editor {
             }
             Ok(false)
         })
+    }
+
+    /// Types an accepted suggestion with the keys that the running block insertion repeats
+    /// in every row. Returns false if the suggestion needs more than that.
+    pub(super) async fn type_completion_in_block(
+        &mut self,
+        edit: &crate::lsp::TextEdit,
+        item: &crate::lsp::CompletionResponseItem,
+        commit_character: Option<char>,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<bool> {
+        let Some(start) = self.file_vim.block_insertion() else {
+            return Ok(false);
+        };
+        let Ok(edit) = super::completion_edit_from_lsp(
+            &self.current_buffer().contents(),
+            edit,
+            item.insert_text_format.as_ref(),
+            /*is_main*/ true,
+        ) else {
+            return Ok(false);
+        };
+        let range = edit.range;
+        let mut text = edit.new_text;
+        text.extend(commit_character);
+        let cursor = self.cursor_text_position();
+        if range.end != cursor || range.start.line != cursor.line || text.contains(['\n', '\r']) {
+            return Ok(false);
+        }
+        let line = self.current_buffer().get(cursor.line).unwrap_or_default();
+        let typed: String = line
+            .chars()
+            .take(cursor.character)
+            .skip(range.start.character)
+            .collect();
+        // Backspace removes whole characters, so an accent decides about its letter too.
+        let kept = typed
+            .graphemes(true)
+            .zip(text.graphemes(true))
+            .take_while(|(old, new)| old == new)
+            .map(|(same, _)| same.chars().count())
+            .sum::<usize>();
+        // Only what was typed since the start exists in every row.
+        if start.line != cursor.line || range.start.character + kept < start.character {
+            return Ok(false);
+        }
+        let removed: String = typed.chars().skip(kept).collect();
+        for _ in 0..crate::unicode_utils::grapheme_len(&removed) {
+            self.continue_file_vim(&Action::DeletePreviousChar, buffer, runtime)
+                .await?;
+        }
+        let added: String = text.chars().skip(kept).collect();
+        if !added.is_empty() {
+            self.continue_file_vim(&Action::InsertString(added), buffer, runtime)
+                .await?;
+        }
+        Ok(true)
     }
 
     pub(super) fn execute_file_or_native_action<'a>(
@@ -293,6 +374,10 @@ impl Editor {
         if self.current_buffer().directory.is_some() {
             self.set_legacy_message(Some("Directory buffers are read-only".into()));
             return Ok(());
+        }
+        if !self.file_vim.inserting() {
+            self.file_vim.from_block = self.mode == Mode::VisualBlock;
+            self.file_vim.block_insertion = None;
         }
         let mut command = registers::CommandUse::new(
             &input,
@@ -456,6 +541,9 @@ impl Editor {
             }
         }
         vim.document = Some(self.file_version());
+        if vim.from_block && vim.inserting() && vim.block_insertion.is_none() {
+            vim.block_insertion = Some(self.cursor_text_position());
+        }
         if let Step::Error(error) = step {
             anyhow::bail!("file Vim input: {error}");
         }

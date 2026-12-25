@@ -79,6 +79,18 @@ pub enum ClipboardTarget {
     Primary,
 }
 
+/// Pixels from the clipboard, four bytes each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Reads the picture on the clipboard, if there is one. A large one takes longer
+/// than a frame, so this runs on another thread.
+pub type ImageReader = Box<dyn FnOnce() -> anyhow::Result<Option<ClipboardImage>> + Send>;
+
 /// Fallible text clipboard operations required by the editor.
 pub trait ClipboardProvider: Send {
     fn primary_selection(&self) -> PrimarySelection {
@@ -123,6 +135,11 @@ pub trait ClipboardProvider: Send {
     /// The detached bridge requests text only when an editing action actually pastes.
     fn read_text(&mut self) -> futures::future::BoxFuture<'_, anyhow::Result<Option<String>>> {
         Box::pin(async move { self.get_text() })
+    }
+    /// Reads a picture, returning `None` when the clipboard holds something else
+    /// or this provider only knows text.
+    fn image_reader(&self) -> Option<ImageReader> {
+        None
     }
     /// Replaces the current text value.
     fn set_text(&mut self, text: &str) -> anyhow::Result<()>;
@@ -404,6 +421,21 @@ impl ClipboardProvider for NativeClipboardProvider {
             Err(arboard::Error::ContentNotAvailable) => Ok(None),
             Err(error) => Err(error).context("failed to read system clipboard"),
         }
+    }
+
+    fn image_reader(&self) -> Option<ImageReader> {
+        Some(Box::new(|| {
+            let mut clipboard = arboard::Clipboard::new().context("no access to the clipboard")?;
+            match clipboard.get_image() {
+                Ok(image) => Ok(Some(ClipboardImage {
+                    width: image.width.try_into()?,
+                    height: image.height.try_into()?,
+                    rgba: image.bytes.into_owned(),
+                })),
+                Err(arboard::Error::ContentNotAvailable) => Ok(None),
+                Err(error) => Err(error).context("failed to read an image from the clipboard"),
+            }
+        }))
     }
 
     fn set_text(&mut self, text: &str) -> anyhow::Result<()> {

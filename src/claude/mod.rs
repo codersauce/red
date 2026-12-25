@@ -1,6 +1,7 @@
 //! A Claude Code process per full conversation. Inline assist and
 //! commit generation retain their separate Codex worker and failure scope.
 
+mod content;
 mod history;
 pub(crate) mod launch;
 mod native;

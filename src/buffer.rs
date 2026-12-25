@@ -232,7 +232,7 @@ impl Buffer {
                     return Err(anyhow::anyhow!("file {:?} not found", file));
                 }
 
-                let contents = std::fs::read_to_string(&path)?;
+                let contents = crate::file_io::read_text_file(&path)?;
                 let file = path.to_string_lossy().into_owned();
 
                 // Debug: Check for emoji in loaded content
@@ -270,7 +270,7 @@ impl Buffer {
                     return Ok(Self::new(Some(resolved_file), "\n".to_string()));
                 }
 
-                let contents = std::fs::read_to_string(&path)?;
+                let contents = crate::file_io::read_text_file(&path)?;
 
                 Ok(Self::new(Some(resolved_file), contents))
             }
@@ -389,7 +389,7 @@ impl Buffer {
             return Err(anyhow::anyhow!("file {:?} not found", file));
         }
 
-        let contents = std::fs::read_to_string(&path)?;
+        let contents = crate::file_io::read_text_file(&path)?;
         Ok((path.to_string_lossy().into_owned(), contents))
     }
 
@@ -719,10 +719,19 @@ impl Buffer {
             return Ok(None);
         };
         let disk_contents = Self::read_disk_contents(&backing_file.path)?;
-        Ok(Self::disk_change(
+        Ok(self.external_change_to(disk_contents.as_deref()))
+    }
+
+    /// How the file's current contents differ from what this buffer knows of it.
+    pub(crate) fn external_change_to(
+        &self,
+        disk_contents: Option<impl AsRef<[u8]>>,
+    ) -> Option<ExternalFileChange> {
+        let backing_file = self.backing_file.as_ref()?;
+        Self::disk_change(
             backing_file.contents.as_ref(),
-            disk_contents.as_deref(),
-        ))
+            disk_contents.as_ref().map(AsRef::as_ref),
+        )
     }
 
     fn disk_change(expected: Option<&Rope>, actual: Option<&[u8]>) -> Option<ExternalFileChange> {
@@ -735,6 +744,27 @@ impl Buffer {
         }
     }
 
+    /// Saves over the version of the file that the user has reviewed and nothing newer.
+    /// `None` stands for a deleted file. The flag reports that the file changed again.
+    pub(crate) fn write_over(&mut self, reviewed: Option<&str>) -> (anyhow::Result<String>, bool) {
+        let reviewed = self.file.as_ref().map(|file| BackingFileSnapshot {
+            path: PathBuf::from(file),
+            contents: reviewed.map(Rope::from_str),
+        });
+        let previous = std::mem::replace(&mut self.backing_file, reviewed);
+        let result = self.write(None, /*force*/ false);
+        if result.is_ok() {
+            return (result, false);
+        }
+        let changed_again = matches!(self.detect_external_file_change(), Ok(Some(_)));
+        // Nothing was written, so the text still isn't based on the reviewed version.
+        self.backing_file = previous;
+        if let Ok(change) = self.detect_external_file_change() {
+            self.set_external_file_change(change);
+        }
+        (result, changed_again)
+    }
+
     /// Updates conflict state without mutating the text, history, or saved baseline.
     pub(crate) fn set_external_file_change(&mut self, change: Option<ExternalFileChange>) -> bool {
         if self.external_file_change == change {
@@ -745,7 +775,7 @@ impl Buffer {
     }
 
     fn read_disk_contents(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
-        match std::fs::read(path) {
+        match crate::file_io::read_file(path) {
             Ok(contents) => Ok(Some(contents)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error.into()),
@@ -879,6 +909,13 @@ impl Buffer {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => Err(conflict()),
                 result => result.map_err(Into::into),
             };
+        }
+
+        if crate::file_io::is_pipe(path) {
+            if !force {
+                return Err(conflict());
+            }
+            return crate::file_io::write_pipe(path, contents).map_err(Into::into);
         }
 
         // Keep the file identity so links and permissions survive the save.

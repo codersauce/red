@@ -17,6 +17,7 @@ mod action;
 pub mod agent_backend;
 pub mod agent_check;
 pub mod agent_conversation;
+mod agent_images;
 mod agent_provider;
 pub mod agent_tools;
 pub mod assets;
@@ -83,6 +84,8 @@ pub mod syntax_indent;
 pub mod tab_stops;
 pub mod terminal_input;
 pub mod terminal_output;
+#[doc(hidden)]
+pub mod termination;
 pub mod text_layout;
 mod text_position;
 mod textobjects;

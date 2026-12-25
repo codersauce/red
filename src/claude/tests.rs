@@ -91,6 +91,7 @@ impl Rig {
                     text: text.into(),
                     context: None,
                     recap: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap();
