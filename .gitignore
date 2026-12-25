@@ -4,3 +4,4 @@ red.log
 
 # Claude Code local permissions can contain credentials.
 **/.claude/settings.local.json
+__pycache__/
