@@ -317,7 +317,12 @@ impl Cursor {
             }
         }
         let mut beating = false;
-        if motion && self.settings.has(Effect::Blood) && self.settings.vfx_opacity > 0. {
+        if motion
+            && self.animates(caret.mode)
+            && self.settings.has(Effect::Blood)
+            && self.settings.vfx_opacity > 0.
+            && self.settings.vfx_particle_lifetime > 0.
+        {
             match effects::pulse(elapsed) {
                 Pulse::Waiting(rest) => pacing::after(ctx, Duration::from_secs_f64(rest)),
                 Pulse::Beating(open) => {
@@ -591,5 +596,57 @@ mod tests {
         let ((after, _), wait) = cursor_at(8.);
         assert_eq!(after, rest);
         assert_eq!(wait, Duration::MAX);
+    }
+
+    #[test]
+    fn a_heart_rests_where_animation_is_off() {
+        let ctx = Context::default();
+        // Whether the cursor grows, or asks for a frame, when a beat is due.
+        let beats = |mode, settings: CursorSettings| {
+            let mut cursor = Cursor {
+                settings,
+                ..Default::default()
+            };
+            cursor.settings.vfx_mode = vec![Effect::Blood];
+            let mut c = caret();
+            c.shape = CursorShape::SteadyBlock;
+            c.mode = mode;
+            let mut at = |time| {
+                let frame = paint(&ctx, &mut cursor, Some(&c), time, true);
+                let width = frame.shapes.iter().rev().find_map(|s| match &s.shape {
+                    Shape::Rect(r) => Some(r.rect.width()),
+                    _ => None,
+                });
+                let delay = frame.viewport_output[&ViewportId::ROOT].repaint_delay;
+                (width.unwrap(), delay)
+            };
+            for n in 0..4 {
+                at(f64::from(n) * 0.01);
+            }
+            let (rest, _) = at(0.5);
+            let (open, wait) = at(1.09);
+            assert_eq!(open > rest, wait < Duration::MAX);
+            open > rest
+        };
+        let on = CursorSettings::default;
+        let no_insert = || CursorSettings {
+            animate_in_insert_mode: false,
+            ..on()
+        };
+        let no_command = || CursorSettings {
+            animate_command_line: false,
+            ..on()
+        };
+        for mode in [Mode::Normal, Mode::Insert, Mode::Command, Mode::Search] {
+            assert!(beats(mode, on()), "{mode:?}");
+            assert_eq!(beats(mode, no_insert()), mode != Mode::Insert, "{mode:?}");
+            let typed = matches!(mode, Mode::Command | Mode::Search);
+            assert_eq!(beats(mode, no_command()), !typed, "{mode:?}");
+        }
+        let still = CursorSettings {
+            vfx_particle_lifetime: 0.,
+            ..on()
+        };
+        assert!(!beats(Mode::Normal, still));
     }
 }
