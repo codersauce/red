@@ -15,6 +15,7 @@ from scripts.check_release import (
     MAX_PROGRAM_BYTES,
     NOTICES,
     engine_errors,
+    glibc_errors,
     notice_errors,
     program_errors,
 )
@@ -481,6 +482,31 @@ class CiGateTest(unittest.TestCase):
             with program.open("ab") as file:
                 file.write(b"!")
             self.assertIn("could not update", program_errors(program)[0])
+
+    def test_program_must_start_on_the_oldest_supported_glibc(self) -> None:
+        listing = """
+     1: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND openpty@GLIBC_2.34 (3)
+     2: 0000000000000000     0 FUNC    GLOBAL DEFAULT  UND hypot@GLIBC_2.35 (4)
+     3: 0000000000000000     0 FUNC    WEAK   DEFAULT  UND pidfd_spawnp@GLIBC_2.39 (5)
+  0x0010:   Name: GLIBC_2.2.5  Flags: none  Version: 2
+  0x0020:   Name: GLIBC_2.34  Flags: none  Version: 3
+  0x0030:   Name: GLIBC_2.35  Flags: none  Version: 4
+  0x0040:   Name: GLIBC_2.39  Flags: WEAK  Version: 5
+"""
+        errors = glibc_errors(listing)
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("hypot needs GLIBC_2.35,"), errors[0])
+        self.assertEqual(glibc_errors(listing.replace("2.35", "2.4")), [])
+        # Not a version of a function, but glibc 2.34 refuses the program all the same.
+        relative = listing.replace("Name: GLIBC_2.35", "Name: GLIBC_ABI_DT_RELR")
+        self.assertIn("needs GLIBC_ABI_DT_RELR", glibc_errors(relative)[0])
+        self.assertEqual(len(glibc_errors("")), 1)
+
+        packages = (REPOSITORY_ROOT / "packaging/linux/nfpm.yaml").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"(?:libc6 \(|glibc )>= ([\d.]+)", packages), ["2.34"] * 2)
+        for name in ("ci.yml", "release.yml"):
+            workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
+            self.assertIn("rockylinux:9 /red/red --self-check", workflow, name)
 
     def test_release_builds_must_have_a_working_terminal(self) -> None:
         for name, count in [("ci.yml", 1), ("release.yml", 2)]:

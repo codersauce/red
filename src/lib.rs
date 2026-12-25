@@ -46,6 +46,8 @@ pub mod explore;
 mod file_io;
 pub mod formatter;
 mod framing;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod glibc;
 mod grammar;
 pub mod headless;
 pub mod highlighter;
