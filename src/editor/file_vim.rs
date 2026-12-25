@@ -356,21 +356,42 @@ impl Editor {
         if let Action::VimletInput(input) = action {
             self.set_legacy_message(None);
             return Box::pin(async move {
+                self.resume_vim_insertion();
                 self.drive_file_vim(input.clone(), None, buffer, runtime)
                     .await?;
                 Ok(false)
             });
         }
+        let types = self.is_insert()
+            && matches!(
+                action,
+                Action::InsertCharAtCursorPos(_)
+                    | Action::InsertPastedText(_)
+                    | Action::InsertString(_)
+                    | Action::InsertNewLine
+                    | Action::InsertTab
+                    | Action::DeletePreviousChar
+            );
         // Native commands can recursively dispatch more actions on the detached editor's stack.
-        if !self.file_vim.inserting() {
+        if !self.file_vim.inserting() && !types {
             return self.execute_action_inner(action, buffer, runtime, tracking);
         }
         Box::pin(async move {
-            if self.continue_file_vim(action, buffer, runtime).await? {
+            if self.file_vim.inserting() && self.continue_file_vim(action, buffer, runtime).await? {
                 return Ok(false);
             }
-            self.execute_action_inner(action, buffer, runtime, tracking)
-                .await
+            // After a suggestion was accepted, for example, Vimlet doesn't see these keys.
+            let from = self.cursor_text_position();
+            if types {
+                self.insertion_edit_starts();
+            }
+            let result = self
+                .execute_action_inner(action, buffer, runtime, tracking)
+                .await;
+            if types {
+                self.insertion_edited(from);
+            }
+            result
         })
     }
 

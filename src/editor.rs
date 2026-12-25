@@ -17432,7 +17432,7 @@ impl Editor {
                 | KeyCode::Home
                 | KeyCode::End
                 | KeyCode::Delete
-                    if self.file_vim.inserting() && event.modifiers.is_empty() =>
+                    if self.vim_insertion_takes_keys() && event.modifiers.is_empty() =>
                 {
                     let key = crate::keyboard::modal_key(*event).expect("supported insert key");
                     Ok(Some(KeyAction::Single(Action::VimletInput(
