@@ -927,7 +927,7 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
         let mut rows = Vec::new();
         terminal::enable_raw_mode()?;
         let mut terminal_guard = DetachedTerminalGuard::default();
-        red::termination::watch(|| drop(DetachedTerminalGuard::default()))?;
+        red::termination::watch(restore_detached_terminal)?;
         let mut output = std::io::BufWriter::with_capacity(1 << 20, stdout());
         let mut clipboard = SessionClipboard::new(&client.clipboard_config);
         output
@@ -1132,20 +1132,33 @@ struct DetachedTerminalGuard {
     keyboard_protocol: red::keyboard::KeyboardProtocol,
 }
 
+/// Gives the terminal back for a client that hangs, whose own guard isn't within reach.
+#[cfg(unix)]
+fn restore_detached_terminal() {
+    leave_detached_terminal(&mut stdout(), red::keyboard::restore_after_panic);
+}
+
+#[cfg(unix)]
+fn leave_detached_terminal<W: std::io::Write>(output: &mut W, stop_keyboard: impl FnOnce(&mut W)) {
+    _ = output.execute(terminal::EndSynchronizedUpdate);
+    _ = output.execute(event::DisableBracketedPaste);
+    _ = output.execute(event::DisableFocusChange);
+    _ = output.execute(event::DisableMouseCapture);
+    _ = output.execute(terminal::EnableLineWrap);
+    _ = red::terminal_input::stop_appearance_reports(output);
+    // The protocol belongs to the screen that it was started on.
+    stop_keyboard(output);
+    _ = output.execute(terminal::LeaveAlternateScreen);
+    _ = output.execute(cursor::Show);
+    _ = terminal::disable_raw_mode();
+}
+
 #[cfg(unix)]
 impl Drop for DetachedTerminalGuard {
     fn drop(&mut self) {
-        let mut output = stdout();
-        _ = output.execute(terminal::EndSynchronizedUpdate);
-        _ = output.execute(event::DisableBracketedPaste);
-        _ = output.execute(event::DisableFocusChange);
-        _ = output.execute(event::DisableMouseCapture);
-        _ = output.execute(terminal::EnableLineWrap);
-        _ = red::terminal_input::stop_appearance_reports(&mut output);
-        _ = self.keyboard_protocol.stop(&mut output);
-        _ = output.execute(terminal::LeaveAlternateScreen);
-        _ = output.execute(cursor::Show);
-        _ = terminal::disable_raw_mode();
+        leave_detached_terminal(&mut stdout(), |output| {
+            _ = self.keyboard_protocol.stop(output);
+        });
     }
 }
 
@@ -1428,6 +1441,18 @@ fn format_error(error: &anyhow::Error, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_client_resets_the_keyboard_on_the_screen_that_it_used() {
+        use red::keyboard::{KeyboardPreference, KeyboardProtocol};
+        let mut output = Vec::new();
+        KeyboardProtocol::start(&mut output, KeyboardPreference::Xterm).unwrap();
+        leave_detached_terminal(&mut output, red::keyboard::restore_after_panic);
+        let output = String::from_utf8(output).unwrap();
+        let reset = output.find("\x1b[>4m").expect("the protocol is reset");
+        assert!(reset < output.find("\x1b[?1049l").unwrap(), "{output:?}");
+    }
 
     #[test]
     fn a_panic_on_another_thread_does_not_end_the_editor() {
