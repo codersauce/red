@@ -1,0 +1,56 @@
+name: Windows trial
+
+# Only on the branch of the trial. Never to be merged.
+on:
+  push:
+    branches: [trial/detty-windows]
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          shared-key: validation-${{ runner.os }}
+          cache-targets: false
+          cache-directories: target
+      - name: Build
+        run: cargo test --locked --all-features --no-run --test trial_windows
+      - name: Keys while Red starts
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        env:
+          RED_TRIAL_OUT: ${{ github.workspace }}\out-keys
+        run: cargo test --locked --all-features --test trial_windows -- --nocapture --test-threads=1
+      - name: Red in real terminals
+        if: ${{ !cancelled() }}
+        timeout-minutes: 6
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: trial/run.ps1 -Program target/debug/red.exe -Folder out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: trial
+          path: |
+            out
+            out-keys
+          retention-days: 7
