@@ -298,14 +298,12 @@ fn kill_lsp_process(child: &mut tokio::process::Child) -> std::io::Result<()> {
     child.start_kill()
 }
 
-/// The document that a message names.
-fn message_document(message: &OutboundMessage) -> Option<&str> {
-    let params = match message {
-        OutboundMessage::Request(request) => &request.params,
-        OutboundMessage::Notification(notification) => &notification.params,
-        OutboundMessage::Response(_) => return None,
+/// The document that a notification names.
+fn notified_document(message: &OutboundMessage) -> Option<&str> {
+    let OutboundMessage::Notification(notification) = message else {
+        return None;
     };
-    params["textDocument"]["uri"].as_str()
+    notification.params["textDocument"]["uri"].as_str()
 }
 
 /// Whether this change replaces the whole text of its document.
@@ -1041,17 +1039,18 @@ impl RealLspClient {
         Ok(())
     }
 
-    /// The waiting change that a new full text makes unnecessary. Only messages about other
-    /// documents may wait after it, as a request or a save needs the text before it.
+    /// The waiting change that a new full text makes unnecessary. Only notifications about
+    /// other documents may wait after it. A save needs the text before it, and so does any
+    /// request, as its answer can depend on more than its own document.
     fn replaced_change(&self, message: &OutboundMessage) -> Option<usize> {
         if !is_full_text_change(message) {
             return None;
         }
-        let uri = message_document(message)?;
+        let uri = notified_document(message)?;
         let last = self
             .pending_messages
             .iter()
-            .rposition(|waiting| message_document(waiting).is_none_or(|other| other == uri))?;
+            .rposition(|waiting| notified_document(waiting).is_none_or(|other| other == uri))?;
         is_full_text_change(&self.pending_messages[last]).then_some(last)
     }
 
@@ -2627,6 +2626,12 @@ mod test {
         client.did_save(file, "").await.unwrap();
         client.did_change(file, text("f")).await.unwrap();
         client.did_change(file, text("g")).await.unwrap();
+        let params = json!({ "textDocument": { "uri": file_uri("/tmp/other.rs").unwrap() } });
+        client
+            .send_request("textDocument/references", params, false)
+            .await
+            .unwrap();
+        client.did_change(file, text("h")).await.unwrap();
 
         let sent = client
             .pending_messages
@@ -2656,6 +2661,8 @@ mod test {
                 ("didChange", "e"),
                 ("didSave", ""),
                 ("didChange", "g"),
+                ("references", ""),
+                ("didChange", "h"),
             ]
         );
         let sizes: usize = client.pending_messages.iter().map(backlog_size).sum();
