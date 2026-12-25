@@ -122,6 +122,8 @@ pub(crate) struct GuideLayer {
     pub asked_at: Option<Instant>,
     /// Without movement, waiting has to be put into words at once.
     pub still: bool,
+    /// A question of red's own. The layer rather disappears than cover a part of it.
+    pub yields_to: Vec<ScreenRect>,
     corner: usize,
     rect: ScreenRect,
     cursor: Option<(usize, usize)>,
@@ -137,6 +139,7 @@ impl Default for GuideLayer {
             suggestions: Vec::new(),
             asked_at: None,
             still: false,
+            yields_to: Vec::new(),
             corner: 0,
             rect: ScreenRect::default(),
             cursor: None,
@@ -158,6 +161,11 @@ impl GuideLayer {
 
     pub fn cursor(&self) -> Option<(usize, usize)> {
         self.cursor.filter(|_| self.has_keyboard)
+    }
+
+    /// The user is writing something.
+    pub fn has_text(&self) -> bool {
+        !self.prompt.text().is_empty()
     }
 
     /// Adds text in front of the cursor, for a key that turned out to be typing.
@@ -375,6 +383,16 @@ impl GuideLayer {
         let height = rows.len() + gap + input_rows + 4;
         self.rect = self.place(area, outer, height, avoid);
         let rect = self.rect;
+        let covers = |other: &ScreenRect| {
+            rect.x < other.x + other.width
+                && other.x < rect.x + rect.width
+                && rect.y < other.y + other.height
+                && other.y < rect.y + rect.height
+        };
+        if self.yields_to.iter().any(covers) {
+            self.rect = ScreenRect::default();
+            return;
+        }
         buffer.note_overlay(rect);
 
         // Half a cell of surface above and below makes it a card without a frame.

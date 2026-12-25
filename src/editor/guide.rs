@@ -18,16 +18,19 @@ use std::{
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 
 use super::{
-    agent_watch::Place, render_buffer::RenderBuffer, shared_terminals::replace_mentions,
-    terminal_windows::default_shell, Action, ActiveBufferView, Editor, EditorEventSnapshot,
-    FocusTarget, KeyAction, Mode, PluginRequest, PluginSnapshots,
+    agent_edit_decision::TYPING_PAUSE, agent_watch::Place, render_buffer::RenderBuffer,
+    shared_terminals::replace_mentions, terminal_windows::default_shell, Action, ActiveBufferView,
+    Editor, EditorEventSnapshot, FocusTarget, KeyAction, Mode, PluginRequest, PluginSnapshots,
 };
 use crate::{
     buffer::BufferId,
     color::Color,
     command_palette::{self, CommandPaletteEntry, Effect},
     guide::{
-        reach::{self, Command, FocusAfter, Takes, FOCUS, GO_TO, NEW_TERMINAL, SHORTCUT_LIST},
+        reach::{
+            self, Command, FocusAfter, Takes, COMMAND_MENU, FOCUS, GO_TO, NEW_TERMINAL,
+            SHORTCUT_LIST,
+        },
         script::{Script, Step, Target},
         sight::{self, Catalog, SeenWindow, Sight},
         voice::{Choice, Heard, Say, Voice},
@@ -59,6 +62,9 @@ const TURNS_PER_SESSION: u32 = 12;
 /// An unused session ends after this time with the layer closed.
 const KEEP_WARM: Duration = Duration::from_secs(600);
 const REMEMBERED_EXCHANGES: usize = 6;
+/// A model that repeats itself must not fill the screen or start a shell each time.
+const MOST_STEPS: usize = 20;
+const MOST_TERMINALS: usize = 3;
 const CLOSE: &str = "window.close";
 const CLOSE_OTHERS: &str = "window.only";
 /// How long a language server may take to answer, or a menu to open.
@@ -85,6 +91,8 @@ pub(super) struct GuideState {
     away: Option<Away>,
     wishes: VecDeque<GuideKey>,
     held_key: Option<(Instant, char, GuideKey)>,
+    /// When the user last typed in the layer.
+    typed_at: Option<Instant>,
     voice: Option<Voice>,
     model: String,
     session_turns: u32,
@@ -94,6 +102,8 @@ pub(super) struct GuideState {
     /// Steps that are not carried out yet: one before them has no result so far, or the
     /// user is busy in the editor.
     queue: VecDeque<Step>,
+    /// How many steps this answer had so far, and how many of them opened a terminal.
+    steps: (usize, usize),
     offers: Vec<Command>,
     /// Commands that wait for the user's key, in order.
     held: Vec<Held>,
@@ -110,6 +120,8 @@ pub(super) struct GuideState {
     lost: bool,
     /// A step did not work, so later ones must not edit: they would hit another place.
     broken: bool,
+    /// This request opened a menu. Which file or place comes next is the user's choice.
+    chooses: bool,
     /// Lines of the definition that this request went to last, and where it starts.
     definition: Option<(BufferId, usize, usize)>,
     late: Option<Late>,
@@ -191,7 +203,7 @@ struct Checkpoint {
     /// Where the cursor was in windows that the request moved it in.
     jumped: Vec<Jumped>,
     /// Commands that undo themselves when they run again.
-    toggled: Vec<(WindowId, Action)>,
+    toggled: Vec<Toggled>,
     edited: Vec<Edited>,
     /// False until something changed that can be taken back.
     changed: bool,
@@ -199,6 +211,13 @@ struct Checkpoint {
     /// taken back, and what the user changed since is theirs.
     was: Layout,
     left: Layout,
+}
+
+struct Toggled {
+    window: WindowId,
+    action: Action,
+    /// What it was switched to. If it is something else now, the user did that.
+    left: Option<bool>,
 }
 
 /// What `u` takes back besides text and cursors.
@@ -375,16 +394,31 @@ impl Editor {
         }
     }
 
-    /// The key opens the layer unless the user bound it to something else.
+    /// The key opens the layer unless the user bound it to something else, in Normal mode
+    /// or in the current one.
     pub(super) fn opens_guide(&self, event: &Event) -> bool {
-        matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press)
-            && Self::key_string_for_event(event).as_deref() == Some(KEY)
-            && self
-                .config
-                .keys
-                .normal
-                .get(KEY)
+        if !matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press)
+            || Self::key_string_for_event(event).as_deref() != Some(KEY)
+        {
+            return false;
+        }
+        let keys = &self.config.keys;
+        let is_free = |keys: &HashMap<String, KeyAction>| {
+            keys.get(KEY)
                 .is_none_or(|action| *action == KeyAction::Single(Action::Guide))
+        };
+        let in_mode = match self.mode {
+            Mode::Insert => is_free(&keys.insert),
+            Mode::Command => is_free(&keys.command),
+            Mode::Visual => is_free(&keys.visual),
+            Mode::VisualLine => is_free(&keys.visual) && is_free(&keys.visual_line),
+            Mode::VisualBlock => is_free(&keys.visual) && is_free(&keys.visual_block),
+            _ => true,
+        };
+        // Without AI there is nothing to open, and a program may have a use for the key.
+        let for_program =
+            self.config.disable_ai && !self.guide.open && self.focused_terminal().is_some();
+        is_free(&keys.normal) && in_mode && !for_program
     }
 
     fn guide_key(&mut self, event: &Event) {
@@ -417,6 +451,7 @@ impl Editor {
         }
         let wish = self.guide.layer.handle(event);
         self.guide.motion.light.typed(Instant::now());
+        self.guide.typed_at = (wish == GuideKey::Taken).then(Instant::now);
         match (&wish, event) {
             (GuideKey::Taken, _) => {}
             // These two only touch the layer, so they need not wait.
@@ -515,7 +550,14 @@ impl Editor {
         self.guide.layer.has_keyboard = self.guide.away.is_none();
         let light = &self.guide.motion.light;
         let before = (light.is_waking(now) || light.is_leaving(now)).then(|| buffer.clone());
+        self.guide.layer.yields_to = match self.guide.asking {
+            Some(_) => buffer.overlay_rects.clone(),
+            None => Vec::new(),
+        };
         self.guide.layer.draw(buffer, &self.theme, area, &avoid);
+        if self.guide.layer.rect().width == 0 {
+            return None;
+        }
         let images = self.cells_under_images(buffer, self.guide.layer.rect());
         self.paint_guide_light(buffer, before.as_ref(), &arrows, now);
         // Any change to its cells makes such an image vanish.
@@ -699,11 +741,9 @@ impl Editor {
         };
         let focused_panel = self.panel_manager.focused_panel_id();
         let menu = if self.keyboard_shortcuts.is_some() {
-            Some("the list of shortcuts (F1)".to_string())
+            Some("the list of shortcuts (F1)")
         } else {
-            self.current_dialog
-                .as_ref()
-                .map(|dialog| dialog.shortcut_context().to_string())
+            self.current_dialog.as_ref().map(|_| "a menu or a dialog")
         };
         Sight {
             width: span(|w| w.x, |w| w.x + w.width),
@@ -759,6 +799,49 @@ impl Editor {
                 ),
             ],
         }
+    }
+}
+
+impl Editor {
+    /// What the model is told of it. Some file names are secret already.
+    fn guide_told_sight(&self) -> Sight {
+        let mut sight = self.guide_sight();
+        for window in &mut sight.windows {
+            if window.kind == "file" && self.is_secret_name(&window.name) {
+                window.name.clear();
+            }
+        }
+        sight
+    }
+
+    /// Follows the same setting as the agent's tools.
+    fn is_secret_name(&self, name: &str) -> bool {
+        !self.config.agent.allow_sensitive_paths
+            && !name.is_empty()
+            && crate::workspace_access::agent_context_path_is_sensitive(std::path::Path::new(name))
+    }
+
+    /// Red's own lines name files. For the model, not the secret names.
+    fn without_secret_names(&self, text: &str) -> String {
+        const INSTEAD: &str = "a private file";
+        let mut text = text.to_string();
+        for file in self.buffer_manager.iter() {
+            let name = file.name().rsplit('/').next().unwrap_or_default();
+            if self.is_secret_name(name) {
+                text = text.replace(name, INSTEAD);
+            }
+        }
+        // A file that was closed or deleted.
+        text.split_inclusive(' ')
+            .map(|word| {
+                let name = word.trim_matches(|c: char| " ,;:()“”\"".contains(c));
+                if self.is_secret_name(name) {
+                    word.replace(name, INSTEAD)
+                } else {
+                    word.to_string()
+                }
+            })
+            .collect()
     }
 }
 
@@ -833,7 +916,7 @@ impl Editor {
                 GuideKey::Submit(question) => self.ask_guide(question, runtime),
                 GuideKey::Undo => {
                     let fact = self.undo_guide(buffer, runtime).await?;
-                    self.guide.last_effect = Some(fact.for_model());
+                    self.guide.last_effect = Some(self.without_secret_names(&fact.for_model()));
                     let exchange = &mut self.guide.layer.exchange;
                     exchange.answer.clear();
                     exchange.offers.clear();
@@ -847,6 +930,7 @@ impl Editor {
                     };
                     self.guide.arrows.clear();
                     self.guide.broken = false;
+                    self.guide.chooses = false;
                     self.settle_lasting();
                     let exchange = &mut self.guide.layer.exchange;
                     exchange.answer.clear();
@@ -893,6 +977,8 @@ impl Editor {
         self.guide.offers.clear();
         self.guide.arrows.clear();
         self.guide.broken = false;
+        self.guide.chooses = false;
+        self.guide.steps = (0, 0);
         self.guide.definition = None;
         self.guide.layer.exchange = Exchange {
             asked: question.clone(),
@@ -915,7 +1001,7 @@ impl Editor {
                 ));
             }
         }
-        let text = sight::request(&question, &self.guide_sight(), last.as_deref());
+        let text = sight::request(&question, &self.guide_told_sight(), last.as_deref());
         self.guide.turn += 1;
         let ask = |turn| Say::Ask {
             turn,
@@ -976,6 +1062,13 @@ impl Editor {
                     self.guide.lost = true;
                     self.guide.dirty = true;
                     let answering = self.guide.running.take().is_some();
+                    if answering {
+                        // Half an answer is nothing to agree to.
+                        self.guide.held.clear();
+                        self.guide.queue.clear();
+                        self.guide.search = None;
+                        self.guide.layer.exchange.asks_first = false;
+                    }
                     if answering || self.guide.layer.exchange.asked.is_empty() {
                         self.guide.layer.exchange.phase = Phase::Failed(message);
                     }
@@ -993,7 +1086,21 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        self.guide.queue.extend(steps);
+        for step in steps {
+            let (all, terminals) = &mut self.guide.steps;
+            *all += 1;
+            let opens = matches!(&step, Step::Do(command) if command.id == NEW_TERMINAL);
+            *terminals += usize::from(opens);
+            if *all > MOST_STEPS || *terminals > MOST_TERMINALS {
+                if *all <= MOST_STEPS + 1 {
+                    // The rest of this answer does not count.
+                    *all = MOST_STEPS + 2;
+                    self.guide.queue.push_back(Step::TooMany);
+                }
+                break;
+            }
+            self.guide.queue.push_back(step);
+        }
         self.continue_guide(buffer, runtime).await
     }
 
@@ -1055,6 +1162,17 @@ impl Editor {
                     self.guide.layer.exchange.offers.push(label);
                 }
                 Step::HandOver(_) => self.guide.layer.exchange.agent_offered = true,
+                Step::TooMany => {
+                    log!("guide: too many steps in one answer");
+                    self.guide.broken = true;
+                    self.guide.held.clear();
+                    self.guide.layer.exchange.asks_first = false;
+                    self.note_guide_fact(Fact {
+                        done: false,
+                        text: "Stopped: too many steps at once".into(),
+                        ..Fact::default()
+                    });
+                }
                 Step::Refused { why, acts } => {
                     log!("guide: refused {why}");
                     if acts {
@@ -1068,6 +1186,10 @@ impl Editor {
                 }
             }
         };
+        let writing = !self.guide.held.is_empty()
+            && self.guide.running.is_none()
+            && self.guide.layer.has_text();
+        let note = note.or(writing.then_some("I'll ask you first, when this line is empty."));
         if self.guide.layer.exchange.note != note {
             self.guide.layer.exchange.note = note;
             self.guide.dirty = true;
@@ -1113,14 +1235,19 @@ impl Editor {
             return Ok(());
         }
         let effect = entry.and_then(|entry| entry.effect);
+        let entry_title = entry.map(|entry| entry.title.clone());
         let asks = !own && (reach::asks_first(effect) || self.needs_consent(&command));
         if self.guide.broken && (asks || effect == Some(Effect::Edits)) {
-            let title = entry.map(|entry| entry.title.clone()).unwrap_or_default();
+            let title = entry_title.unwrap_or_default();
             self.note_guide_fact(Fact {
                 done: false,
                 text: format!("{title}: not done, because of the step before"),
                 ..Fact::default()
             });
+            return Ok(());
+        }
+        if self.waits_for_choice(&command) {
+            self.note_guide_fact(waits_for_choice(entry_title));
             return Ok(());
         }
         // What comes after a held command has to wait too, to keep the order.
@@ -1146,6 +1273,14 @@ impl Editor {
             self.note_guide_fact(fact);
         }
         Ok(())
+    }
+
+    /// Whether a command would act on a place that the user has yet to choose in a menu.
+    fn waits_for_choice(&self, command: &Command) -> bool {
+        let effect = self.guide.catalog.command(&command.id);
+        let effect = effect.and_then(|entry| entry.effect);
+        self.guide.chooses
+            && (command.id == GO_TO || effect == Some(Effect::Edits) || reach::asks_first(effect))
     }
 
     fn buffer_in(&self, window: Option<u64>) -> Option<BufferId> {
@@ -1256,62 +1391,27 @@ impl Editor {
             return Ok(());
         }
         // Under the user's typing, the next letter could be taken for an answer.
-        let typing = self.guide.away == Some(Away::Editor);
+        let typing = self.guide.away == Some(Away::Editor)
+            || self.guide.layer.has_text()
+            || self.guide.held_key.is_some()
+            || self
+                .guide
+                .typed_at
+                .is_some_and(|at| at.elapsed() < TYPING_PAUSE);
         if self.guide.held.is_empty() || self.guide.running.is_some() || covered || typing {
             return Ok(());
         }
-        let mut lines = Vec::new();
-        let mut loses = false;
-        for Held { command, .. } in &self.guide.held {
-            let Some(entry) = self.guide.catalog.command(&command.id) else {
-                continue;
-            };
-            let named = ["Window", "Buffer"].contains(&entry.category.as_str())
-                || acts_on_text(&command.id, entry.effect);
-            let name = command
-                .window
-                .filter(|_| named)
-                .map(|id| format!(": {}", self.guide_window_name(WindowId(id))))
-                .unwrap_or_default();
-            lines.push(format!("{}{name}", entry.title));
-            let running = self.busy_terminals_closed_by(command);
-            if !running.is_empty() {
-                let back = self.guide.catalog.way("terminal.toggle");
-                lines.push(format!(
-                    "Still running: {}. It goes on in the background, and {} brings it back.",
-                    running.join(", "),
-                    back.unwrap_or_else(|| ":terminal".into()),
-                ));
-            }
-            if command.id == CLOSE_OTHERS && self.panel_manager.any_visible() {
-                lines.push("The side panes close too, and u can't reopen those.".into());
-            }
-            if LINKS.contains(&command.id.as_str()) {
-                lines.push("This link opens outside of red.".into());
-            }
-            match entry.effect {
-                Some(Effect::Discards) => {
-                    let only = named.then_some(command.window).flatten().map(WindowId);
-                    let lost = self.unsaved_names(only);
-                    if !lost.is_empty() {
-                        loses = true;
-                        lines.push(format!("Unsaved changes are lost: {}", lost.join(", ")));
-                    }
-                }
-                None => lines.push(format!(
-                    "{} This comes from a plugin, so u may not take it back.",
-                    entry.description
-                )),
-                _ => {}
-            }
-        }
-        let accept = match self.guide.held.as_slice() {
-            [one] => self
-                .guide
-                .catalog
-                .command(&one.command.id)
-                .map_or("Do it", |entry| &entry.title)
-                .to_string(),
+        let asked: Vec<Asked> = self
+            .guide
+            .held
+            .iter()
+            .map(|held| self.what_it_asks(&held.command))
+            .collect();
+        let loses = asked.iter().any(|one| one.weight == Weight::Loses);
+        // A letter is quick, and right for what does no harm.
+        let letter = asked.iter().all(|one| one.weight < Weight::Unknown);
+        let accept = match asked.as_slice() {
+            [one] => one.title.clone(),
             _ => "Do all of this".to_string(),
         };
         self.guide.questions += 1;
@@ -1320,14 +1420,15 @@ impl Editor {
         let mut dialog = Confirmation::new_choices(
             self,
             NAME,
-            lines.join("\n"),
+            question_text(&asked),
             vec![
-                ConfirmationChoice::new(accept, Some('y'), answer(true)),
                 ConfirmationChoice::new("Not now", Some('n'), answer(false)),
+                ConfirmationChoice::new(accept, letter.then_some('y'), answer(true)),
             ],
-            1,
-            1,
-        );
+            0,
+            0,
+        )
+        .must_be_read();
         if loses {
             dialog = dialog.destructive();
         }
@@ -1335,6 +1436,85 @@ impl Editor {
         self.guide.asking = Some(question);
         self.guide.away = Some(Away::Menu(self.mode));
         self.render(buffer)
+    }
+
+    /// What the question says about one command.
+    fn what_it_asks(&self, command: &Command) -> Asked {
+        let window = command.window.map(WindowId);
+        let name = window.map(|id| self.guide_window_name(id));
+        let Some(entry) = self.guide.catalog.command(&command.id) else {
+            let place = command.topic.clone().or(name).unwrap_or_default();
+            let line = place.parse::<usize>().is_ok();
+            let title = format!("Go to {}{place}", if line { "line " } else { "" });
+            return Asked {
+                line: title.clone(),
+                title,
+                notes: Vec::new(),
+                weight: Weight::Harmless,
+            };
+        };
+        let named = ["Window", "Buffer"].contains(&entry.category.as_str())
+            || acts_on_text(&command.id, entry.effect);
+        let unit = match reach::takes(&command.id) {
+            Takes::Cells => "cell",
+            _ => "line",
+        };
+        let amount = match command.cells {
+            Some(1) => Some(format!("1 {unit}")),
+            Some(count) => Some(format!("{count} {unit}s")),
+            None => command.whole.then(|| "all of its lines".to_string()),
+        };
+        let details: Vec<_> = name.filter(|_| named).into_iter().chain(amount).collect();
+        let line = if details.is_empty() {
+            entry.title.clone()
+        } else {
+            format!("{}: {}", entry.title, details.join(", "))
+        };
+
+        let mut notes = Vec::new();
+        let mut weight = match entry.effect {
+            Some(Effect::Discards) => Weight::Discards,
+            Some(Effect::Lasts) => Weight::Lasts,
+            Some(_) => Weight::Harmless,
+            None => Weight::Unknown,
+        };
+        let running = self.busy_terminals_closed_by(command);
+        if !running.is_empty() {
+            let back = self.guide.catalog.way("terminal.toggle");
+            notes.push(format!(
+                "Still running: {}. It goes on in the background, and {} brings it back.",
+                running.join(", "),
+                back.unwrap_or_else(|| ":terminal".into()),
+            ));
+        }
+        if command.id == CLOSE_OTHERS && self.panel_manager.any_visible() {
+            notes.push("The side panes close too, and u can't reopen those.".into());
+        }
+        if LINKS.contains(&command.id.as_str()) {
+            notes.push(match self.link_can_leave(command) {
+                Some(true) => "This link opens outside of red.".into(),
+                _ => "This link may open outside of red.".into(),
+            });
+        }
+        if weight == Weight::Discards {
+            let lost = self.unsaved_names(window.filter(|_| named));
+            if !lost.is_empty() {
+                weight = Weight::Loses;
+                notes.push(format!("Unsaved changes are lost: {}", lost.join(", ")));
+            }
+        }
+        if weight == Weight::Unknown {
+            notes.push(format!(
+                "{} This comes from a plugin, so u may not take it back.",
+                entry.description
+            ));
+        }
+        Asked {
+            title: entry.title.clone(),
+            line,
+            notes,
+            weight,
+        }
     }
 
     /// Names of buffers with changes that are not on disk.
@@ -1421,6 +1601,17 @@ impl Editor {
             command,
             buffer: expected,
         } = &held;
+        if !self.guide.broken && self.waits_for_choice(command) {
+            let title = self.guide.catalog.command(&command.id);
+            let title = title.map(|entry| entry.title.clone());
+            self.guide.broken = true;
+            self.note_guide_fact(waits_for_choice(title));
+            // Said already.
+            let rest = std::mem::take(&mut self.guide.approved);
+            self.note_skipped(rest.into_iter());
+            self.guide.last_effect = self.guide_effects();
+            return Ok(());
+        }
         if !self.guide.broken && self.buffer_in(command.window) != *expected {
             self.guide.broken = true;
             self.note_guide_fact(Fact {
@@ -1473,7 +1664,7 @@ impl Editor {
             .iter()
             .map(Fact::for_model)
             .collect();
-        (!effects.is_empty()).then(|| effects.join("; "))
+        (!effects.is_empty()).then(|| self.without_secret_names(&effects.join("; ")))
     }
 
     fn note_guide_fact(&mut self, fact: Fact) {
@@ -1594,6 +1785,66 @@ impl Editor {
     }
 }
 
+fn waits_for_choice(title: Option<String>) -> Fact {
+    let title = title.unwrap_or_else(|| "Going there".into());
+    Fact {
+        done: false,
+        text: format!("{title}: not done. Choose in the menu, then ask again"),
+        ..Fact::default()
+    }
+}
+
+/// How much a command deserves a look before the user agrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Weight {
+    Harmless,
+    Lasts,
+    /// A plugin's command does not say what it changes.
+    Unknown,
+    Discards,
+    /// There is unsaved work that it throws away now.
+    Loses,
+}
+
+/// One command in a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    title: String,
+    line: String,
+    notes: Vec<String>,
+    weight: Weight,
+}
+
+/// The whole question: the most serious command first, then everything in order.
+fn question_text(asked: &[Asked]) -> String {
+    let full = |one: &Asked| {
+        let mut lines = vec![one.line.clone()];
+        lines.extend(one.notes.iter().cloned());
+        lines.join("\n")
+    };
+    if let [one] = asked {
+        return full(one);
+    }
+    let most = asked.iter().map(|one| one.weight).max();
+    let worst = asked.iter().find(|one| Some(one.weight) == most);
+    let mut text = worst.map(full).unwrap_or_default();
+    text.push_str("\n\nEverything, in this order:");
+    let mut number = 0;
+    for same in asked.chunk_by(|a, b| a == b) {
+        number += 1;
+        text.push_str(&format!("\n{number}. {}", same[0].line));
+        if same.len() > 1 {
+            text.push_str(&format!(" ({} times)", same.len()));
+        }
+        if Some(&same[0]) != worst {
+            for note in &same[0].notes {
+                text.push_str(&format!("\n   {note}"));
+            }
+        }
+    }
+    text
+}
+
 /// The newest change in a buffer's undo history. `None` is the text as it was opened.
 fn latest_change(buffer: &crate::buffer::Buffer) -> Option<String> {
     let latest = buffer.undo_history.latest_transaction()?;
@@ -1703,8 +1954,9 @@ impl Editor {
         }
         if let Some(checkpoint) = &mut self.guide.checkpoint {
             checkpoint.opened.extend(opened);
-            checkpoint.changed |= changed || !checkpoint.toggled.is_empty();
-            if !checkpoint.changed && self.guide.late.is_none() && earlier.is_some() {
+            checkpoint.changed |= changed;
+            let nothing = !checkpoint.changed && checkpoint.toggled.is_empty();
+            if nothing && self.guide.late.is_none() && earlier.is_some() {
                 self.guide.checkpoint = earlier;
             }
         }
@@ -1963,9 +2215,14 @@ impl Editor {
         let acted = self.guide_fingerprint() != untouched;
         let landed = self.current_buffer().id();
         let line = self.buffer_line() + 1;
+        let switched_to = self.toggle_state(window, &action);
         if let Some(checkpoint) = &mut self.guide.checkpoint {
             if entry.effect == Some(Effect::Toggles) {
-                checkpoint.toggled.push((window, action.clone()));
+                checkpoint.toggled.push(Toggled {
+                    window,
+                    action: action.clone(),
+                    left: switched_to,
+                });
             }
             if matches!(entry.effect, Some(Effect::Moves | Effect::Edits)) {
                 match checkpoint.jumped.iter_mut().find(|j| j.window == window) {
@@ -2381,6 +2638,33 @@ impl Editor {
         });
     }
 
+    /// Whether Enter in the open menu of commands runs one that Flare asks about.
+    fn enter_would_need_consent(&mut self) -> bool {
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // This only says what the key stands for.
+        let Some(KeyAction::Multiple(actions)) = self
+            .current_dialog
+            .as_mut()
+            .and_then(|menu| menu.handle_event(&enter))
+        else {
+            return false;
+        };
+        actions.iter().any(|action| {
+            if matches!(
+                action,
+                Action::CloseDialog | Action::RecordPickerHistory { .. }
+            ) {
+                return false;
+            }
+            let entry = self.guide.catalog.commands.iter();
+            let Some(entry) = entry.into_iter().find(|entry| entry.action == *action) else {
+                return true;
+            };
+            reach::asks_first(entry.effect)
+                || reach::parse(&entry.id).is_ok_and(|command| self.needs_consent(&command))
+        })
+    }
+
     async fn open_guide_menu(
         &mut self,
         command: &Command,
@@ -2405,11 +2689,18 @@ impl Editor {
             if let Some(menu) = &mut self.current_dialog {
                 menu.handle_event(&Event::Paste(topic));
             }
+            if command.id == COMMAND_MENU && self.enter_would_need_consent() {
+                // One key would run it, without the question that Flare has to ask.
+                self.execute(&action, buffer, runtime).await?;
+            }
         }
         let open = self.current_dialog.is_some()
             || self.keyboard_shortcuts.is_some()
             || self.mode != mode
             || self.has_term();
+        // Without a message it may still come.
+        let chooses = open || message.is_none();
+        self.guide.chooses |= chooses && command.id != SHORTCUT_LIST;
         if open {
             self.guide.away = Some(Away::Menu(mode));
         } else {
@@ -2530,11 +2821,18 @@ impl Editor {
     /// What depends on the moment: a window that closes with something the user could
     /// miss, or a link to somewhere else.
     fn needs_consent(&self, command: &Command) -> bool {
-        let here = self.window_manager.active_stable_window_id();
-        let elsewhere = command.window.is_some_and(|id| Some(WindowId(id)) != here);
-        (LINKS.contains(&command.id.as_str()) && (elsewhere || self.link_leaves_editor()))
+        (LINKS.contains(&command.id.as_str()) && self.link_can_leave(command) != Some(false))
             || !self.busy_terminals_closed_by(command).is_empty()
             || (command.id == CLOSE_OTHERS && self.panel_manager.any_visible())
+    }
+
+    /// Whether the link that a command would follow leads out of the editor. `None` if
+    /// that shows only once red has gone to its window and to Normal mode.
+    fn link_can_leave(&self, command: &Command) -> Option<bool> {
+        let here = self.window_manager.active_stable_window_id();
+        let named = command.window.map(WindowId);
+        let target = named.or_else(|| self.guide_file_windows(None).first().map(|(id, _)| *id));
+        (self.mode == Mode::Normal && target == here).then(|| self.link_leaves_editor())
     }
 
     fn guide_layout(&self) -> Layout {
@@ -2558,10 +2856,29 @@ impl Editor {
         }
     }
 
+    /// Which way a display option is switched in a window.
+    fn toggle_state(&self, window: WindowId, action: &Action) -> Option<bool> {
+        let window = self.window_manager.window(window)?;
+        match action {
+            Action::ToggleWrap => Some(window.wrap),
+            Action::ToggleMarkdownTables => window.markdown_tables,
+            Action::ToggleMarkdownConceal => window.markdown_conceal,
+            Action::ToggleMarkdownExtendedMarks => window.markdown_extended_marks,
+            Action::ToggleMarkdownMermaid => window.markdown_mermaid,
+            Action::ToggleMarkdownFrontmatter => window.markdown_frontmatter,
+            Action::ToggleMarkdownMath => window.markdown_math,
+            _ => None,
+        }
+    }
+
+    fn is_as_toggled(&self, toggled: &Toggled) -> bool {
+        self.toggle_state(toggled.window, &toggled.action) == toggled.left
+    }
+
     fn guide_can_undo(&self) -> bool {
         self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
             let (was, left) = (&checkpoint.was, &checkpoint.left);
-            checkpoint.changed
+            (checkpoint.changed || checkpoint.toggled.iter().any(|one| self.is_as_toggled(one)))
                     && !self.guide.lasting
                     && self.guide.late.is_none()
                     // If the user changed the splits again, going back would undo that too.
@@ -2686,10 +3003,13 @@ impl Editor {
         };
         self.close_guide_menu();
         let now = self.guide_layout();
-        for (window, action) in checkpoint.toggled.iter().rev() {
-            if let Some(index) = self.window_manager.window_index(*window) {
+        for toggled in checkpoint.toggled.iter().rev() {
+            if !self.is_as_toggled(toggled) {
+                continue;
+            }
+            if let Some(index) = self.window_manager.window_index(toggled.window) {
                 self.set_active_window(index);
-                self.execute_with_tracking(action, buffer, runtime, false)
+                self.execute_with_tracking(&toggled.action, buffer, runtime, false)
                     .await?;
             }
         }

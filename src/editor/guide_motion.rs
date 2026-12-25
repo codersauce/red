@@ -27,6 +27,8 @@ pub(super) struct Motion {
     touches: Vec<Touch>,
     moving: bool,
     surprised: bool,
+    #[cfg(all(test, unix, feature = "terminal"))]
+    lit: Vec<(Place, Tone)>,
 }
 
 struct Touch {
@@ -108,6 +110,8 @@ impl Motion {
 
     fn touch(&mut self, place: Place, tone: Tone) {
         let now = Instant::now();
+        #[cfg(all(test, unix, feature = "terminal"))]
+        self.lit.push((place.clone(), tone));
         self.touches
             .retain(|touch| touch.place != place && !touch.is_over(now));
         let after_last = self.touches.last().map(|touch| touch.since + APART);
@@ -124,6 +128,12 @@ impl Motion {
             .iter()
             .map(|touch| (touch.place.clone(), touch.tone))
             .collect()
+    }
+
+    /// Everything that lit up since the last call, however long ago that was.
+    #[cfg(all(test, unix, feature = "terminal"))]
+    pub fn take_lit(&mut self) -> Vec<(Place, Tone)> {
+        std::mem::take(&mut self.lit)
     }
 
     #[cfg(all(test, unix, feature = "terminal"))]

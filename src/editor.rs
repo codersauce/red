@@ -1158,14 +1158,17 @@ fn expanded_path_string(path: &str) -> anyhow::Result<String> {
 fn open_external_url(url: &str) -> std::io::Result<tokio::process::Child> {
     #[cfg(target_os = "macos")]
     {
-        return tokio::process::Command::new("open")
+        // A test must not open a browser.
+        return tokio::process::Command::new(if cfg!(test) { "true" } else { "open" })
             .arg("--")
             .arg(url)
             .spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        return tokio::process::Command::new("xdg-open").arg(url).spawn();
+        return tokio::process::Command::new(if cfg!(test) { "true" } else { "xdg-open" })
+            .arg(url)
+            .spawn();
     }
     #[cfg(windows)]
     {

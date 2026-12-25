@@ -58,6 +58,8 @@ pub(crate) enum Step {
     Undo,
     /// Suggest continuing in the agent window.
     HandOver(String),
+    /// The answer goes on and on. Red puts this in place of the rest.
+    TooMany,
     /// A step red cannot read. The log says which.
     Refused {
         why: String,

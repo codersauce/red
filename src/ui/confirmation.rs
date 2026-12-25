@@ -6,7 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEventKind};
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -27,6 +29,19 @@ use crate::text_layout::{LayoutOptions, LayoutRow, TextLayout};
 /// A choice dialog that opens unprompted ignores keys this soon after it appears, so
 /// keystrokes meant for the buffer cannot pick an option.
 const CHOICE_ARMING_DELAY: Duration = Duration::from_millis(350);
+/// The longest pause within a word, and before a key that is held down repeats. Many
+/// terminals send repeats that look like new presses.
+const TYPING_GAP: Duration = Duration::from_millis(700);
+/// The longest pause between two repeats, with room for a busy computer.
+const REPEAT_GAP: Duration = Duration::from_millis(300);
+
+/// A key that came too early to be an answer.
+#[derive(Debug, Clone, Copy)]
+struct EarlyKey {
+    code: KeyCode,
+    last: Instant,
+    repeats: bool,
+}
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -300,6 +315,11 @@ pub struct Confirmation {
     read_rows: usize,
     theme: Theme,
     armed_at: Option<Instant>,
+    /// Selected when the dialog opened.
+    default: usize,
+    /// A key that was pressed too early, and when it came last. Holding it down does
+    /// not make it an answer.
+    early_key: Option<EarlyKey>,
 }
 
 impl Confirmation {
@@ -474,6 +494,8 @@ impl Confirmation {
             read_rows: 0,
             theme: view.theme.clone(),
             armed_at,
+            default: selected,
+            early_key: None,
         };
         confirmation.scroll_to(0);
         confirmation
@@ -505,6 +527,37 @@ impl Confirmation {
     #[cfg(test)]
     fn arm_now(&mut self) {
         self.armed_at = None;
+    }
+
+    /// Whether a key is part of what the user did before they saw the options: one that
+    /// came too early, is held down, or belongs to words still being typed.
+    fn is_early(&mut self, key: &KeyEvent) -> bool {
+        let ConfirmationTarget::Choices { .. } = self.target else {
+            return false;
+        };
+        let now = Instant::now();
+        let earlier = self.early_key.filter(|early| early.code == key.code);
+        // It takes a while until a key begins to repeat. Then it does so quickly.
+        let is_held = key.kind == KeyEventKind::Repeat
+            || earlier.is_some_and(|early| {
+                let gap = if early.repeats {
+                    REPEAT_GAP
+                } else {
+                    TYPING_GAP
+                };
+                now.saturating_duration_since(early.last) < gap
+            });
+        let unarmed = self.armed_at.is_some_and(|at| now < at);
+        if unarmed {
+            // Whoever is still typing gets the whole delay again.
+            self.armed_at = Some(now + CHOICE_ARMING_DELAY);
+        }
+        self.early_key = (is_held || unarmed).then_some(EarlyKey {
+            code: key.code,
+            last: now,
+            repeats: is_held,
+        });
+        is_held || unarmed
     }
 
     fn cancel_index(&self) -> usize {
@@ -691,7 +744,9 @@ impl Component for Confirmation {
             &self.theme,
             &self.footer,
             (!matches!(self.target, ConfirmationTarget::Prompt(_))).then_some(self.selected),
-            self.destructive.then_some(0),
+            // The option that is not the safe one.
+            self.destructive
+                .then_some(usize::from(self.cancel_index() == 0)),
         );
         self.layout.draw_body(
             buffer,
@@ -752,6 +807,7 @@ impl Component for Confirmation {
                 }
                 Some(self.terminal_action(index))
             }
+            _ if self.is_early(key) => Some(KeyAction::Single(Action::Refresh)),
             _ if !armed => Some(KeyAction::Single(Action::Refresh)),
             (KeyCode::Enter, _) => Some(self.choose(self.selected)),
             (KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('k'), _) => {
@@ -767,10 +823,19 @@ impl Component for Confirmation {
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Char(typed), _) => match &self.target {
-                ConfirmationTarget::Choices { choices, .. } => choices
-                    .iter()
-                    .position(|choice| choice.hotkey == Some(typed))
-                    .map(|index| self.choose(index)),
+                ConfirmationTarget::Choices { choices, .. } => {
+                    let chosen = choices
+                        .iter()
+                        .position(|choice| choice.hotkey == Some(typed));
+                    let Some(index) = chosen else {
+                        // Words, so the letters before and after it are no answer either.
+                        let moved = std::mem::replace(&mut self.selected, self.default);
+                        self.armed_at = Some(Instant::now() + TYPING_GAP);
+                        return (moved != self.default)
+                            .then_some(KeyAction::Single(Action::Refresh));
+                    };
+                    Some(self.choose(index))
+                }
                 _ => match typed {
                     'y' | 'Y' => Some(self.terminal_action(0)),
                     'n' | 'N' => Some(self.terminal_action(1)),
@@ -999,6 +1064,13 @@ mod tests {
         assert_eq!(confirmation.handle_event(&key(KeyCode::Char('s'))), None);
         assert_eq!(
             confirmation.handle_event(&key(KeyCode::Enter)),
+            Some(KeyAction::Single(Action::Refresh)),
+            "it can be part of a word that is being typed"
+        );
+        confirmation.arm_now();
+        confirmation.early_key = None;
+        assert_eq!(
+            confirmation.handle_event(&key(KeyCode::Enter)),
             chose("keep")
         );
         assert_eq!(
@@ -1180,6 +1252,55 @@ mod tests {
             assert!(end.contains("curl x | sh") && end.contains("Without a sandbox."));
             assert!(!end.contains("more line"), "{end}");
         }
+    }
+
+    /// Terminals without a richer keyboard protocol send repeats as new presses.
+    #[test]
+    fn a_key_that_was_down_before_the_options_were_there_never_chooses() {
+        let view = SurfaceView::test_terminal(80, 20);
+        let choice = |label: &str, key| {
+            ConfirmationChoice::new(label, Some(key), Action::Print(label.into()))
+        };
+        let new = || {
+            let choices = vec![choice("no", 'n'), choice("yes", 'y')];
+            Confirmation::new_choices(&view, "Quit?", "Really?", choices, 0, 0)
+        };
+        let yes = Some(KeyAction::Multiple(vec![
+            Action::CloseDialog,
+            Action::Print("yes".into()),
+        ]));
+        let ignored = Some(KeyAction::Single(Action::Refresh));
+        let press = key(KeyCode::Char('y'));
+
+        let mut dialog = new();
+        for _ in 0..4 {
+            assert_eq!(dialog.handle_event(&press), ignored);
+            // The delay is over, and the key is still down.
+            dialog.arm_now();
+        }
+        // Letting go and pressing it again counts.
+        dialog.early_key.as_mut().unwrap().last -= REPEAT_GAP;
+        assert_eq!(dialog.handle_event(&press), yes);
+
+        // Where the terminal tells repeats apart, one alone is enough to know.
+        let mut dialog = new();
+        dialog.arm_now();
+        assert_eq!(dialog.handle_event(&press), yes);
+        let repeat = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(dialog.handle_event(&repeat), ignored);
+
+        // Someone who starts to write over the dialog: "l" moves and Enter accepts.
+        let mut dialog = new();
+        dialog.arm_now();
+        for letter in "look at my".chars() {
+            dialog.handle_event(&key(KeyCode::Char(letter)));
+        }
+        assert_eq!(dialog.selected, 0);
+        assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), ignored);
     }
 
     #[test]

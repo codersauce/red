@@ -214,8 +214,8 @@ pub(crate) struct Sight {
     pub shell: String,
     /// Docked panes: id, side, and whether it has the keyboard.
     pub panels: Vec<(String, String, bool)>,
-    /// The menu or dialog that is open below the layer.
-    pub menu: Option<String>,
+    /// What is open below the layer. Titles can have names in them, so not those.
+    pub menu: Option<&'static str>,
     pub settings: Vec<(&'static str, String)>,
 }
 

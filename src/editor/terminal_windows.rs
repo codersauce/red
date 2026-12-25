@@ -261,6 +261,31 @@ impl TerminalPane {
     }
 }
 
+/// The word that names the program of a command line. Never a part of an assignment
+/// before it, as in `TOKEN=secret npm start`: names are shown, and agents see them.
+fn program_word(line: &str) -> Option<String> {
+    let first = line.split_whitespace().next()?;
+    if !first.contains('=') {
+        return Some(first.to_string());
+    }
+    let is_name = |name: &str| {
+        let name = name.trim_end_matches('+');
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    for word in shlex::split(line)? {
+        match word.split_once('=') {
+            // Without a shell, nobody knows where these values end.
+            Some((_, value)) if value.contains(['(', '`']) => return None,
+            Some((name, _)) if is_name(name) => {}
+            Some(_) => return None,
+            None => return Some(word),
+        }
+    }
+    None
+}
+
 impl TerminalManager {
     /// The window opened from a command the agent runs.
     pub(super) fn agent_pane(&mut self, key: &CommandKey) -> Option<&mut TerminalPane> {
@@ -297,7 +322,7 @@ impl TerminalManager {
             return;
         };
         let program = pane.command.as_deref().and_then(|line| {
-            let word = line.split_whitespace().next()?;
+            let word = program_word(line)?;
             let word = word.rsplit('/').next()?;
             let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
             let word: String = word.chars().filter(|c| is_plain(*c)).take(16).collect();
