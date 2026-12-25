@@ -1699,6 +1699,32 @@ mod tests {
     }
 
     #[test]
+    fn copilots_program_is_looked_for_once_a_second_or_after_a_new_name() {
+        for renamed in [false, true] {
+            let mut editor = editor("foo");
+            let directory = tempfile::tempdir().unwrap();
+            editor.preferences = PreferencesStore::load(directory.path().join("preferences.json"));
+            editor.config.copilot.enabled = false;
+            editor.inline_completion.bridge = None;
+            let missing = directory.path().join("missing");
+            editor.config.copilot.command = missing.to_string_lossy().into_owned();
+            assert!(!editor.service_inline_completion());
+
+            let program = std::env::current_exe().unwrap();
+            if renamed {
+                editor.config.copilot.command = program.to_string_lossy().into_owned();
+                assert!(editor.service_inline_completion());
+                continue;
+            }
+            std::fs::copy(program, &missing).unwrap();
+            assert!(!editor.service_inline_completion());
+            let checked = editor.inline_completion.program_checked.as_mut().unwrap();
+            checked.0 -= Duration::from_secs(1);
+            assert!(editor.service_inline_completion());
+        }
+    }
+
+    #[test]
     fn copilot_hint_respects_global_ai_disable() {
         let mut editor = editor("foo");
         editor.config.copilot.enabled = false;

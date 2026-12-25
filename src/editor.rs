@@ -28777,6 +28777,19 @@ impl Editor {
         self.window_mut().cy = buffer_line.saturating_sub(self.window().vtop);
         // A comment above the line takes rows that the steps above don't count.
         self.ensure_wrapped_cursor_segment_visible(1);
+        if !self.visible_cursor_segment(buffer_line, display_col) {
+            // It can leave a single row, which hides where the next one starts.
+            if let Some(segment) = self
+                .wrapped_line_segments_for_width(buffer_line, width)
+                .into_iter()
+                .find(|segment| segment.contains_cursor_col(display_col))
+            {
+                let focused = self.window_mut();
+                focused.vtop = buffer_line;
+                focused.skipcol = segment.start_col;
+                focused.cy = 0;
+            }
+        }
         self.reveal_last_wrapped_line(buffer_line, display_col, height);
     }
 
