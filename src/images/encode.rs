@@ -91,8 +91,9 @@ pub(crate) fn placeholder(row: u16, col: u16) -> Option<String> {
     ]))
 }
 
-/// A cell that continues the image cell to its left. Red draws with line wrapping off,
-/// and tmux then puts marks in the last column on the cell before it.
+/// A cell that continues the image cell to its left, for columns without a mark. And for
+/// the last one of the screen: Red draws with line wrapping off, and tmux then puts marks
+/// there on the cell before it.
 pub(crate) const NEXT_PLACEHOLDER: &str = "\u{10EEEE}";
 
 pub(crate) fn placeholder_color(id: u32) -> Color {

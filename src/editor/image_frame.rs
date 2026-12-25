@@ -303,13 +303,17 @@ impl ImageFrame {
             .min(buffer.width.saturating_sub(row.x));
         for col in 0..cols {
             let (x, y) = (row.x + col, row.y);
-            let text = match (x + 1 == buffer.width, col) {
+            // There are marks for 297 columns, and none fit into the last one.
+            let marked = (x + 1 < buffer.width)
+                .then(|| encode::placeholder(row.index, col as u16))
+                .flatten();
+            let text = match (marked, col) {
+                (Some(text), _) => text,
                 // Nothing to its left to continue, so this column stays empty.
-                (true, 0) => return,
-                (true, _) => Some(encode::NEXT_PLACEHOLDER.to_string()),
-                (false, _) => encode::placeholder(row.index, col as u16),
+                (None, 0) => return,
+                (None, _) => encode::NEXT_PLACEHOLDER.to_string(),
             };
-            let (Some(text), Some(cell)) = (text, buffer.cells.get(y * buffer.width + x)) else {
+            let Some(cell) = buffer.cells.get(y * buffer.width + x) else {
                 return;
             };
             let style = crate::theme::Style {
@@ -963,6 +967,7 @@ mod tests {
         terminal: TerminalGraphics,
         buffer: RenderBuffer,
         protocol: GraphicsProtocol,
+        cols: u16,
     }
 
     impl Screen {
@@ -972,6 +977,7 @@ mod tests {
                 terminal: TerminalGraphics::outside_tmux(),
                 buffer: RenderBuffer::new(20, 20, &Style::default()),
                 protocol,
+                cols: 4,
             }
         }
 
@@ -980,7 +986,7 @@ mod tests {
             self.buffer.overlay_rects.clear();
         }
 
-        /// Paints `visible` rows of a 4 by 4 cell image from screen row `y`.
+        /// Paints `visible` rows of an image that is 4 cells high from screen row `y`.
         fn paint(
             &mut self,
             surface: ImageSurface,
@@ -997,14 +1003,15 @@ mod tests {
                     },
                     x: 2,
                     y: y + offset,
-                    cols: 4,
+                    cols: self.cols,
                     rows: 4,
                     index,
                 };
                 self.frame
                     .observe(row, image, self.protocol, CellPixels::default(), 0, in_text);
                 if in_text {
-                    self.frame.paint_in_text(&mut self.buffer, row, 4);
+                    let cols = usize::from(self.cols);
+                    self.frame.paint_in_text(&mut self.buffer, row, cols);
                 }
             }
             self.frame.seal(&self.buffer);
@@ -1308,6 +1315,22 @@ mod tests {
         left.clear();
         screen.frame.forget(&screen.terminal, &mut left);
         assert_eq!(left, "", "the terminal has none any more");
+    }
+
+    #[test]
+    fn in_tmux_an_image_goes_on_where_the_marks_end() {
+        let mut screen = Screen::new(GraphicsProtocol::Kitty);
+        screen.terminal = TerminalGraphics::inside_tmux();
+        screen.buffer = RenderBuffer::new(330, 20, &Style::default());
+        screen.cols = 320;
+        screen.show(&image(1), 0);
+        let row = &screen.buffer.cells[330..660];
+        assert_eq!(row[2 + 296].text, encode::placeholder(1, 296).unwrap());
+        for col in 297..320 {
+            assert_eq!(row[2 + col].text, encode::NEXT_PLACEHOLDER, "{col}");
+            assert_eq!(row[2 + col].style.fg, row[2].style.fg, "{col}");
+        }
+        assert_eq!(row[2 + 320].text, " ");
     }
 
     #[test]

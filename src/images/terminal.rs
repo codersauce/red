@@ -7,6 +7,7 @@ use super::{CellPixels, GraphicsProtocol, ImagePresentation};
 use crate::config::MarkdownImagesMode;
 
 mod asked;
+mod tmux_colors;
 
 use asked::Detection;
 

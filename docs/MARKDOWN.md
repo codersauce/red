@@ -185,7 +185,7 @@ answer:
 
 Inside Herdr or Zellij 0.45+, images reach a capable outer terminal directly.
 In tmux, Kitty and Ghostty show images if you allow passthrough
-(`set -g allow-passthrough on`) and true color. Without passthrough, and in other
+(`set -g allow-passthrough on`) and true color. Without either, and in other
 terminals, Red uses block characters. With `set -g focus-events on`, images also
 come back after you switch tmux windows while Red draws. Over a slow connection,
 tmux can drop an image with `on`, and its place stays empty until Red gets the
