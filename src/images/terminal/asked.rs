@@ -2,7 +2,10 @@
 
 use std::{sync::mpsc, thread, time::Duration};
 
-use detty::{Colors, Detector, Fact, Layer, MultiplexerKind, Report, Support, TerminalKind};
+use detty::{
+    Asked, Colors, Detector, Fact, MultiplexerKind, Nearest, Question, Reaction, Report, Support,
+    TerminalKind,
+};
 
 use crate::images::GraphicsProtocol;
 
@@ -12,12 +15,13 @@ use crate::images::GraphicsProtocol;
 const ASKING_LIMIT: Duration = Duration::from_millis(500);
 
 pub(super) struct Detection {
-    /// What the nearest layer can do: the terminal, or the multiplexer around Red.
-    nearest: Report,
-    /// Who looks through the multiplexer. Asking it can take a while, so this
-    /// arrives after the first frame.
-    viewers: Option<Report>,
+    /// What the terminal said, or tmux, and who looks through tmux. Asking tmux can take
+    /// a while, so that part arrives after the first frame.
+    report: Report,
     asking: Option<mpsc::Receiver<Report>>,
+    /// The Windows console stands between Red and the terminal, as in Git Bash. It
+    /// passes an iTerm2 image on, but doesn't know that the image takes any room.
+    behind_console: bool,
 }
 
 impl Detection {
@@ -25,11 +29,11 @@ impl Detection {
         Self::with_report(Detector::new().detect_quickly())
     }
 
-    fn with_report(nearest: Report) -> Self {
+    fn with_report(report: Report) -> Self {
         Self {
-            nearest,
-            viewers: None,
+            report,
             asking: None,
+            behind_console: false,
         }
     }
 
@@ -42,36 +46,29 @@ impl Detection {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             return;
         }
-        let asked = Detector::new().ask_terminal(&mut self.nearest, ASKING_LIMIT);
-        if !asked.typed.is_empty() {
-            // The bytes come without their timing, so Esc and a key pressed right after it
-            // are read as that key with Alt.
-            crossterm::event::unread(&asked.typed);
-        }
+        let asked = Detector::new().ask_terminal(&mut self.report, ASKING_LIMIT);
+        give_back(&asked);
+        self.behind_console = asked.reaction(Question::KittyGraphics) == Reaction::Intercepted;
         self.ask_viewers();
     }
 
     /// The size of a cell in pixels.
     pub(super) fn cell(&self) -> Option<(u16, u16)> {
-        let cell = self.nearest.capabilities.cell.value()?;
+        let cell = self.report.capabilities.cell.value()?;
         Some((cell.width, cell.height))
     }
 
-    /// Asks the multiplexer in the background who is looking.
+    /// Asks tmux in the background who is looking. In other multiplexers a newer report
+    /// would come without the terminal's answers, and Red has no use for it.
     pub(super) fn ask_viewers(&mut self) {
-        if self.nearest.inside.is_empty() || self.asking.is_some() {
+        if !self.in_tmux() || self.asking.is_some() {
             return;
         }
-        let previous = self.viewers.clone();
+        let previous = self.report.clone();
         let (sender, receiver) = mpsc::channel();
         self.asking = Some(receiver);
         thread::spawn(move || {
-            let detector = Detector::new();
-            let news = match previous {
-                Some(previous) => detector.detect_again(&previous),
-                None => Some(detector.detect()),
-            };
-            if let Some(report) = news {
+            if let Some(report) = Detector::new().detect_again(&previous) {
                 let _ = sender.send(report);
             }
         });
@@ -84,7 +81,7 @@ impl Detection {
         };
         match asking.try_recv() {
             Ok(report) => {
-                self.viewers = Some(report);
+                self.report = report;
                 self.asking = None;
                 true
             }
@@ -97,27 +94,27 @@ impl Detection {
     }
 
     pub(super) fn in_multiplexer(&self) -> bool {
-        !self.nearest.inside.is_empty()
+        matches!(self.report.nearest(), Some(Nearest::Multiplexer(_)))
     }
 
     pub(super) fn in_tmux(&self) -> bool {
-        let nearest = self.nearest.inside.first();
-        nearest.is_some_and(|nearest| nearest.kind.value() == Some(&MultiplexerKind::Tmux))
+        matches!(self.report.nearest(), Some(Nearest::Multiplexer(multiplexer))
+            if multiplexer.kind.value() == Some(&MultiplexerKind::Tmux))
     }
 
     pub(super) fn truecolor(&self) -> bool {
-        self.nearest.capabilities.colors.value() == Some(&Colors::TrueColor)
+        // The console and the terminals behind it can, but Git Bash only says 256.
+        self.behind_console || self.report.capabilities.colors.value() == Some(&Colors::TrueColor)
     }
 
     /// Kitty, then iTerm2, then Sixel. In tmux only Kitty, and only if every
     /// screen can show it.
     pub(super) fn graphics(&self) -> Option<GraphicsProtocol> {
         if self.in_tmux() {
-            let viewers = self.viewers.as_ref()?;
-            return can(&viewers.capabilities.kitty_through_tmux)
+            return can(&self.report.capabilities.kitty_through_tmux)
                 .then_some(GraphicsProtocol::Kitty);
         }
-        let answers = &self.nearest.capabilities;
+        let answers = &self.report.capabilities;
         // A slow connection can cost the answer. The kind of terminal still tells.
         let kind = self.terminal();
         let has_kitty = match answers.kitty_graphics.value() {
@@ -134,21 +131,35 @@ impl Detection {
         };
         if has_kitty {
             Some(GraphicsProtocol::Kitty)
-        } else if can(&answers.iterm2_images) {
+        } else if can(&answers.iterm2_images) && !self.behind_console {
             Some(GraphicsProtocol::Iterm2)
         } else {
             can(&answers.sixel).then_some(GraphicsProtocol::Sixel)
         }
     }
 
-    /// The terminal that draws Red, if nothing but a connection is in between.
+    /// The terminal that draws Red, if no multiplexer is in between.
     fn terminal(&self) -> Option<TerminalKind> {
-        let path = self.nearest.screens.value()?.first()?.path.iter();
-        let mut path = path.filter(|layer| !matches!(layer, Layer::Connection(_)));
-        match path.next()? {
-            Layer::Terminal(terminal) => terminal.kind.value().copied(),
-            _ => None,
+        match self.report.nearest()? {
+            Nearest::Terminal(terminal) => terminal.kind.value().copied(),
+            Nearest::Multiplexer(_) => None,
         }
+    }
+}
+
+/// Lets crossterm read what the user typed meanwhile, one read after the other. So Esc and
+/// a key after it don't become that key with Alt.
+fn give_back(asked: &Asked) {
+    let mut rest = asked.typed.as_slice();
+    let mut start = 0;
+    for &end in &asked.read_ends {
+        let (read, later) = rest.split_at(end - start);
+        crossterm::event::unread(read, false);
+        (rest, start) = (later, end);
+    }
+    if !rest.is_empty() {
+        // Asking may have stopped inside a sequence.
+        crossterm::event::unread(rest, true);
     }
 }
 
@@ -210,6 +221,17 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn iterm2_images_need_the_terminal_itself() {
+        let answers = report(&[], b"\x1bP>|mintty 3.8.3\x1b\\\x1b[?62;c");
+        let mut detection = Detection::with_report(answers);
+        assert_eq!(detection.graphics(), Some(GraphicsProtocol::Iterm2));
+        assert!(!detection.truecolor());
+        detection.behind_console = true;
+        assert_eq!(detection.graphics(), None);
+        assert!(detection.truecolor(), "block characters instead");
     }
 
     #[test]
