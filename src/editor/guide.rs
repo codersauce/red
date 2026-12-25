@@ -2712,17 +2712,29 @@ impl Editor {
             // Nobody sees this. The command runs again when the search is over.
             return Ok(Fact::default());
         };
+        // Open files come first and decide themselves: they can have changes that are not
+        // on disk, and no window has to show them.
+        let files = self.buffer_manager.iter().enumerate();
+        let (open, mut defining): (Vec<_>, Vec<_>) = files
+            .filter(|(_, file)| !file.terminal && file.directory.is_none())
+            .filter_map(|(index, file)| {
+                let path = std::path::absolute(file.file.as_deref()?).ok()?;
+                // As the search names it, also where a link leads to the project.
+                let path = path.canonicalize().unwrap_or(path);
+                let defines = self.exact_definition(index, name).is_some();
+                Some((path.clone(), defines.then_some(path)))
+            })
+            .unzip();
+        paths.retain(|path| {
+            !open
+                .iter()
+                .any(|open| crate::utils::same_file_path(open, path))
+        });
+        defining.extend(paths.into_iter().map(Some));
+        paths = defining.into_iter().flatten().collect();
         if let Some(only_in) = only_in {
             paths.retain(|path| path.ends_with(only_in));
         }
-        // An open file decides itself: it can have changes that are not on disk.
-        paths.retain(|path| {
-            let open = self.buffer_manager.iter().position(|file| {
-                let name = file.file.as_deref().map(std::path::Path::new);
-                name.is_some_and(|name| crate::utils::same_file_path(name, path))
-            });
-            open.is_none_or(|index| self.exact_definition(index, name).is_some())
-        });
         let local = |path: &std::path::Path| {
             let path = path.strip_prefix(&root).unwrap_or(path);
             path.to_string_lossy().into_owned()

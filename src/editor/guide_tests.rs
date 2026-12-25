@@ -1471,6 +1471,22 @@ async fn an_open_file_with_changes_decides_what_it_defines() {
     assert!(h.shows("No “launch” in this project"), "{:#?}", h.rows());
     assert_eq!(h.editor.buffer_manager[parts].contents(), changed);
     assert_eq!(h.editor.current_buffer().contents(), "fn start() {}\n");
+
+    // The new name is only in that file, which is not saved and not in sight. Another
+    // file on disk has it too, and the open one wins.
+    std::fs::write(path("more.rs"), "\n\nfn old_launch() {}\n").unwrap();
+    for place in ["old_launch", "old_launch in parts.rs"] {
+        h.ask("go to old_launch").await;
+        h.answer(&format!(">do cursor.go_to | {place}\nThere it is."))
+            .await;
+        assert_eq!(h.editor.buffer_manager.active_index(), parts, "{place}");
+        assert_eq!(h.editor.buffer_line(), 1);
+        assert_eq!(h.editor.buffer_manager[parts].contents(), changed);
+        assert!(h.shows("parts.rs, line 2"), "{:#?}", h.rows());
+        assert_eq!(h.shows("old_launch in more.rs"), place == "old_launch");
+        h.short_key('u').await;
+        assert_eq!(h.editor.current_buffer().contents(), "fn start() {}\n");
+    }
 }
 
 #[tokio::test]
@@ -2724,4 +2740,19 @@ async fn an_edit_runs_after_a_step_that_only_shows_a_message() {
         messages += 1;
     }
     assert!(messages > 25, "{messages}");
+}
+
+#[tokio::test]
+async fn an_edit_after_a_split_acts_at_the_cursor() {
+    let mut h = Harness::new();
+    h.show("/private/place/a.txt", "one\ntwo\nthree\nfour\nfive\n")
+        .await;
+    h.run(Action::MoveTo(3, 3)).await;
+    let (window, place) = (h.active(), h.editor.guide_place());
+    h.ask("split, then join lines").await;
+    h.answer(">do window.split_vertical\n>do edit.join 2\nDone.")
+        .await;
+    assert_eq!(h.text(window), "one\ntwo\nthree four\nfive\n");
+    h.short_key('u').await;
+    assert_eq!(h.editor.guide_place(), place);
 }
