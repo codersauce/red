@@ -155,14 +155,11 @@ impl TerminalPane {
     }
 
     /// Called before the user's Enter. At the prompt it starts a command of their own, and
-    /// anywhere else it may only answer the agent's.
+    /// anywhere else it may only answer the agent's. When in doubt it is the agent's: a
+    /// command counts as running until the shell was seen at its prompt again.
     pub(super) fn note_enter(&mut self) {
         let is_running = self.job.as_ref().is_some_and(Job::is_running);
-        // A job counts as running until the shell was quiet for a while. A shell that
-        // edits its line is back already.
-        let is_at_prompt = !self.session.is_busy()
-            && !self.session.is_in_command()
-            && (self.session.edits_line() || !is_running);
+        let is_at_prompt = !is_running && !self.session.is_busy() && !self.session.is_in_command();
         self.agent_ran &= !is_at_prompt;
     }
 
@@ -216,10 +213,13 @@ impl TerminalPane {
     }
 
     fn fail_job(&mut self, reason: &str) {
-        if let Some(mut job) = self.job.take() {
-            for waiter in job.waiters.drain(..) {
-                let _ = waiter.reply.send(Err(reason.to_string()));
-            }
+        self.refuse_waiters(reason);
+        self.job = None;
+    }
+
+    fn refuse_waiters(&mut self, reason: &str) {
+        for waiter in self.job.iter_mut().flat_map(|job| job.waiters.drain(..)) {
+            let _ = waiter.reply.send(Err(reason.to_string()));
         }
     }
 
@@ -594,6 +594,13 @@ impl Editor {
             if let Err(error) = pane.step_job(now, still) {
                 pane.fail_job(&format!("{error:#}"));
             }
+            if pane.share.is_none() {
+                // Nobody waits for it any more, but the user's next command does.
+                if pane.job.as_ref().is_some_and(|job| !job.is_running()) {
+                    pane.job = None;
+                }
+                continue;
+            }
             let name = pane.name();
             let Some(job) = &mut pane.job else {
                 continue;
@@ -741,7 +748,12 @@ impl Editor {
         pane.share = None;
         pane.handoff = None;
         pane.session.set_read_only(false);
-        pane.fail_job("the user took the terminal back");
+        // What still runs is followed to its end, so that an answer the user types is not
+        // taken for a command of their own.
+        pane.refuse_waiters("the user took the terminal back");
+        if !pane.job.as_ref().is_some_and(Job::is_running) {
+            pane.job = None;
+        }
         self.name_terminal(id);
     }
 

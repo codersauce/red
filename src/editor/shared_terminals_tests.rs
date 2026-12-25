@@ -605,18 +605,27 @@ async fn the_agents_commands_never_write_the_users_clipboard() {
     assert!(s.text().contains("\nshown"));
     assert!(nothing_copied());
 
-    // Taken back while the command waits for an answer: the user's Enter starts nothing new.
-    let reply = s.run(&format!("printf 'go? '; read -r x; {COPY}; echo rea''d"));
-    s.until(|s| s.text().contains("\ngo? ")).await;
-    s.take_back().await;
-    s.reply(reply).await.unwrap();
-    s.type_text("on\n");
-    s.until(|s| s.text().contains("\nread")).await;
-    assert!(nothing_copied());
+    // Taken back while the command waits for an answer: the user's Enter starts nothing
+    // new, whether the agent can still read the terminal or not.
+    for (answer, taken) in [("one", 1), ("two", 2)] {
+        let reply = s.run(&format!(
+            "printf '{answer}? '; read -r x; {COPY}; echo \"got-$x\""
+        ));
+        s.until(|s| s.text().contains(&format!("\n{answer}? ")))
+            .await;
+        for _ in 0..taken {
+            s.take_back().await;
+        }
+        assert_eq!(s.reply(reply).await.is_ok(), taken == 1);
+        s.type_text(&format!("{answer}\n"));
+        s.until(|s| s.text().contains(&format!("\ngot-{answer}")))
+            .await;
+        assert!(nothing_copied(), "{answer}");
+        s.until(|s| s.pane().is_idle()).await;
+        s.hand_over();
+    }
 
     // After the command ended, from something it left in the background.
-    s.until(|s| s.pane().is_idle()).await;
-    s.hand_over();
     let folder = tempfile::tempdir().unwrap();
     let go = folder.path().join("go");
     let reply = s.run(&format!(
@@ -635,4 +644,21 @@ async fn the_agents_commands_never_write_the_users_clipboard() {
     s.type_text("printf '\\033]52;c;bWluZQ==\\007'; echo mi''ne\n");
     s.until(|s| s.text().contains("\nmine")).await;
     assert_eq!(clipboard.lock().unwrap().as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn a_paste_is_a_command_of_the_users_only_if_it_runs() {
+    let mut s = Shell::new().await;
+    let paste = Event::Paste("true\ntrue\n".to_string());
+    s.pane().agent_ran = true;
+    s.h.editor.terminal_key_event(&paste);
+    assert!(s.pane().may_copy());
+
+    // What a shell prints that takes a paste as text. It runs nothing before Enter.
+    s.pane().agent_ran = true;
+    s.pane().session.feed("\u{1b}[?2004h");
+    s.h.editor.terminal_key_event(&paste);
+    assert!(!s.pane().may_copy());
+    s.type_text("\n");
+    assert!(s.pane().may_copy());
 }

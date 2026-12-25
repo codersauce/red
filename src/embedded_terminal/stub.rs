@@ -125,6 +125,9 @@ impl TerminalSession {
     pub fn send_key(&mut self, _: &KeyEvent) {
         match *self {}
     }
+    pub fn brackets_pastes(&self) -> bool {
+        match *self {}
+    }
     pub fn paste(&mut self, _: &str) {
         match *self {}
     }

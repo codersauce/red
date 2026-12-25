@@ -407,7 +407,8 @@ impl Editor {
                     self.explain_read_only();
                     return Some(Some(KeyAction::Single(Action::Refresh)));
                 }
-                if text.contains(['\r', '\n']) {
+                // Otherwise the shell only puts it into its line.
+                if text.contains(['\r', '\n']) && !pane.session.brackets_pastes() {
                     pane.note_enter();
                 }
                 pane.session.paste(text);
