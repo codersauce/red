@@ -132,7 +132,14 @@ pub(super) async fn measure(
             let painter = ctx.layer_painter(egui::LayerId::background());
             let updated = start.elapsed();
             let clear = scene.paint(&painter, &grid, &lines, target);
-            cursor.paint(&painter, &grid, scene.caret(), "", motion);
+            cursor.paint(
+                &painter,
+                &grid,
+                scene.caret(),
+                "",
+                scene.page(&grid, &lines),
+                motion,
+            );
             let painted = start.elapsed();
             let output = ctx.end_pass();
             let shapes = output.shapes.len();

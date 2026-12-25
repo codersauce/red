@@ -928,6 +928,7 @@ mod tests {
                 &grid,
                 Some(&caret),
                 "",
+                None,
                 true,
             );
             let shapes = ctx.end_pass().shapes;

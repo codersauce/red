@@ -4,7 +4,7 @@ use super::labels::Labels;
 use super::{strong, Dialog, Palette};
 use crate::{
     cursor::paint_trail,
-    effects::{CursorSettings, Effect, Effects},
+    effects::{Body, CursorSettings, Effect, Effects, Jump, Page, CREAM},
     grid::Grid,
 };
 use eframe::egui::*;
@@ -14,7 +14,7 @@ use red::{
     theme::Style as TextStyle,
 };
 
-pub(super) const EFFECTS: [(Effect, &str, &str); 6] = [
+pub(super) const EFFECTS: [(Effect, &str, &str); 12] = [
     (
         Effect::Railgun,
         "Railgun",
@@ -40,6 +40,24 @@ pub(super) const EFFECTS: [(Effect, &str, &str); 6] = [
         Effect::Wireframe,
         "Wireframe",
         "An outline expands on arrival.",
+    ),
+    (
+        Effect::Blood,
+        "Blood",
+        "A crimson drop splats, drips and beats.",
+    ),
+    (
+        Effect::Portal,
+        "Portal",
+        "Long jumps go in one ring and out another.",
+    ),
+    (Effect::Tesla, "Tesla", "Lightning strikes the destination."),
+    (Effect::Silk, "Silk", "A ribbon swings after the cursor."),
+    (Effect::Wake, "Wake", "Letters part along the path."),
+    (
+        Effect::Shatter,
+        "Shatter",
+        "Deleted text falls. Undo lifts it back.",
     ),
 ];
 
@@ -308,6 +326,9 @@ fn replay_bar(ui: &mut Ui, preview: &mut Preview, p: Palette, bar: Rect, now: f6
     }
 }
 
+/// Longer than any effect at its longest lifetime setting.
+const SAMPLE: f64 = 40.;
+
 fn motion_sample(
     ui: &mut Ui,
     preview: &mut Preview,
@@ -348,26 +369,29 @@ fn motion_sample(
     let width = (area.width() - 2. * inset).max(1.);
     grid.cell.x = grid.cell.x.min(width / 26.);
     let cols = (width / grid.cell.x) as usize;
-    let lines = snippet(p, cols.saturating_sub(3), true);
+    let lines: Vec<_> = snippet(p, cols.saturating_sub(3), true)
+        .into_iter()
+        .map(Some)
+        .collect();
     grid.rect.min = pos2(area.left() + inset, area.center().y - 50.);
-    let cell =
-        |row: usize| Rect::from_min_size(grid.pos(lines[row].text.len() - 1, row), grid.cell);
+    let cell = |row: usize| {
+        let end = lines[row].as_ref().map_or(0, |line| line.text.len() - 1);
+        Rect::from_min_size(grid.pos(end, row), grid.cell)
+    };
     let (from, to, glyph) = if preview.down {
         (cell(0), cell(4), ";")
     } else {
         (cell(4), cell(0), "]")
     };
+    let ink = s.ink(p.accent);
     let line = Rect::from_x_y_ranges(area.x_range(), to.y_range());
     painter.rect_filled(line, 0, p.ink.gamma_multiply(0.045));
-    grid.paint_lines(&painter, lines.iter().map(|l| (l, 0.)));
+    grid.paint_lines(&painter, lines.iter().flatten().map(|l| (l, 0.)));
     // Freeze the opening frame until Replay. Reconstruct a single jump in
     // local grid coordinates so scrolling the dialog also moves its particles.
     let mut rect = to;
-    let end = s
-        .animation_length
-        .max(s.vfx_particle_lifetime)
-        .max(s.vfx_particle_highlight_lifetime);
-    if enabled && preview.started.is_none_or(|t| now - t < end) {
+    let mut shaped = false;
+    if enabled && preview.started.is_none_or(|t| now - t < SAMPLE) {
         let elapsed = preview.started.map_or_else(
             || {
                 [
@@ -383,29 +407,65 @@ fn motion_sample(
             |t| now - t,
         );
         let mut fx = Effects::default();
-        fx.jump(s, from.center(), to.center(), grid.cell.y, p.accent, 0.);
-        let particles = fx.paint(&painter, s, grid.cell, p.accent, elapsed);
-        rect = paint_trail(
-            &painter,
+        fx.jump(
             s,
-            to,
-            from.min - to.min,
-            p.accent,
-            elapsed,
-            s.animation_length,
+            Jump {
+                from: from.center(),
+                to: to.center(),
+                cell: grid.cell,
+                color: ink,
+                now: 0.,
+                duration: s.animation_length,
+            },
         );
-        if preview.started.is_some() && (particles || elapsed < s.animation_length) {
+        let page = Page {
+            grid: &grid,
+            lines: &lines,
+            background: p.well,
+            rows: 0..lines.len(),
+            cols: 3..cols,
+            view: None,
+        };
+        // Nothing here can be edited, so act out a deletion and its undo.
+        let undo = 1.1 * s.vfx_particle_lifetime;
+        if s.has(Effect::Shatter) && s.vfx_particle_lifetime > 0. && preview.started.is_some() {
+            let undone = elapsed >= undo;
+            fx.rehearse(&page, 2, undone, if undone { undo } else { 0. });
+        }
+        let mut busy = fx.paint_text(&painter, s, &page, elapsed);
+        busy |= fx.paint(&painter, s, grid.cell, ink, elapsed);
+        match fx.body(&painter, s, to, elapsed) {
+            Body::Plain => {
+                rect = paint_trail(
+                    &painter,
+                    s,
+                    to,
+                    from.min - to.min,
+                    ink,
+                    elapsed,
+                    s.animation_length,
+                );
+            }
+            Body::Arrived => {}
+            Body::Drawn => rect = Rect::NOTHING,
+            Body::Shaped(shape) => {
+                rect = shape;
+                shaped = true;
+            }
+        }
+        if preview.started.is_some() && (busy || shaped || elapsed < s.animation_length) {
             ui.ctx().request_repaint();
         }
     }
-    painter.rect_filled(rect, 0, p.accent);
-    if rect == to {
+    painter.rect_filled(rect, 0, ink);
+    if rect == to || shaped {
+        let text = if s.has(Effect::Blood) { CREAM } else { p.well };
         grid.paint_cursor_glyph(
             &painter,
             to,
             glyph,
             &TextStyle {
-                fg: Some(color(p.well)),
+                fg: Some(color(text)),
                 ..Default::default()
             },
             1.,
@@ -457,8 +517,10 @@ pub(super) fn effects(ui: &mut Ui, d: &mut Dialog) {
     } else {
         2
     };
-    let (rect, response) =
-        ui.allocate_exact_size(vec2(width, 11. + 73. * (6 / cols) as f32), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(width, 11. + 73. * EFFECTS.len().div_ceil(cols) as f32),
+        Sense::hover(),
+    );
     ui.painter().rect_filled(rect, 12, p.card);
     let found = d.find == Some(KEY);
     if found {
@@ -618,6 +680,86 @@ fn effect_icon(p: &Painter, center: Pos2, effect: Effect, color: Color32) {
                 );
             }
             center
+        }
+        Effect::Blood => {
+            // The drop from the logo, with one run below it.
+            let mut outline = vec![pt(0., -13.)];
+            outline.extend((0..=16).map(|i| {
+                let a = -0.5 + (std::f32::consts::PI + 1.) * i as f32 / 16.;
+                pt(0., 1.) + Vec2::angled(a) * 7.5
+            }));
+            let red = CursorSettings {
+                vfx_mode: vec![effect],
+                ..Default::default()
+            }
+            .ink(color);
+            p.add(Shape::convex_polygon(outline, red, Stroke::NONE));
+            p.line_segment([pt(2., 7.), pt(2., 14.)], (2., red));
+            return;
+        }
+        Effect::Portal => {
+            for (y, tint) in [(-9., color), (9., faint)] {
+                p.add(epaint::EllipseShape::stroke(
+                    pt(0., y),
+                    vec2(13., 3.8),
+                    Stroke::new(1.35_f32, tint),
+                ));
+            }
+            center
+        }
+        Effect::Tesla => {
+            let bolt = vec![
+                pt(-20., 8.),
+                pt(-11., 0.),
+                pt(-7., 5.),
+                pt(1., -5.),
+                pt(5., 1.),
+                end,
+            ];
+            p.add(Shape::line(bolt, (1.5, color)));
+            p.add(Shape::line(
+                vec![pt(-7., 5.), pt(0., 7.), pt(5., 12.)],
+                (1., faint),
+            ));
+            end
+        }
+        Effect::Silk => {
+            let ribbon = |shift: f32| {
+                (0..=24)
+                    .map(|i| {
+                        let t = i as f32 / 24.;
+                        let y = (t * 7.5).sin() * 8. * (1. - 0.4 * t) + shift * (1. - t);
+                        pt(-20. + 38. * t, y - 6. * t)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            p.add(Shape::line(ribbon(4.), (1., faint)));
+            p.add(Shape::line(ribbon(0.), (1.5, color)));
+            pt(18., 0.)
+        }
+        Effect::Wake => {
+            for (x, push) in [(-16., 2.), (-8., 6.), (0., 9.), (8., 6.)] {
+                for side in [-1., 1.] {
+                    let at = pt(x, side * (4. + push));
+                    p.line_segment([at, at + vec2(5., 0.)], (1.6, faint));
+                }
+            }
+            p.line_segment([pt(-20., 0.), pt(12., 0.)], (1., color));
+            pt(17., 0.)
+        }
+        Effect::Shatter => {
+            for (x, y, turn) in [
+                (-17., -7., 0.),
+                (-9., -4., 0.5),
+                (-1., 1., 1.2),
+                (6., 7., 2.),
+                (-6., 9., 2.6),
+            ] {
+                let half = Vec2::angled(turn) * 3.;
+                let at = pt(x, y);
+                p.line_segment([at - half, at + half], (2., color.gamma_multiply(0.7)));
+            }
+            pt(17., -7.)
         }
         Effect::None => return,
     };

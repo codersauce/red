@@ -33,6 +33,28 @@ pub struct Grid {
     faces: fonts::Faces,
 }
 
+/// One letter drawn away from its cell.
+pub struct Letter<'a> {
+    pub bounds: Rect,
+    pub glyph: &'a str,
+    pub style: &'a red::theme::Style,
+    pub opacity: f32,
+    /// Clockwise radians around the center.
+    pub angle: f32,
+}
+
+impl<'a> Letter<'a> {
+    pub fn new(bounds: Rect, glyph: &'a str, style: &'a red::theme::Style) -> Self {
+        Self {
+            bounds,
+            glyph,
+            style,
+            opacity: 1.,
+            angle: 0.,
+        }
+    }
+}
+
 struct CachedGlyph {
     bold: bool,
     italic: bool,
@@ -80,7 +102,7 @@ impl GlyphLayer<'_> {
 
 /// Visit cells with ink, returning the whole span width for positioning
 /// subsequent spans and underlines. Wide grids have long runs of padding.
-fn visit_glyphs(text: &str, mut draw: impl FnMut(usize, usize, &str)) -> usize {
+fn visit_glyphs<'a>(text: &'a str, mut draw: impl FnMut(usize, usize, &'a str)) -> usize {
     if is_printable_ascii(text) {
         for (col, byte) in text.trim_ascii_end().bytes().enumerate() {
             if byte != b' ' {
@@ -230,6 +252,57 @@ impl Grid {
                     (1., rgb(span.style.fg, Color32::LIGHT_GRAY)),
                 );
             }
+        }
+    }
+    /// Visit the letters of a line with the columns that each one fills.
+    pub fn visit_line<'a>(
+        &self,
+        line: &'a LinePatch,
+        mut visit: impl FnMut(std::ops::Range<usize>, &'a str, &'a red::theme::Style),
+    ) {
+        let mut col = 0;
+        for span in &line.spans {
+            let first = col;
+            col += visit_glyphs(&span.text, |offset, width, glyph| {
+                visit(first + offset..first + offset + width, glyph, &span.style);
+            });
+        }
+    }
+
+    pub fn paint_letters<'a>(&self, p: &Painter, letters: impl Iterator<Item = Letter<'a>>) {
+        let slot = p.add(Shape::Noop);
+        let mut layer = GlyphLayer {
+            symbols: Mesh::default(),
+            covered: Rect::NOTHING,
+            ascii: &mut [const { None }; 128],
+        };
+        for letter in letters {
+            let Letter {
+                bounds,
+                glyph,
+                style,
+                opacity,
+                angle,
+            } = letter;
+            if angle == 0. && opacity == 1. {
+                self.draw_glyph(p, &mut layer, bounds, glyph, style, 1.);
+                continue;
+            }
+            // Fade the whole shape. Fading its color would lay out every
+            // letter again on every frame.
+            let color = rgb(style.fg, Color32::LIGHT_GRAY);
+            let galley = layer.galley(glyph, style, color, || {
+                p.layout_no_wrap(glyph.into(), self.faces.select(style).font.clone(), color)
+            });
+            let at = bounds.center() - galley.size() * 0.5;
+            p.add(
+                epaint::TextShape::new(at, galley, color)
+                    .with_angle_and_anchor(angle, Align2::CENTER_CENTER)
+                    .with_opacity_factor(opacity),
+            );
+        }
+        if !layer.symbols.is_empty() {
+            p.set(slot, layer.symbols);
         }
     }
     pub fn paint_cursor_glyph(

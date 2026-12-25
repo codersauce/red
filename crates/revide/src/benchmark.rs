@@ -6,6 +6,7 @@
 //! REVIDE_PROFILE_ULTRAWIDE=1 for a 6144 × 2560 desktop at 1×.
 //! Set REVIDE_PROFILE_RECT=1 to time the explicit background fill.
 //! Set REVIDE_PIXEL_RGBA=1 to run pixel checks on RGBA rather than BGRA.
+mod clips;
 mod profile;
 
 use crate::{
@@ -150,7 +151,14 @@ async fn measure() -> anyhow::Result<()> {
     let paint = |scene: &mut Scene, cursor: &mut Cursor, grid: &Grid, lines: &[_]| {
         let painter = ctx.layer_painter(egui::LayerId::background());
         let clear = scene.paint(&painter, grid, lines, target);
-        cursor.paint(&painter, grid, scene.caret(), "", true);
+        cursor.paint(
+            &painter,
+            grid,
+            scene.caret(),
+            "",
+            scene.page(grid, lines),
+            true,
+        );
         let output = ctx.end_pass();
         let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
         (output.textures_delta, shapes, clear)

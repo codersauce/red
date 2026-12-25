@@ -11,6 +11,8 @@ pub struct Viewport {
     pub revision: u64,
     pub origin: (usize, usize),
     pub size: (usize, usize),
+    /// Columns of signs, numbers and spacing before the text.
+    pub gutter: usize,
     /// Source line and display column at each visible row, including wrapped rows.
     pub anchors: Vec<(usize, usize)>,
 }
@@ -141,6 +143,7 @@ impl DetachedEditorCore {
                 revision: buffer.revision(),
                 origin: (w.position.x, e.window_to_terminal_y(w, 0)),
                 size: (w.inner_width(), e.window_vheight(w)),
+                gutter: e.gutter_width_for_window(w) + 1,
                 anchors: layout.rows.iter().map(|s| (s.line, s.start_col)).collect(),
             })
         } else {
