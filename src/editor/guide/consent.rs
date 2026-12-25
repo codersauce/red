@@ -1,0 +1,551 @@
+//! Steps that need the user's word first: the question, the answer, and whether what
+//! the question said is still true.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+use super::{commands::acts_on_text, keys::Away, requests::not_done, CLOSE, CLOSE_OTHERS};
+use crate::{
+    buffer::BufferId,
+    command_palette::{CommandPaletteEntry, Effect},
+    editor::{
+        agent_edit_decision::TYPING_PAUSE, render_buffer::RenderBuffer, Action, Editor, KeyAction,
+        Mode,
+    },
+    guide::{
+        reach::{self, Command, Takes, FOCUS},
+        NAME,
+    },
+    plugin::Runtime,
+    ui::{guide::Fact, Confirmation, ConfirmationChoice},
+    window::{Direction, WindowId},
+};
+
+/// They can open the browser.
+const LINKS: [&str; 2] = ["editor.follow_link", "editor.follow_link_in_split"];
+
+/// A command that waits for the user, with the buffer that its window showed.
+pub(super) struct Held {
+    pub(super) command: Command,
+    pub(super) buffer: Option<BufferId>,
+}
+
+/// How much a command deserves a look before the user agrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Weight {
+    Harmless,
+    Lasts,
+    /// A plugin's command does not say what it changes.
+    Unknown,
+    Discards,
+    /// There is unsaved work that it throws away now.
+    Loses,
+}
+
+/// One command in a question.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Asked {
+    title: String,
+    line: String,
+    notes: Vec<String>,
+    weight: Weight,
+}
+
+/// A buffer with changes that are not on disk: its id, revision and name.
+pub(super) type Unsaved = (BufferId, u64, String);
+
+impl Editor {
+    pub(super) fn held_steps_lead_elsewhere(&self) -> bool {
+        self.guide.held.iter().any(|held| {
+            let entry = self.guide.catalog.command(&held.command.id);
+            let effect = entry.and_then(|entry| entry.effect);
+            reach::leads_elsewhere(&held.command.id, effect)
+        })
+    }
+
+    /// The window that the held steps go to, if that is certain before they run. Then
+    /// the question can name it, and what runs in it.
+    pub(super) fn focus_after_held(&self) -> Option<WindowId> {
+        let mut at = self.window_manager.active_stable_window_id()?;
+        for held in &self.guide.held {
+            let id = held.command.id.as_str();
+            let side = match id {
+                "window.left" => Direction::Left,
+                "window.right" => Direction::Right,
+                "window.up" => Direction::Up,
+                "window.down" => Direction::Down,
+                FOCUS => {
+                    at = WindowId(held.command.window?);
+                    continue;
+                }
+                _ => {
+                    let entry = self.guide.catalog.command(id);
+                    let effect = entry.and_then(|entry| entry.effect);
+                    let lays_out = entry.is_some_and(|entry| entry.category == "Window");
+                    if lays_out || reach::leads_elsewhere(id, effect) {
+                        return None;
+                    }
+                    continue;
+                }
+            };
+            // From another window this shows only later, and the same key can also go to
+            // a side pane.
+            let from = held.command.window.map_or(at, WindowId);
+            let active = self.window_manager.active_stable_window_id();
+            if Some(from) != active || self.panel_manager.any_visible() {
+                return None;
+            }
+            let index = self.window_manager.find_window_in_direction(side)?;
+            at = self.window_manager.windows().get(index)?.id;
+        }
+        Some(at)
+    }
+
+    /// Asks once for everything that a request holds back.
+    pub(super) fn ask_for_guide(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        let covered = self.current_dialog.is_some()
+            || self.keyboard_shortcuts.is_some()
+            || matches!(self.guide.away, Some(Away::Menu(_)));
+        if self.guide.asking.is_some() {
+            if !covered {
+                // Closed without an answer, for example with the guide's own key.
+                self.decline_for_guide();
+            }
+            return Ok(());
+        }
+        // Under the user's typing, the next letter could be taken for an answer.
+        let typing = self.guide.away == Some(Away::Editor)
+            || self.guide.layer.has_text()
+            || self.guide.held_key.is_some()
+            || self
+                .guide
+                .typed_at
+                .is_some_and(|at| at.elapsed() < TYPING_PAUSE);
+        if self.guide.held.is_empty() || self.guide.running.is_some() || covered || typing {
+            return Ok(());
+        }
+        let asked: Vec<Asked> = self
+            .guide
+            .held
+            .iter()
+            .map(|held| self.what_it_asks(&held.command))
+            .collect();
+        self.guide.said = (question_text(&asked), self.unsaved(None));
+        let mut text = question_text(&asked);
+        if std::mem::take(&mut self.guide.outdated) {
+            text = format!("This has changed since you were asked.\n\n{text}");
+        }
+        let loses = asked.iter().any(|one| one.weight == Weight::Loses);
+        // A letter is quick, and right for what does no harm.
+        let letter = asked.iter().all(|one| one.weight < Weight::Unknown);
+        let accept = match asked.as_slice() {
+            [one] => one.title.clone(),
+            _ => "Do all of this".to_string(),
+        };
+        self.guide.questions += 1;
+        let question = self.guide.questions;
+        let answer = |accepted| Action::GuideAnswer { question, accepted };
+        let mut dialog = Confirmation::new_choices(
+            self,
+            NAME,
+            text,
+            vec![
+                ConfirmationChoice::new("Not now", Some('n'), answer(false)),
+                ConfirmationChoice::new(accept, letter.then_some('y'), answer(true)),
+            ],
+            0,
+            0,
+        )
+        .must_be_read();
+        if loses {
+            dialog = dialog.destructive();
+        }
+        if !letter {
+            // What a letter cannot accept, pasted keys must not accept either.
+            dialog = dialog.needs_a_pause();
+        }
+        self.current_dialog = Some(Box::new(dialog));
+        self.guide.asking = Some(question);
+        self.guide.away = Some(Away::Menu(self.mode));
+        self.render(buffer)
+    }
+
+    /// What the question says about one command.
+    fn what_it_asks(&self, command: &Command) -> Asked {
+        let window = command.window.map(WindowId);
+        let name = window.map(|id| self.guide_window_name(id));
+        let Some(entry) = self.guide.catalog.command(&command.id) else {
+            let place = command.topic.clone().or(name).unwrap_or_default();
+            let line = place.parse::<usize>().is_ok();
+            let title = format!("Go to {}{place}", if line { "line " } else { "" });
+            return Asked {
+                line: title.clone(),
+                title,
+                notes: Vec::new(),
+                weight: Weight::Harmless,
+            };
+        };
+        let named = names_its_window(entry);
+        let unit = match reach::takes(&command.id) {
+            Takes::Cells => "cell",
+            _ => "line",
+        };
+        let amount = match command.cells {
+            Some(1) => Some(format!("1 {unit}")),
+            Some(count) => Some(format!("{count} {unit}s")),
+            None => command.whole.then(|| "all of its lines".to_string()),
+        };
+        let there = command.window.is_none() && acts_on_text(&command.id, entry.effect);
+        let name = name.filter(|_| named);
+        let name = name.or(there.then(|| "in the file that it goes to".to_string()));
+        let closes = command.window.is_none() && command.id == CLOSE;
+        let name = name.or(closes.then(|| "the one that it goes to".to_string()));
+        let details: Vec<_> = name.into_iter().chain(amount).collect();
+        let line = if details.is_empty() {
+            entry.title.clone()
+        } else {
+            format!("{}: {}", entry.title, details.join(", "))
+        };
+
+        let mut notes = Vec::new();
+        let mut weight = match entry.effect {
+            Some(Effect::Discards) => Weight::Discards,
+            Some(Effect::Lasts) => Weight::Lasts,
+            Some(_) => Weight::Harmless,
+            None => Weight::Unknown,
+        };
+        let running = self.busy_terminals_closed_by(command);
+        if !running.is_empty() {
+            let back = self.guide.catalog.way("terminal.toggle");
+            notes.push(format!(
+                "Still running: {}. It goes on in the background, and {} brings it back.",
+                running.join(", "),
+                back.unwrap_or_else(|| ":terminal".into()),
+            ));
+        }
+        if command.id == CLOSE_OTHERS && self.panel_manager.any_visible() {
+            notes.push("The side panes close too, and u can't reopen those.".into());
+        }
+        if LINKS.contains(&command.id.as_str()) {
+            notes.push(match self.link_can_leave(command) {
+                Some(true) => "This link opens outside of red.".into(),
+                _ => "This link may open outside of red.".into(),
+            });
+        }
+        if weight == Weight::Discards {
+            let lost: Vec<_> = self.lost_by(command).into_iter().map(|one| one.2).collect();
+            if !lost.is_empty() {
+                weight = Weight::Loses;
+                notes.push(format!("Unsaved changes are lost: {}", lost.join(", ")));
+            }
+        }
+        if weight == Weight::Unknown {
+            notes.push(format!(
+                "{} This comes from a plugin, so u may not take it back.",
+                entry.description
+            ));
+        }
+        Asked {
+            title: entry.title.clone(),
+            line,
+            notes,
+            weight,
+        }
+    }
+
+    /// Buffers with changes that are not on disk.
+    pub(super) fn unsaved(&self, only: Option<WindowId>) -> Vec<Unsaved> {
+        let only = only
+            .and_then(|id| self.window_manager.window(id))
+            .map(|window| window.buffer_index);
+        self.buffer_manager
+            .iter()
+            .enumerate()
+            .filter(|(index, buffer)| {
+                buffer.is_dirty() && !buffer.terminal && only.is_none_or(|only| only == *index)
+            })
+            .map(|(_, buffer)| {
+                let name = buffer.name();
+                let name = name.rsplit('/').next().unwrap_or(name).to_string();
+                (buffer.id(), buffer.revision(), name)
+            })
+            .collect()
+    }
+
+    /// The unsaved work that a command throws away.
+    fn lost_by(&self, command: &Command) -> Vec<Unsaved> {
+        let entry = self.guide.catalog.command(&command.id);
+        let Some(entry) = entry.filter(|entry| entry.effect == Some(Effect::Discards)) else {
+            return Vec::new();
+        };
+        let window = command.window.map(WindowId);
+        self.unsaved(window.filter(|_| names_its_window(entry)))
+    }
+
+    /// Whether a command throws away something that did not exist when the user was asked.
+    fn loses_something_new(&self, command: &Command) -> bool {
+        let known = &self.guide.said.1;
+        self.lost_by(command).iter().any(|one| !known.contains(one))
+    }
+
+    /// A language server or an agent can change a file while the question is open.
+    fn question_is_outdated(&self) -> bool {
+        let held = &self.guide.held;
+        let asked: Vec<_> = held
+            .iter()
+            .map(|held| self.what_it_asks(&held.command))
+            .collect();
+        question_text(&asked) != self.guide.said.0
+            || held
+                .iter()
+                .any(|held| self.loses_something_new(&held.command))
+    }
+
+    fn decline_for_guide(&mut self) {
+        self.guide.asking = None;
+        let held = std::mem::take(&mut self.guide.held);
+        self.note_skipped(held);
+        self.guide.last_effect = self.guide_effects();
+        self.guide.dirty = true;
+    }
+
+    /// Says which commands did not run.
+    fn note_skipped(&mut self, held: impl IntoIterator<Item = Held>) {
+        let titles: Vec<_> = held
+            .into_iter()
+            .filter_map(|held| {
+                let entry = self.guide.catalog.command(&held.command.id)?;
+                Some(entry.title.clone())
+            })
+            .collect();
+        if !titles.is_empty() {
+            self.note_guide_fact(Fact {
+                done: false,
+                text: format!("Not done: {}", titles.join(", ")),
+                ..Fact::default()
+            });
+        }
+    }
+
+    /// The user's answer in the dialog. Returns whether the editor quits.
+    pub(in crate::editor) async fn answer_for_guide(
+        &mut self,
+        question: u64,
+        accepted: bool,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<bool> {
+        if self.guide.asking != Some(question) {
+            return Ok(false);
+        }
+        if !accepted {
+            self.decline_for_guide();
+            return Ok(false);
+        }
+        if self.question_is_outdated() {
+            self.guide.asking = None;
+            self.guide.away = None;
+            self.guide.outdated = true;
+            self.guide.dirty = true;
+            return Ok(false);
+        }
+        self.guide.asking = None;
+        self.guide.quit = false;
+        // The dialog is closed, and the layer has the keyboard again.
+        self.guide.away = None;
+        // What the assistant wrote was written before any of this happened.
+        self.guide.layer.exchange.answer.clear();
+        self.guide.layer.exchange.asks_first = false;
+        self.guide.approved = std::mem::take(&mut self.guide.held).into();
+        self.continue_guide(buffer, runtime).await?;
+        self.guide.dirty = true;
+        Ok(self.guide_quits())
+    }
+
+    /// Runs the next command that the user agreed to. One that did not work, such as a
+    /// failed save, keeps the others from running.
+    pub(super) async fn do_approved(
+        &mut self,
+        held: Held,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let Held {
+            command,
+            buffer: expected,
+        } = &held;
+        let why = self.why_not_now(command).filter(|_| !self.guide.broken);
+        if let Some(why) = why {
+            let title = self.guide.catalog.command(&command.id);
+            let title = title.map(|entry| entry.title.clone());
+            self.guide.broken = true;
+            self.note_guide_fact(not_done(title, why));
+            let rest = std::mem::take(&mut self.guide.approved);
+            self.note_skipped(rest);
+            self.guide.last_effect = self.guide_effects();
+            return Ok(());
+        }
+        if !self.guide.broken && self.buffer_in(command.window) != *expected {
+            self.guide.broken = true;
+            self.note_guide_fact(Fact {
+                done: false,
+                text: "That window shows something else now".into(),
+                ..Fact::default()
+            });
+        }
+        // Only now it shows which window that is, and that something runs there.
+        let surprise = command.window.is_none()
+            && [CLOSE, CLOSE_OTHERS].contains(&command.id.as_str())
+            && !self.busy_terminals_closed_by(command).is_empty();
+        if !self.guide.broken && (surprise || self.loses_something_new(command)) {
+            // A file can also get its changes while the steps before are running.
+            let mut held = held;
+            if surprise {
+                let window = self.window_manager.active_stable_window_id();
+                held.command.window = window.map(|id| id.0);
+                held.buffer = self.buffer_in(held.command.window);
+            }
+            self.guide.held = std::iter::once(held)
+                .chain(std::mem::take(&mut self.guide.approved))
+                .collect();
+            self.guide.outdated = true;
+            self.guide.layer.exchange.asks_first = true;
+            return Ok(());
+        }
+        if self.guide.broken {
+            let rest = std::mem::take(&mut self.guide.approved);
+            self.note_skipped(std::iter::once(held).chain(rest));
+        } else {
+            let entry = self.guide.catalog.command(&command.id);
+            let effect = entry.and_then(|entry| entry.effect);
+            self.guide.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
+            let before = self.unsaved(None);
+            let fact = self.run_guide_command(command, buffer, runtime).await?;
+            // The user agreed to this step, so they know what it changed. But not what
+            // someone else had changed in the same file before it.
+            let mut own = self.unsaved(None);
+            let known = &mut self.guide.said.1;
+            own.retain(|now| {
+                let old = before.iter().find(|old| old.0 == now.0);
+                old.is_none_or(|old| old != now && known.contains(old))
+            });
+            known.extend(own);
+            if self.guide.search.is_some() {
+                self.guide.approved.push_front(held);
+                return Ok(());
+            }
+            self.note_guide_fact(fact);
+            if self.guide.quit {
+                self.guide.approved.clear();
+            }
+        }
+        self.guide.last_effect = self.guide_effects();
+        Ok(())
+    }
+
+    /// Whether Enter in the open menu of commands runs one that Flare asks about.
+    pub(super) fn enter_would_need_consent(&mut self) -> bool {
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        // This only says what the key stands for.
+        let Some(KeyAction::Multiple(actions)) = self
+            .current_dialog
+            .as_mut()
+            .and_then(|menu| menu.handle_event(&enter))
+        else {
+            return false;
+        };
+        actions.iter().any(|action| {
+            if matches!(
+                action,
+                Action::CloseDialog | Action::RecordPickerHistory { .. }
+            ) {
+                return false;
+            }
+            let entry = self.guide.catalog.commands.iter();
+            let Some(entry) = entry.into_iter().find(|entry| entry.action == *action) else {
+                return true;
+            };
+            reach::asks_first(entry.effect)
+                || reach::parse(&entry.id).is_ok_and(|command| self.needs_consent(&command))
+        })
+    }
+
+    /// Running programs in the windows that a command would close.
+    fn busy_terminals_closed_by(&self, command: &Command) -> Vec<String> {
+        let target = command
+            .window
+            .map(WindowId)
+            .or_else(|| self.window_manager.active_stable_window_id());
+        let closes = |window: WindowId| match command.id.as_str() {
+            CLOSE => Some(window) == target,
+            CLOSE_OTHERS => Some(window) != target,
+            _ => false,
+        };
+        let shown = self.shown_buffers();
+        let stays = |buffer| {
+            shown
+                .iter()
+                .any(|(window, other)| *other == buffer && !closes(*window))
+        };
+        let mut ids: Vec<BufferId> = Vec::new();
+        for (window, buffer) in &shown {
+            if closes(*window) && !stays(*buffer) && !ids.contains(buffer) {
+                ids.push(*buffer);
+            }
+        }
+        ids.into_iter()
+            .filter_map(|id| self.busy_terminal_name(id))
+            .collect()
+    }
+
+    /// What depends on the moment: a window that closes with something the user could
+    /// miss, or a link to somewhere else.
+    pub(super) fn needs_consent(&self, command: &Command) -> bool {
+        (LINKS.contains(&command.id.as_str()) && self.link_can_leave(command) != Some(false))
+            || !self.busy_terminals_closed_by(command).is_empty()
+            || (command.id == CLOSE_OTHERS && self.panel_manager.any_visible())
+    }
+
+    /// Whether the link that a command would follow leads out of the editor. `None` if
+    /// that shows only once red has gone to its window and to Normal mode.
+    fn link_can_leave(&self, command: &Command) -> Option<bool> {
+        let here = self.window_manager.active_stable_window_id();
+        let named = command.window.map(WindowId);
+        let target = named.or_else(|| self.guide_file_windows(None).first().map(|(id, _)| *id));
+        (self.mode == Mode::Normal && target == here).then(|| self.link_leaves_editor())
+    }
+}
+
+/// The whole question: the most serious command first, then everything in order.
+fn question_text(asked: &[Asked]) -> String {
+    let full = |one: &Asked| {
+        let mut lines = vec![one.line.clone()];
+        lines.extend(one.notes.iter().cloned());
+        lines.join("\n")
+    };
+    if let [one] = asked {
+        return full(one);
+    }
+    let most = asked.iter().map(|one| one.weight).max();
+    let worst = asked.iter().find(|one| Some(one.weight) == most);
+    let mut text = worst.map(full).unwrap_or_default();
+    text.push_str("\n\nEverything, in this order:");
+    let mut number = 0;
+    for same in asked.chunk_by(|a, b| a == b) {
+        number += 1;
+        text.push_str(&format!("\n{number}. {}", same[0].line));
+        if same.len() > 1 {
+            text.push_str(&format!(" ({} times)", same.len()));
+        }
+        if Some(&same[0]) != worst {
+            for note in &same[0].notes {
+                text.push_str(&format!("\n   {note}"));
+            }
+        }
+    }
+    text
+}
+
+/// Whether a question about this command says which window or file it is for.
+fn names_its_window(entry: &CommandPaletteEntry) -> bool {
+    ["Window", "Buffer"].contains(&entry.category.as_str()) || acts_on_text(&entry.id, entry.effect)
+}

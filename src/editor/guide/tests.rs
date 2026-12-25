@@ -1,13 +1,31 @@
 //! The guide with a scripted assistant: no model, no network, real editor.
 
-use super::*;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind};
+use ropey::Rope;
+
+use super::{commands::FORMAT, keys::KEY_OR_WORD, places::line_after_changes};
 use crate::{
-    buffer::Buffer,
+    buffer::{Buffer, BufferId},
+    command_palette::{CommandPaletteEntry, Effect},
     config::Config,
-    editor::{EventRenderMode, PendingLspEdit, PendingLspFormatSave},
-    guide::voice::Speaker,
+    editor::{
+        agent_edit_decision::TYPING_PAUSE, render_buffer::RenderBuffer,
+        terminal_windows::default_shell, Action, Editor, EventRenderMode, FocusTarget, KeyAction,
+        Mode, PendingLspEdit, PendingLspFormatSave, PluginRequest,
+    },
+    guide::{
+        reach,
+        script::Target,
+        sight::{self, SeenWindow},
+        voice::{Heard, Say, Speaker, Voice},
+    },
     lsp::LspManager,
+    plugin::Runtime,
     theme::{Style, Theme},
+    ui::guide_light::{Tone, FLY},
+    window::{Direction, WindowId},
 };
 
 const WIDTH: usize = 100;
@@ -26,7 +44,8 @@ impl Harness {
     }
 
     fn with_config(change: impl FnOnce(&mut Config)) -> Self {
-        let mut config: Config = toml::from_str(include_str!("../../default_config.toml")).unwrap();
+        let mut config: Config =
+            toml::from_str(include_str!("../../../default_config.toml")).unwrap();
         config.lsp.servers.clear();
         config.clipboard.enabled = false;
         // Tests of the movement turn it on again.
@@ -1229,7 +1248,7 @@ impl Harness {
 /// Language servers that are set up but not there.
 fn with_missing_servers() -> Harness {
     Harness::with_config(|config| {
-        let shipped: Config = toml::from_str(include_str!("../../default_config.toml")).unwrap();
+        let shipped: Config = toml::from_str(include_str!("../../../default_config.toml")).unwrap();
         config.lsp.servers = shipped.lsp.servers;
         for server in config.lsp.servers.values_mut() {
             server.command = "/not/there/server".into();

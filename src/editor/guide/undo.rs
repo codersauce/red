@@ -1,0 +1,512 @@
+//! What a request changed, and how `u` takes all of it back at once.
+
+use std::collections::HashMap;
+
+use ropey::Rope;
+
+use super::places::{line_after_changes, Spot};
+use crate::{
+    buffer::BufferId,
+    editor::{
+        render_buffer::RenderBuffer, Action, Editor, EditorEventSnapshot, FocusTarget,
+        PluginSnapshots,
+    },
+    log,
+    plugin::Runtime,
+    ui::{guide::Fact, guide_light::Tone},
+    undo::HistoryDirection,
+    window::{WindowArrangement, WindowId},
+};
+
+/// How things were before a request changed them.
+pub(super) struct Checkpoint {
+    pub(super) turn: u64,
+    arrangement: WindowArrangement,
+    /// What each window showed. A closed one needs it to come back.
+    shown: Vec<(WindowId, BufferId)>,
+    /// The text of each of these windows and the line of its cursor.
+    texts: HashMap<WindowId, (Rope, usize)>,
+    /// Terminals and empty buffers that the request opened.
+    pub(super) opened: Vec<BufferId>,
+    /// Where the cursor was in windows that the request moved it in.
+    pub(super) jumped: Vec<Jumped>,
+    /// Commands that undo themselves when they run again.
+    pub(super) toggled: Vec<Toggled>,
+    edited: Vec<Edited>,
+    /// False until something changed that can be taken back.
+    pub(super) changed: bool,
+    /// The layout before the request, and as it left it. What it did not change is not
+    /// taken back, and what the user changed since is theirs.
+    was: Layout,
+    left: Layout,
+}
+
+pub(super) struct Toggled {
+    pub(super) window: WindowId,
+    pub(super) action: Action,
+    /// What it was switched to. If it is something else now, the user did that.
+    pub(super) left: Option<bool>,
+}
+
+/// What `u` takes back besides text and cursors.
+#[derive(Debug, Clone, PartialEq)]
+struct Layout {
+    splits: String,
+    zoomed: Option<FocusTarget>,
+    relative_line_numbers: Option<bool>,
+    focus: Option<FocusTarget>,
+    /// Without room for a split, a terminal takes the window of another one.
+    terminals: HashMap<WindowId, BufferId>,
+}
+
+/// A buffer whose text a request changed, as places in its undo history.
+struct Edited {
+    buffer: BufferId,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+/// A window in which a request moved the cursor.
+pub(super) struct Jumped {
+    pub(super) window: WindowId,
+    pub(super) from: Spot,
+    /// What it showed afterwards.
+    pub(super) landed: BufferId,
+}
+
+impl Editor {
+    /// `u` must not promise to take back something that lasts.
+    pub(super) fn settle_lasting(&mut self) {
+        if std::mem::take(&mut self.guide.lasting) {
+            self.guide.checkpoint = None;
+        }
+    }
+
+    /// Notes that a buffer's text changed since `before`, so that undo can go back.
+    pub(super) fn note_guide_edit(&mut self, id: BufferId, before: Option<String>) {
+        let Some(after) = self
+            .buffer_manager
+            .iter()
+            .find(|buffer| buffer.id() == id)
+            .map(latest_change)
+        else {
+            return;
+        };
+        let Some(checkpoint) = &mut self.guide.checkpoint else {
+            return;
+        };
+        if after == before {
+            return;
+        }
+        match checkpoint.edited.iter_mut().find(|edit| edit.buffer == id) {
+            Some(edit) if edit.after == before => edit.after = after,
+            // Someone else changed it in between. Then undo is not offered.
+            Some(_) => {}
+            None => checkpoint.edited.push(Edited {
+                buffer: id,
+                before,
+                after,
+            }),
+        }
+    }
+
+    /// Takes over a change that arrived after its command.
+    pub(super) fn note_guide_change(
+        &mut self,
+        window: WindowId,
+        buffer: BufferId,
+        text: Option<String>,
+    ) {
+        self.note_guide_edit(buffer, text);
+        let shows = self
+            .window_manager
+            .window(window)
+            .and_then(|window| self.buffer_manager.get(window.buffer_index))
+            .map(|buffer| buffer.id());
+        self.note_guide_windows();
+        if let Some(checkpoint) = &mut self.guide.checkpoint {
+            checkpoint.changed = true;
+            let jump = checkpoint
+                .jumped
+                .iter_mut()
+                .find(|jump| jump.window == window);
+            if let (Some(jump), Some(shows)) = (jump, shows) {
+                jump.landed = shows;
+            }
+        }
+    }
+
+    /// Takes a checkpoint before the first change of a request.
+    pub(super) fn remember_for_guide(&mut self) {
+        if self
+            .guide
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.turn == self.guide.turn)
+        {
+            return;
+        }
+        self.guide.checkpoint = Some(Checkpoint {
+            turn: self.guide.turn,
+            arrangement: self.window_manager.arrangement(),
+            shown: self.shown_buffers(),
+            texts: self.shown_texts(),
+            opened: Vec::new(),
+            jumped: Vec::new(),
+            toggled: Vec::new(),
+            edited: Vec::new(),
+            changed: false,
+            was: self.guide_layout(),
+            left: self.guide_layout(),
+        });
+    }
+
+    fn shown_texts(&self) -> HashMap<WindowId, (Rope, usize)> {
+        let files = self.guide_file_windows(None).into_iter();
+        files
+            .filter_map(|(id, index)| {
+                let line = self.window_manager.window(id)?.cursor_line();
+                let text = self.buffer_manager[index].contents_snapshot();
+                Some((id, (text, line)))
+            })
+            .collect()
+    }
+
+    /// Windows that came back show the place from before. The text can have changed
+    /// while they were closed.
+    fn correct_reopened_windows(&mut self, checkpoint: &Checkpoint, open: &[WindowId]) {
+        for (id, index) in self.guide_file_windows(None) {
+            let Some((before, line)) = checkpoint.texts.get(&id).filter(|_| !open.contains(&id))
+            else {
+                continue;
+            };
+            let file = &self.buffer_manager[index];
+            let line = line_after_changes(before, *line, &file.contents_snapshot());
+            let (pos, top) = (file.pos, file.vtop);
+            let at = self.window_manager.window_index(id);
+            let mut windows = self.window_manager.windows_mut();
+            let Some(window) = at.and_then(|at| windows.get_mut(at)) else {
+                continue;
+            };
+            if let Some(line) = line {
+                window.vtop = line.saturating_sub(window.cy);
+                window.cy = line - window.vtop;
+            } else {
+                // As for any file that a window shows again.
+                let vx = window.vx;
+                window.show_buffer(index, pos, top, vx);
+            }
+        }
+    }
+
+    /// Whether `u` would show this buffer again, so it has to stay.
+    pub(in crate::editor) fn guide_can_bring_back(&self, id: BufferId) -> bool {
+        self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
+            checkpoint.shown.iter().any(|(_, buffer)| *buffer == id) && self.guide_can_undo()
+        })
+    }
+
+    fn guide_layout(&self) -> Layout {
+        Layout {
+            splits: self.window_manager.shape(),
+            zoomed: self.zoomed_pane.clone(),
+            relative_line_numbers: self.config.relative_line_numbers,
+            focus: self.current_focus_target(),
+            terminals: self
+                .shown_buffers()
+                .into_iter()
+                .filter(|(_, buffer)| self.terminals.pane(*buffer).is_some())
+                .collect(),
+        }
+    }
+
+    pub(super) fn note_guide_windows(&mut self) {
+        let left = self.guide_layout();
+        if let Some(checkpoint) = &mut self.guide.checkpoint {
+            checkpoint.left = left;
+        }
+    }
+
+    /// Which way a display option is switched in a window.
+    pub(super) fn toggle_state(&self, window: WindowId, action: &Action) -> Option<bool> {
+        let window = self.window_manager.window(window)?;
+        match action {
+            Action::ToggleWrap => Some(window.wrap),
+            Action::ToggleMarkdownTables => window.markdown_tables,
+            Action::ToggleMarkdownConceal => window.markdown_conceal,
+            Action::ToggleMarkdownExtendedMarks => window.markdown_extended_marks,
+            Action::ToggleMarkdownMermaid => window.markdown_mermaid,
+            Action::ToggleMarkdownFrontmatter => window.markdown_frontmatter,
+            Action::ToggleMarkdownMath => window.markdown_math,
+            _ => None,
+        }
+    }
+
+    fn is_as_toggled(&self, toggled: &Toggled) -> bool {
+        self.toggle_state(toggled.window, &toggled.action) == toggled.left
+    }
+
+    pub(super) fn guide_can_undo(&self) -> bool {
+        self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
+            let (was, left) = (&checkpoint.was, &checkpoint.left);
+            (checkpoint.changed || checkpoint.toggled.iter().any(|one| self.is_as_toggled(one)))
+                    && !self.guide.lasting
+                    && self.guide.late.is_none()
+                    // If the user changed the splits again, going back would undo that too.
+                    && (was.splits == left.splits || left.splits == self.window_manager.shape())
+                    // Text that was changed again since belongs to the user.
+                    && checkpoint.edited.iter().all(|edit| {
+                        self.buffer_manager
+                            .iter()
+                            .find(|buffer| buffer.id() == edit.buffer)
+                            .is_some_and(|buffer| {
+                                latest_change(buffer) == edit.after
+                                    && !buffer.undo_history.is_transaction_active()
+                                    && buffer.undo_history.way_to(edit.before.as_deref()).is_some()
+                            })
+                    })
+        })
+    }
+
+    /// Focus, layout and undo change without an action, so plugins would miss them.
+    pub(super) async fn tell_plugins_of_guide(
+        &mut self,
+        before: EditorEventSnapshot,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        self.notify_editor_event_changes(before, runtime, "Guide", PluginSnapshots::CheckForChanges)
+            .await
+    }
+
+    /// Takes back everything the last request did.
+    pub(super) async fn undo_guide(
+        &mut self,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Fact> {
+        let before = self.event_snapshot();
+        let look = self.guide_look();
+        let restored = self.restore_for_guide(buffer, runtime).await;
+        let fact = restored.unwrap_or_else(|error| {
+            log!("guide: undo failed: {error:#}");
+            Fact {
+                done: false,
+                already: false,
+                text: format!("Could not take back everything: {error:#}"),
+                told: Some("Undo".into()),
+                key: None,
+            }
+        });
+        if fact.done {
+            self.light_up_changes(&look, None, Tone::Ash);
+        }
+        self.tell_plugins_of_guide(before, runtime).await?;
+        Ok(fact)
+    }
+
+    /// Goes back in the undo history of each buffer that the request edited, with red's
+    /// own undo, so that language servers and plugins follow.
+    async fn revert_guide_edits(
+        &mut self,
+        edits: Vec<Edited>,
+        jumped: &[Jumped],
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        for edit in edits {
+            let Some(index) = self
+                .buffer_manager
+                .iter()
+                .position(|file| file.id() == edit.buffer)
+            else {
+                continue;
+            };
+            // Undo moves the cursor of its window to the change. That window gets its
+            // place back later, or right here if the request never moved it.
+            let moved = |window: &&crate::window::Window| {
+                let known = jumped.iter().any(|jump| jump.window == window.id);
+                window.buffer_index == index && known
+            };
+            let windows = self.window_manager.windows();
+            let window = windows.iter().position(moved);
+            let other = windows
+                .iter()
+                .position(|window| window.buffer_index == index);
+            let borrowed = window.is_none();
+            let window = window.or(other);
+            self.panel_manager.focus_editor();
+            if let Some(window) = window {
+                self.set_active_window(window);
+            }
+            let place = borrowed.then(|| self.guide_spot());
+            let hidden = window.is_none().then(|| {
+                (
+                    self.buffer_manager.active_index(),
+                    self.active_buffer_view(),
+                )
+            });
+            if hidden.is_some() {
+                self.set_current_buffer(buffer, index).await?;
+            }
+            let way = self
+                .current_buffer()
+                .undo_history
+                .way_to(edit.before.as_deref());
+            if let Some((direction, steps)) = way {
+                let action = match direction {
+                    HistoryDirection::Undo => Action::Undo,
+                    HistoryDirection::Redo => Action::Redo,
+                };
+                for _ in 0..steps {
+                    self.execute_with_tracking(&action, buffer, runtime, false)
+                        .await?;
+                }
+            }
+            if let (Some(_), Some(place)) = (window, place) {
+                self.return_to_guide_spot(place);
+            }
+            if let Some((index, view)) = hidden {
+                self.set_current_buffer(buffer, index).await?;
+                self.restore_active_view(view);
+            }
+        }
+        Ok(())
+    }
+
+    async fn restore_for_guide(
+        &mut self,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Fact> {
+        let can_undo = self.guide_can_undo();
+        let Some(mut checkpoint) = self.guide.checkpoint.take().filter(|_| can_undo) else {
+            return Ok(Fact {
+                done: false,
+                text: "There is nothing of mine to undo".into(),
+                ..Fact::default()
+            });
+        };
+        self.close_guide_menu();
+        let now = self.guide_layout();
+        for toggled in checkpoint.toggled.iter().rev() {
+            if !self.is_as_toggled(toggled) {
+                continue;
+            }
+            if let Some(index) = self.window_manager.window_index(toggled.window) {
+                self.set_active_window(index);
+                self.execute_with_tracking(&toggled.action, buffer, runtime, false)
+                    .await?;
+            }
+        }
+        let edited = std::mem::take(&mut checkpoint.edited);
+        self.revert_guide_edits(edited, &checkpoint.jumped, buffer, runtime)
+            .await?;
+        for jump in std::mem::take(&mut checkpoint.jumped) {
+            if let Some(index) = self.window_manager.window_index(jump.window) {
+                self.panel_manager.focus_editor();
+                self.set_active_window(index);
+                // If the user opened another file there since, leave that alone.
+                if [jump.from.view.id, jump.landed].contains(&self.current_buffer().id()) {
+                    // An ordinary switch first, so that plugins and the language
+                    // server hear about it.
+                    let index = self
+                        .buffer_manager
+                        .iter()
+                        .position(|file| file.id() == jump.from.view.id);
+                    if let Some(index) = index {
+                        if index != self.buffer_manager.active_index() {
+                            self.set_current_buffer(buffer, index).await?;
+                        }
+                    }
+                    self.return_to_guide_spot(jump.from);
+                }
+            }
+        }
+        let closed: HashMap<WindowId, usize> = checkpoint
+            .shown
+            .iter()
+            .filter_map(|(window, buffer)| Some((*window, self.preview_buffer_index(*buffer)?)))
+            .collect();
+        let (was, left) = (&checkpoint.was, &checkpoint.left);
+        for (window, terminal) in &was.terminals {
+            let shows = now.terminals.get(window);
+            let replaced = shows != Some(terminal) && shows == left.terminals.get(window);
+            let at = self.window_manager.window_index(*window);
+            let index = self.preview_buffer_index(*terminal);
+            if let (true, Some(at), Some(index)) = (replaced, at, index) {
+                self.show_in_window(at, index, /*behind*/ false);
+            }
+        }
+        if was.splits != left.splits {
+            let open: Vec<_> = self.shown_buffers().into_iter().map(|one| one.0).collect();
+            self.update_window_layout(|windows| {
+                windows.restore_arrangement(&checkpoint.arrangement, &closed)
+            });
+            self.correct_reopened_windows(&checkpoint, &open);
+        }
+        // Terminals and empty buffers that the request opened go too, unless something
+        // runs in them.
+        let opened: Vec<BufferId> = self
+            .buffer_manager
+            .iter()
+            .filter(|buffer| checkpoint.opened.contains(&buffer.id()))
+            // Neither what the agent took over nor what the user wrote into since.
+            .filter(|buffer| {
+                let pane = self.terminals.pane(buffer.id());
+                pane.is_none_or(|pane| pane.agent.is_none()) && !buffer.is_dirty()
+            })
+            .map(|buffer| buffer.id())
+            .collect();
+        let mut kept = false;
+        for id in opened {
+            let shown = self.window_manager.windows().iter().any(|window| {
+                self.buffer_manager
+                    .get(window.buffer_index)
+                    .is_some_and(|buffer| buffer.id() == id)
+            });
+            if shown || self.terminal_is_busy(id) {
+                kept = true;
+            } else {
+                self.terminals.end(id);
+                self.drop_hidden_buffer(id);
+            }
+        }
+        // Of the rest, only what the request changed and the user has not touched since.
+        let focus = if now.focus == left.focus {
+            &was.focus
+        } else {
+            &now.focus
+        };
+        if let Some(focus) = focus {
+            self.focus_target(focus);
+        }
+        let zoomed = if now.zoomed == left.zoomed {
+            &was.zoomed
+        } else {
+            &now.zoomed
+        };
+        self.clear_pane_zoom();
+        self.zoomed_pane = zoomed.clone();
+        if now.relative_line_numbers == left.relative_line_numbers {
+            self.config.relative_line_numbers = was.relative_line_numbers;
+        }
+        self.layout_cache.borrow_mut().clear();
+        self.force_full_redraw = true;
+        self.render(buffer)?;
+        Ok(Fact {
+            done: true,
+            text: if kept {
+                "Back as before. The busy terminal keeps running".into()
+            } else {
+                "Back as before".into()
+            },
+            ..Fact::default()
+        })
+    }
+}
+
+/// The newest change in a buffer's undo history. `None` is the text as it was opened.
+pub(super) fn latest_change(buffer: &crate::buffer::Buffer) -> Option<String> {
+    let latest = buffer.undo_history.latest_transaction()?;
+    Some(latest.id.clone())
+}

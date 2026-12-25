@@ -3,12 +3,26 @@
 //! Compares the editor before and after a step, remembers which places changed, and
 //! paints them on the next frames. Steps never wait for any of this.
 
-use std::{ops::Range, time::Duration};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 use ropey::Rope;
 
-use super::*;
-use crate::ui::guide_light::{self, Glow, Layer, Light, Lit, Mood, Tone, FLY};
+use super::{undo::latest_change, FRAME};
+use crate::{
+    buffer::BufferId,
+    editor::{render_buffer::RenderBuffer, Editor, FocusTarget},
+    guide::sight::SeenWindow,
+    ui::{
+        guide::Phase,
+        guide_arrows::Arrow,
+        guide_light::{self, Glow, Layer, Light, Lit, Mood, Tone, FLY},
+        ScreenRect,
+    },
+    window::WindowId,
+};
 
 /// Two things that change together light up one after the other.
 const APART: Duration = Duration::from_millis(130);
