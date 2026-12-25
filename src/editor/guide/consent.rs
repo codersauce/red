@@ -5,17 +5,17 @@ use std::collections::VecDeque;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
-use super::{commands::acts_on_text, keys::Away, requests::not_done, CLOSE, CLOSE_OTHERS};
+use super::{commands::acts_on_text, keys::Away, refused, CLOSE, CLOSE_OTHERS};
 use crate::{
     buffer::BufferId,
     command_palette::{CommandPaletteEntry, Effect},
     editor::{render_buffer::RenderBuffer, Action, Editor, KeyAction, Mode},
     guide::{
-        reach::{self, Command, Takes, FOCUS},
+        reach::{self, Command, Takes, FOCUS, GO_TO},
         NAME,
     },
     plugin::Runtime,
-    ui::{guide::Fact, Confirmation, ConfirmationChoice},
+    ui::{Confirmation, ConfirmationChoice},
     window::{Direction, WindowId},
 };
 
@@ -199,8 +199,8 @@ impl Editor {
             .iter()
             .map(|held| self.what_it_asks(&held.command))
             .collect();
-        self.guide.consent.said = (question_text(&asked), self.unsaved(None));
         let mut text = question_text(&asked);
+        self.guide.consent.said = (text.clone(), self.unsaved(None));
         if std::mem::take(&mut self.guide.consent.outdated) {
             text = format!("This has changed since you were asked.\n\n{text}");
         }
@@ -254,35 +254,18 @@ impl Editor {
                 weight: Weight::Harmless,
             };
         };
-        let named = names_its_window(entry);
-        let unit = match reach::takes(&command.id) {
-            Takes::Cells => "cell",
-            _ => "line",
-        };
-        let amount = match command.cells {
-            Some(1) => Some(format!("1 {unit}")),
-            Some(count) => Some(format!("{count} {unit}s")),
-            None => command.whole.then(|| "all of its lines".to_string()),
-        };
-        let there = command.window.is_none() && acts_on_text(&command.id, entry.effect);
-        let name = name.filter(|_| named);
-        let name = name.or(there.then(|| "in the file that it goes to".to_string()));
-        let closes = command.window.is_none() && command.id == CLOSE;
-        let name = name.or(closes.then(|| "the one that it goes to".to_string()));
-        let details: Vec<_> = name.into_iter().chain(amount).collect();
-        let line = if details.is_empty() {
-            entry.title.clone()
-        } else {
-            format!("{}: {}", entry.title, details.join(", "))
-        };
+        let (weight, notes) = self.risks_of(command, entry);
+        Asked {
+            title: entry.title.clone(),
+            line: line_about(command, entry, name),
+            notes,
+            weight,
+        }
+    }
 
+    /// What the user should know before they agree, and how serious it is.
+    fn risks_of(&self, command: &Command, entry: &CommandPaletteEntry) -> (Weight, Vec<String>) {
         let mut notes = Vec::new();
-        let mut weight = match entry.effect {
-            Some(Effect::Discards) => Weight::Discards,
-            Some(Effect::Lasts) => Weight::Lasts,
-            Some(_) => Weight::Harmless,
-            None => Weight::Unknown,
-        };
         let running = self.busy_terminals_closed_by(command);
         if !running.is_empty() {
             let back = self.guide.catalog.way("terminal.toggle");
@@ -301,25 +284,27 @@ impl Editor {
                 _ => "This link may open outside of red.".into(),
             });
         }
-        if weight == Weight::Discards {
-            let lost: Vec<_> = self.lost_by(command).into_iter().map(|one| one.2).collect();
-            if !lost.is_empty() {
-                weight = Weight::Loses;
-                notes.push(format!("Unsaved changes are lost: {}", lost.join(", ")));
+        let weight = match entry.effect {
+            Some(Effect::Discards) => {
+                let lost: Vec<_> = self.lost_by(command).into_iter().map(|one| one.2).collect();
+                if lost.is_empty() {
+                    Weight::Discards
+                } else {
+                    notes.push(format!("Unsaved changes are lost: {}", lost.join(", ")));
+                    Weight::Loses
+                }
             }
-        }
-        if weight == Weight::Unknown {
-            notes.push(format!(
-                "{} This comes from a plugin, so u may not take it back.",
-                entry.description
-            ));
-        }
-        Asked {
-            title: entry.title.clone(),
-            line,
-            notes,
-            weight,
-        }
+            Some(Effect::Lasts) => Weight::Lasts,
+            Some(_) => Weight::Harmless,
+            None => {
+                notes.push(format!(
+                    "{} This comes from a plugin, so u may not take it back.",
+                    entry.description
+                ));
+                Weight::Unknown
+            }
+        };
+        (weight, notes)
     }
 
     /// Buffers with changes that are not on disk.
@@ -388,11 +373,7 @@ impl Editor {
             })
             .collect();
         if !titles.is_empty() {
-            self.note_guide_fact(Fact {
-                done: false,
-                text: format!("Not done: {}", titles.join(", ")),
-                ..Fact::default()
-            });
+            self.note_guide_fact(refused(format!("Not done: {}", titles.join(", "))));
         }
     }
 
@@ -439,78 +420,94 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let Held {
-            command,
-            buffer: expected,
-        } = &held;
-        let why = self
-            .why_not_now(command)
-            .filter(|_| !self.guide.request.so_far.broken);
-        if let Some(why) = why {
-            let title = self.guide.catalog.command(&command.id);
-            let title = title.map(|entry| entry.title.clone());
-            self.guide.request.so_far.broken = true;
-            self.note_guide_fact(not_done(title, why));
-            let rest = std::mem::take(&mut self.guide.consent.approved);
-            self.note_skipped(rest);
-            self.note_effects();
-            return Ok(());
+        let command = &held.command;
+        if !self.guide.request.so_far.broken {
+            if let Some(why) = self.why_not_now(command) {
+                self.guide.request.so_far.broken = true;
+                self.note_guide_fact(self.not_done(command, why));
+                self.skip_approved(None);
+                return Ok(());
+            }
+            if self.buffer_in(command.window) != held.buffer {
+                self.guide.request.so_far.broken = true;
+                self.note_guide_fact(refused("That window shows something else now"));
+            }
         }
-        if !self.guide.request.so_far.broken && self.buffer_in(command.window) != *expected {
-            self.guide.request.so_far.broken = true;
-            self.note_guide_fact(Fact {
-                done: false,
-                text: "That window shows something else now".into(),
-                ..Fact::default()
-            });
+        if self.guide.request.so_far.broken {
+            self.skip_approved(Some(held));
+            return Ok(());
         }
         // Only now it shows which window that is, and that something runs there.
         let surprise = command.window.is_none()
             && [CLOSE, CLOSE_OTHERS].contains(&command.id.as_str())
             && !self.busy_terminals_closed_by(command).is_empty();
-        if !self.guide.request.so_far.broken && (surprise || self.loses_something_new(command)) {
-            // A file can also get its changes while the steps before are running.
-            let mut held = held;
-            if surprise {
-                let window = self.window_manager.active_stable_window_id();
-                held.command.window = window.map(|id| id.0);
-                held.buffer = self.buffer_in(held.command.window);
-            }
-            self.guide.consent.held = std::iter::once(held)
-                .chain(std::mem::take(&mut self.guide.consent.approved))
-                .collect();
-            self.guide.consent.outdated = true;
-            self.guide.layer.exchange.asks_first = true;
+        // A file can also get its changes while the steps before are running.
+        if surprise || self.loses_something_new(command) {
+            self.ask_again(held, surprise);
             return Ok(());
         }
-        if self.guide.request.so_far.broken {
-            let rest = std::mem::take(&mut self.guide.consent.approved);
-            self.note_skipped(std::iter::once(held).chain(rest));
-        } else {
-            let effect = self.guide.catalog.effect(&command.id);
-            self.guide.undo.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
-            let before = self.unsaved(None);
-            let fact = self.run_guide_command(command, buffer, runtime).await?;
-            // The user agreed to this step, so they know what it changed. But not what
-            // someone else had changed in the same file before it.
-            let mut own = self.unsaved(None);
-            let known = &mut self.guide.consent.said.1;
-            own.retain(|now| {
-                let old = before.iter().find(|old| old.0 == now.0);
-                old.is_none_or(|old| old != now && known.contains(old))
-            });
-            known.extend(own);
-            if self.guide.search.is_some() {
-                self.guide.consent.approved.push_front(held);
-                return Ok(());
-            }
-            self.note_guide_fact(fact);
-            if self.guide.quit {
-                self.guide.consent.approved.clear();
-            }
+        self.run_approved(held, buffer, runtime).await
+    }
+
+    /// Something went wrong, so the rest of what the user agreed to does not run.
+    fn skip_approved(&mut self, first: Option<Held>) {
+        let rest = std::mem::take(&mut self.guide.consent.approved);
+        self.note_skipped(first.into_iter().chain(rest));
+        self.note_effects();
+    }
+
+    /// The question did not say everything about this step, so it comes again, with all
+    /// steps that are left.
+    fn ask_again(&mut self, mut held: Held, names_window: bool) {
+        if names_window {
+            let window = self.window_manager.active_stable_window_id();
+            held.command.window = window.map(|id| id.0);
+            held.buffer = self.buffer_in(held.command.window);
+        }
+        self.guide.consent.held = std::iter::once(held)
+            .chain(std::mem::take(&mut self.guide.consent.approved))
+            .collect();
+        self.guide.consent.outdated = true;
+        self.guide.layer.exchange.asks_first = true;
+    }
+
+    async fn run_approved(
+        &mut self,
+        held: Held,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let command = &held.command;
+        let effect = self.guide.catalog.effect(&command.id);
+        self.guide.undo.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
+        let before = self.unsaved(None);
+        let fact = self.run_guide_command(command, buffer, runtime).await?;
+        // The user agreed to this step, so they know what it changed. But not what
+        // someone else had changed in the same file before it.
+        let mut own = self.unsaved(None);
+        let known = &mut self.guide.consent.said.1;
+        own.retain(|now| {
+            let old = before.iter().find(|old| old.0 == now.0);
+            old.is_none_or(|old| old != now && known.contains(old))
+        });
+        known.extend(own);
+        if self.guide.search.is_some() {
+            self.guide.consent.approved.push_front(held);
+            return Ok(());
+        }
+        self.note_guide_fact(fact);
+        if self.guide.quit {
+            self.guide.consent.approved.clear();
         }
         self.note_effects();
         Ok(())
+    }
+
+    /// Whether a step needs the user's word.
+    pub(super) fn has_to_ask(&self, command: &Command) -> bool {
+        let own = [FOCUS, GO_TO].contains(&command.id.as_str());
+        let effect = self.guide.catalog.effect(&command.id);
+        !own && (reach::asks_first(effect) || self.needs_consent(command))
     }
 
     /// Whether Enter in the open menu of commands runs one that Flare asks about.
@@ -570,7 +567,7 @@ impl Editor {
 
     /// What depends on the moment: a window that closes with something the user could
     /// miss, or a link to somewhere else.
-    pub(super) fn needs_consent(&self, command: &Command) -> bool {
+    fn needs_consent(&self, command: &Command) -> bool {
         (LINKS.contains(&command.id.as_str()) && self.link_can_leave(command) != Some(false))
             || !self.busy_terminals_closed_by(command).is_empty()
             || (command.id == CLOSE_OTHERS && self.panel_manager.any_visible())
@@ -614,6 +611,36 @@ fn question_text(asked: &[Asked]) -> String {
         }
     }
     text
+}
+
+/// A command as the question lists it, with where it acts and on how much.
+fn line_about(command: &Command, entry: &CommandPaletteEntry, window: Option<String>) -> String {
+    let place = if let Some(name) = window.filter(|_| names_its_window(entry)) {
+        Some(name)
+    } else if command.window.is_some() {
+        None
+    } else if acts_on_text(&command.id, entry.effect) {
+        Some("in the file that it goes to".into())
+    } else if command.id == CLOSE {
+        Some("the one that it goes to".into())
+    } else {
+        None
+    };
+    let unit = match reach::takes(&command.id) {
+        Takes::Cells => "cell",
+        _ => "line",
+    };
+    let amount = match command.cells {
+        Some(1) => Some(format!("1 {unit}")),
+        Some(count) => Some(format!("{count} {unit}s")),
+        None => command.whole.then(|| "all of its lines".to_string()),
+    };
+    let details: Vec<_> = place.into_iter().chain(amount).collect();
+    if details.is_empty() {
+        entry.title.clone()
+    } else {
+        format!("{}: {}", entry.title, details.join(", "))
+    }
 }
 
 /// Whether a question about this command says which window or file it is for.
