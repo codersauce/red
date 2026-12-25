@@ -16,8 +16,13 @@ use super::{
     undo::latest_change,
 };
 use crate::{
-    buffer::BufferId, command_palette::Effect, editor::Editor, guide::reach::Command,
-    ui::guide_light::Tone, window::WindowId,
+    buffer::BufferId,
+    command_palette::Effect,
+    editor::Editor,
+    explore::{files_defining, repo_root},
+    guide::reach::Command,
+    ui::guide_light::Tone,
+    window::WindowId,
 };
 
 /// How long a language server may take to answer, or a menu to open.
@@ -27,16 +32,22 @@ pub(super) const SEARCH: Duration = Duration::from_secs(10);
 
 /// A look through the project for a definition, outside of the editor's loop.
 pub(super) struct Search {
-    pub(super) place: String,
-    pub(super) until: Instant,
+    place: String,
+    until: Instant,
     /// Ends it early.
-    pub(super) stop: Arc<AtomicBool>,
-    pub(super) task: tokio::task::JoinHandle<FoundFiles>,
-    pub(super) found: Option<FoundFiles>,
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<FoundFiles>,
+    found: Option<FoundFiles>,
 }
 
-/// The project's root, and the files in it that have the definition.
-type FoundFiles = (PathBuf, Vec<PathBuf>);
+/// The files of a project that have a definition.
+#[derive(Default)]
+pub(super) struct FoundFiles {
+    pub(super) root: PathBuf,
+    pub(super) paths: Vec<PathBuf>,
+    /// The time was over before it had seen everything.
+    pub(super) cut_short: bool,
+}
 
 impl Drop for Search {
     fn drop(&mut self) {
@@ -63,6 +74,49 @@ pub(super) struct Late {
 }
 
 impl Editor {
+    /// What a search through the project found for a place. If there was none yet, it
+    /// starts now, near a file.
+    pub(super) fn search_project(
+        &mut self,
+        place: &str,
+        name: &str,
+        near: usize,
+    ) -> anyhow::Result<Option<FoundFiles>> {
+        let near = self.buffer_manager.get(near);
+        let near = near.and_then(|file| std::path::absolute(file.path()?).ok());
+        let here = std::env::current_dir()?;
+        let near = near.unwrap_or_else(|| here.join("-"));
+        let search = self.guide.search.take();
+        if let Some(mut search) = search.filter(|search| search.place == place) {
+            if let Some(found) = search.found.take() {
+                return Ok(Some(FoundFiles {
+                    cut_short: search.stop.load(Ordering::Relaxed),
+                    ..found
+                }));
+            }
+        }
+        let registry = self.highlighter.registry().as_ref().clone();
+        let wanted = name.to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let root = near.parent().and_then(repo_root).unwrap_or(here);
+            FoundFiles {
+                paths: files_defining(&root, &near, &registry, &wanted, &stopped),
+                root,
+                cut_short: false,
+            }
+        });
+        self.guide.search = Some(Search {
+            place: place.to_string(),
+            until: Instant::now() + SEARCH,
+            stop,
+            task,
+            found: None,
+        });
+        Ok(None)
+    }
+
     /// Waits for a search. Returns whether it is still going on.
     pub(super) async fn look_for_search_result(&mut self) -> bool {
         let Some(search) = self.guide.search.as_mut().filter(|s| s.found.is_none()) else {

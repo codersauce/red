@@ -5,25 +5,24 @@
 
 use std::{
     collections::HashMap,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Instant,
+    path::{Path, PathBuf},
 };
 
 use ropey::Rope;
 
 use super::{
-    late::{Late, Search, SEARCH},
+    done,
+    late::{Late, SEARCH},
     refused,
 };
 use crate::{
     buffer::BufferId,
     editor::{render_buffer::RenderBuffer, Action, ActiveBufferView, Editor, FocusTarget},
+    explore::NamedDefinition,
     guide::reach::{Command, GO_TO},
     plugin::Runtime,
     ui::guide::Fact,
+    utils::same_file_path,
     window::WindowId,
 };
 
@@ -157,7 +156,7 @@ impl Editor {
             .filter(|_| line == self.buffer_line())
     }
 
-    fn remember_definition(&mut self, found: &crate::explore::NamedDefinition) {
+    fn remember_definition(&mut self, found: &NamedDefinition) {
         let file = self.current_buffer();
         self.guide.places.definition = Some(Definition {
             file: file.id(),
@@ -184,32 +183,15 @@ impl Editor {
             None => (place.as_str(), None),
         };
         let name = name.trim_matches(['`', '"', '(', ')', ' ']);
-        let line = name.trim_start_matches("line ").parse::<usize>().ok();
         let files = self.guide_file_windows(command.window);
-        let Some((first, first_index)) = files.first().copied() else {
+        let Some((window, shown)) = files.first().copied() else {
             return Ok(Fact {
-                done: false,
-                already: false,
-                text: "No file is open in a window".into(),
-                told: None,
                 key: self.guide.catalog.way("file.picker"),
+                ..refused("No file is open in a window")
             });
         };
-
-        if let Some(line) = line {
-            self.guide_land(first, None, line.max(1), 0, buffer, runtime)
-                .await?;
-            let (at, file) = (self.buffer_line() + 1, self.guide_window_name(first));
-            if at != line.max(1) {
-                return Ok(refused(&format!(
-                    "{file} has no line {line}. Its last one is {at}"
-                )));
-            }
-            return Ok(Fact {
-                done: true,
-                text: format!("Line {at} of {file}"),
-                ..Fact::default()
-            });
+        if let Ok(line) = name.trim_start_matches("line ").parse::<usize>() {
+            return self.go_to_line(window, line, buffer, runtime).await;
         }
 
         let mut similar = Vec::new();
@@ -228,46 +210,55 @@ impl Editor {
             }
         }
 
-        let from = self
-            .buffer_manager
-            .get(first_index)
-            .and_then(|buffer| buffer.path())
-            .map(std::path::PathBuf::from)
-            .and_then(|path| std::path::absolute(path).ok());
-        let here = std::env::current_dir()?;
-        let from = from.unwrap_or_else(|| here.join("-"));
-        let search = self.guide.search.take().filter(|s| s.place == place);
-        let cut_short = search
-            .as_ref()
-            .is_some_and(|search| search.stop.load(Ordering::Relaxed));
-        let Some((root, mut paths)) = search.and_then(|mut search| search.found.take()) else {
-            let registry = self.highlighter.registry().as_ref().clone();
-            let wanted = name.to_string();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stopped = stop.clone();
-            let task = tokio::task::spawn_blocking(move || {
-                let root = from
-                    .parent()
-                    .and_then(crate::explore::repo_root)
-                    .unwrap_or(here);
-                let paths =
-                    crate::explore::files_defining(&root, &from, &registry, &wanted, &stopped);
-                (root, paths)
-            });
-            self.guide.search = Some(Search {
-                place,
-                until: Instant::now() + SEARCH,
-                stop,
-                task,
-                found: None,
-            });
+        let Some(found) = self.search_project(&place, name, shown)? else {
             // Nobody sees this. The command runs again when the search is over.
             return Ok(Fact::default());
         };
-        // Open files come first and decide themselves: they can have changes that are not
-        // on disk, and no window has to show them.
+        let mut paths = self.files_that_define(name, found.paths);
+        if let Some(only_in) = only_in {
+            paths.retain(|path| path.ends_with(only_in));
+        }
+        if !paths.is_empty() {
+            return self
+                .open_definition(window, name, &paths, &found.root, buffer, runtime)
+                .await;
+        }
+        // Names that only contain the word. Going to one of them would answer a question
+        // that nobody asked.
+        similar.dedup();
+        for (window, name) in similar.into_iter().take(3) {
+            self.offer_guide_place(Some(window), name.clone(), format!("Go to {name}"));
+        }
+        Ok(refused(if found.cut_short {
+            format!("No “{name}” found within {} seconds", SEARCH.as_secs())
+        } else {
+            format!("No “{name}” in this project")
+        }))
+    }
+
+    async fn go_to_line(
+        &mut self,
+        window: WindowId,
+        line: usize,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Fact> {
+        self.guide_land(window, None, line.max(1), 0, buffer, runtime)
+            .await?;
+        let (at, file) = (self.buffer_line() + 1, self.guide_window_name(window));
+        Ok(if at == line.max(1) {
+            done(format!("Line {at} of {file}"))
+        } else {
+            refused(format!("{file} has no line {line}. Its last one is {at}"))
+        })
+    }
+
+    /// The files that have a definition, from those that a search found on disk. Open
+    /// files come first and decide themselves: they can have changes that are not on
+    /// disk, and no window has to show them.
+    fn files_that_define(&self, name: &str, mut on_disk: Vec<PathBuf>) -> Vec<PathBuf> {
         let files = self.buffer_manager.iter().enumerate();
-        let (open, mut defining): (Vec<_>, Vec<_>) = files
+        let (open, defining): (Vec<_>, Vec<_>) = files
             .filter(|(_, file)| !file.terminal && file.directory.is_none())
             .filter_map(|(index, file)| {
                 let path = std::path::absolute(file.file.as_deref()?).ok()?;
@@ -277,89 +268,57 @@ impl Editor {
                 Some((path.clone(), defines.then_some(path)))
             })
             .unzip();
-        paths.retain(|path| {
-            !open
-                .iter()
-                .any(|open| crate::utils::same_file_path(open, path))
-        });
-        defining.extend(paths.into_iter().map(Some));
-        paths = defining.into_iter().flatten().collect();
-        if let Some(only_in) = only_in {
-            paths.retain(|path| path.ends_with(only_in));
-        }
-        let local = |path: &std::path::Path| {
-            let path = path.strip_prefix(&root).unwrap_or(path);
+        on_disk.retain(|path| !open.iter().any(|open| same_file_path(open, path)));
+        defining.into_iter().flatten().chain(on_disk).collect()
+    }
+
+    /// Opens the first of the files that have a definition, and offers the others.
+    async fn open_definition(
+        &mut self,
+        window: WindowId,
+        name: &str,
+        paths: &[PathBuf],
+        root: &Path,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Fact> {
+        let local = |path: &Path| {
+            let path = path.strip_prefix(root).unwrap_or(path);
             path.to_string_lossy().into_owned()
         };
-        let name_of = |path: &std::path::Path| {
-            let name = path.file_name().unwrap_or_default();
-            name.to_string_lossy().into_owned()
-        };
-        let Some(path) = paths.first() else {
-            // Names that only contain the word. Going to one of them would answer a
-            // question that nobody asked.
-            similar.dedup();
-            for (window, name) in similar.into_iter().take(3) {
-                self.offer_guide_place(Some(window), name.clone(), format!("Go to {name}"));
-            }
-            return Ok(Fact {
-                done: false,
-                text: if cut_short {
-                    format!("No “{name}” found within {} seconds", SEARCH.as_secs())
-                } else {
-                    format!("No “{name}” in this project")
-                },
-                ..Fact::default()
-            });
-        };
-        self.guide_land(first, Some(path), 1, 0, buffer, runtime)
+        let path = &paths[0];
+        let (shown, file) = (local(path), path.file_name().unwrap_or_default());
+        let file = file.to_string_lossy();
+        self.guide_land(window, Some(path), 1, 0, buffer, runtime)
             .await?;
         let Some(found) = self.exact_definition(self.buffer_manager.active_index(), name) else {
             // The file changed since the search.
             return Ok(Fact {
-                done: false,
-                already: false,
-                text: format!("No “{name}” in {} any more", local(path)),
-                told: Some(format!("No “{name}” in {} any more", name_of(path))),
-                key: None,
+                told: Some(format!("No “{name}” in {file} any more")),
+                ..refused(format!("No “{name}” in {shown} any more"))
             });
         };
         let line = found.line + 1;
-        self.guide_land(first, None, line, found.column, buffer, runtime)
+        self.guide_land(window, None, line, found.column, buffer, runtime)
             .await?;
         self.remember_definition(&found);
         for other in paths.iter().skip(1).take(3) {
-            let other = local(other);
-            self.offer_guide_place(
-                None,
-                format!("{name} in {other}"),
-                format!("{name} in {other}"),
-            );
+            let place = format!("{name} in {}", local(other));
+            self.offer_guide_place(None, place.clone(), place);
         }
         Ok(Fact {
-            done: true,
-            already: false,
-            text: format!("Opened {}, line {line}", local(path)),
-            told: Some(format!("Opened {}, line {line}", name_of(path))),
-            key: None,
+            told: Some(format!("Opened {file}, line {line}")),
+            ..done(format!("Opened {shown}, line {line}"))
         })
     }
 
     /// Never a name that is only similar.
-    fn exact_definition(
-        &self,
-        index: usize,
-        name: &str,
-    ) -> Option<crate::explore::NamedDefinition> {
+    fn exact_definition(&self, index: usize, name: &str) -> Option<NamedDefinition> {
         let found = self.definitions_in_buffer(index, name);
         found.into_iter().next().filter(|one| one.exact)
     }
 
-    fn definitions_in_buffer(
-        &self,
-        index: usize,
-        name: &str,
-    ) -> Vec<crate::explore::NamedDefinition> {
+    fn definitions_in_buffer(&self, index: usize, name: &str) -> Vec<NamedDefinition> {
         let file = &self.buffer_manager[index];
         self.buffer_language_id(file)
             .or_else(|| file.file_type())
@@ -379,7 +338,7 @@ impl Editor {
     async fn guide_land(
         &mut self,
         window: WindowId,
-        path: Option<&std::path::Path>,
+        path: Option<&Path>,
         line: usize,
         column: usize,
         buffer: &mut RenderBuffer,
@@ -446,11 +405,7 @@ impl Editor {
             1 => String::new(),
             count => format!(" (first of {count})"),
         };
-        Fact {
-            done: true,
-            text: format!("{name}, line {at} of {file}{more}"),
-            ..Fact::default()
-        }
+        done(format!("{name}, line {at} of {file}{more}"))
     }
 
     fn offer_guide_place(&mut self, window: Option<WindowId>, topic: String, label: String) {
