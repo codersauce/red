@@ -4719,6 +4719,10 @@ pub(crate) mod tests {
     use super::*;
     use crate::{color::Color, plugin::host::PluginRequest};
 
+    /// Time for Git to answer. Each wait ends as soon as it has, so only a test that hangs
+    /// takes this long. Starting Git can take seconds on a busy machine.
+    const GIT_WAIT: Duration = Duration::from_secs(60);
+
     pub(super) fn drain_requests() {
         while ACTION_DISPATCHER.try_recv_request().is_some() {}
     }
@@ -5735,7 +5739,7 @@ end)
         runtime: &mut Runtime,
         expected_title: &str,
     ) -> (PickerHandle, Vec<PickerItem>) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(runtime).await.unwrap();
             while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
@@ -5763,7 +5767,7 @@ end)
         predicate: impl Fn(&WorkspaceModel) -> bool,
         failure: &str,
     ) -> WorkspaceModel {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut observed = "no workspace update".to_string();
         loop {
             pump_process_events(runtime).await.unwrap();
@@ -5803,7 +5807,7 @@ end)
 
     #[cfg(not(windows))]
     async fn open_git_dashboard_commit(runtime: &mut Runtime, subject: &str) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(runtime).await.unwrap();
             drain_requests();
@@ -15650,7 +15654,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             }
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut found = false;
@@ -15710,7 +15714,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         }
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
@@ -15843,7 +15847,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             _ => panic!("expected callback-backed command log"),
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             drain_requests();
@@ -15879,7 +15883,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             runtime: &mut Runtime,
             expected_title: &str,
         ) -> (PickerHandle, Vec<PickerItem>, PickerOptions) {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + GIT_WAIT;
             loop {
                 pump_process_events(runtime).await.unwrap();
                 while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
@@ -15932,7 +15936,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         }
         let mut runtime = load_git_runtime(root).await;
         drain_requests();
-        let startup_deadline = Instant::now() + Duration::from_secs(5);
+        let startup_deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             drain_requests();
@@ -16495,7 +16499,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
     #[cfg(not(windows))]
     async fn wait_for_git_preview(runtime: &mut Runtime) -> OpenedGitPreview {
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(runtime).await.unwrap();
             while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
@@ -16733,7 +16737,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut ahead = false;
@@ -16763,7 +16767,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
                 )
                 .await
                 .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + GIT_WAIT;
             loop {
                 pump_process_events(runtime).await.unwrap();
                 while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
@@ -16833,7 +16837,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         }
         assert!(created && busy, "push should start with a busy overlay");
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut succeeded = false;
         while !succeeded {
             pump_process_events(&mut runtime).await.unwrap();
@@ -16887,7 +16891,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             )
             .await
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut without_upstream = false;
@@ -16934,7 +16938,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         runtime
             .notify_picker(remote_handle, PickerCallback::Selected(origin_item))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let set_upstream_handle = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut found = None;
@@ -16971,7 +16975,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         runtime
             .notify_picker(set_upstream_handle, PickerCallback::Selected(accept))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut done = false;
@@ -17082,7 +17086,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut staged_visible = false;
@@ -17179,7 +17183,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .await
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let generation_request = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut generation_request = None;
@@ -17220,7 +17224,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .await
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let scratch_request = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut scratch = None;
@@ -17305,7 +17309,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .unwrap();
         resolve_active_buffer(&mut runtime, 70).await;
 
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut failure_reported = false;
         let mut failure_overlay = false;
         let mut commit_started = false;
@@ -17377,7 +17381,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let retry_scratch = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut scratch = None;
@@ -17427,7 +17431,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .unwrap();
         resolve_active_buffer(&mut runtime, 80).await;
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut restored = false;
         let mut success_overlay = false;
         let success = loop {
@@ -17488,7 +17492,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         );
 
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut rendered = false;
@@ -17560,7 +17564,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         let mut amend_busy = false;
         let mut amend_succeeded = false;
         let mut amend_messages = Vec::new();
-        let amend_result = tokio::time::timeout(Duration::from_secs(30), async {
+        let amend_result = tokio::time::timeout(GIT_WAIT, async {
             while !amend_started || !amend_busy || !amend_succeeded {
                 pump_process_events(&mut runtime).await.unwrap();
                 while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
@@ -17648,7 +17652,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut rendered = false;
@@ -17671,7 +17675,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             )
             .await
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut fetch_succeeded = false;
         let mut fetch_stopped_busy = false;
         while !fetch_succeeded || !fetch_stopped_busy {
@@ -17703,7 +17707,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             )
             .await
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut pull_failed = false;
         while !pull_failed {
             pump_process_events(&mut runtime).await.unwrap();
@@ -17757,7 +17761,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let document = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut document = None;
@@ -17804,7 +17808,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
         let wait_for_row = async |runtime: &mut Runtime, failure: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + GIT_WAIT;
             loop {
                 pump_process_events(runtime).await.unwrap();
                 let mut found = false;
@@ -17881,7 +17885,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .await
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let error = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut error = None;
@@ -17954,7 +17958,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let selected_row = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut selected = None;
@@ -17985,7 +17989,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .await
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let selected_line = loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut selected = None;
@@ -18058,7 +18062,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         runtime
             .notify_picker(handle, PickerCallback::Selected(accept))
             .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         // Git replaces the file, so for a moment there may be none to read.
         while fs::read_to_string(&file).ok().as_deref() != Some("one\ntwo\nthree\n") {
             pump_process_events(&mut runtime).await.unwrap();
@@ -18165,7 +18169,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .await
             .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let staged = loop {
             pump_process_events(&mut runtime).await.unwrap();
             while ACTION_DISPATCHER.try_recv_request().is_some() {}
@@ -18226,7 +18230,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         let mut runtime = load_git_runtime(root).await;
         runtime.execute_command("GitDashboard").await.unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut rows = None;
         let (first, second) = loop {
             pump_process_events(&mut runtime).await.unwrap();
@@ -18329,7 +18333,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             "the debounce callback should spawn one detail process"
         );
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         loop {
             pump_process_events(&mut runtime).await.unwrap();
             let mut selected_path = None;
@@ -18468,7 +18472,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             .unwrap();
         runtime.execute_command("GitRefresh").await.unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + GIT_WAIT;
         let mut expected_sign_count = 0;
         let mut saw_second_sign = false;
         loop {
@@ -18667,7 +18671,7 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
             ),
         ] {
             runtime.execute_command(command).await.unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + GIT_WAIT;
             let result = loop {
                 pump_process_events(&mut runtime).await.unwrap();
                 let mut result = None;
