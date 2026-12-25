@@ -1,4 +1,4 @@
-//! Runs the real editor in a terminal of its own, to check how it ends and when it must not.
+//! Runs the real editor in a terminal of its own, to check how it starts and ends.
 #![cfg(unix)]
 
 use std::{
@@ -29,7 +29,16 @@ struct Terminal {
 }
 
 impl Terminal {
+    /// Starts the editor and waits until it is drawn. This terminal never answers a question.
     fn start(home: &Path, folder: &Path, arguments: &[&str]) -> Self {
+        let terminal = Self::launch(home, folder, arguments);
+        terminal.wait_for("the first screen", |terminal| {
+            terminal.is_raw() && terminal.wrote("\x1b[?2026l")
+        });
+        terminal
+    }
+
+    fn launch(home: &Path, folder: &Path, arguments: &[&str]) -> Self {
         let config = home.join(".config/red");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "").unwrap();
@@ -90,16 +99,12 @@ impl Terminal {
                 sink.lock().unwrap().extend_from_slice(&chunk[..read]);
             }
         });
-        let terminal = Self {
+        Self {
             red,
             input: master,
             screen: slave,
             output,
-        };
-        terminal.wait_for("the first screen", |terminal| {
-            terminal.is_raw() && terminal.wrote("\x1b[?2026l")
-        });
-        terminal
+        }
     }
 
     fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
@@ -135,6 +140,17 @@ impl Terminal {
     fn keys(&mut self, keys: &str) {
         self.input.write_all(keys.as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(300));
+    }
+
+    /// Presses Esc and waits for Normal mode. A key that is read together with Esc would
+    /// count as that key with Alt.
+    fn leave_insert_mode(&mut self) {
+        let before = self.output.lock().unwrap().len();
+        self.input.write_all(b"\x1b").unwrap();
+        self.wait_for("Normal mode", |terminal| {
+            let output = terminal.output.lock().unwrap();
+            String::from_utf8_lossy(&output[before..]).contains("NORMAL")
+        });
     }
 
     fn end(&mut self) -> ExitStatus {
@@ -181,7 +197,8 @@ fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
         let mut terminal = Terminal::start(home.path(), folder.path(), &["a.txt"]);
-        terminal.keys("iunsaved \x1b");
+        terminal.keys("iunsaved ");
+        terminal.leave_insert_mode();
         // Once this second file exists, the editor has also handled the typed text.
         let ready = folder.path().join("ready.txt");
         terminal.keys(":new\r");
@@ -202,6 +219,51 @@ fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
 }
 
 #[test]
+fn a_signal_while_the_terminal_is_asked_gives_it_back() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
+    let mut terminal = Terminal::launch(home.path(), folder.path(), &["a.txt"]);
+    // The last question. Red now waits for answers that don't come.
+    terminal.wait_for("questions", |terminal| terminal.wrote("\x1b[c"));
+    assert!(terminal.is_raw());
+
+    kill(Pid::from_raw(terminal.red.id() as i32), Signal::SIGTERM).unwrap();
+
+    assert_eq!(terminal.end().signal(), Some(Signal::SIGTERM as i32));
+    assert!(!terminal.is_raw(), "raw mode is still on");
+    terminal.wait_for("the shell's screen", |terminal| {
+        terminal.wrote("\x1b[?1049l")
+    });
+}
+
+#[test]
+fn keys_and_a_paste_during_the_questions_arrive() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let mut terminal = Terminal::launch(home.path(), folder.path(), &["a.txt"]);
+    terminal.wait_for("questions", |terminal| terminal.wrote("\x1b[c"));
+    // Normal mode ignores a paste. The second one goes on after Red has stopped waiting
+    // for answers.
+    let typed = b"\x1b[200~dd\x1b[201~i\x1b[200~:q";
+    terminal.input.write_all(typed).unwrap();
+    terminal.wait_for("the editor's screen", |terminal| {
+        terminal.wrote("\x1b[?1049h")
+    });
+    terminal.input.write_all(b"!\r\x1b[201~").unwrap();
+    terminal.wait_for("the first screen", |terminal| terminal.wrote("\x1b[?2026l"));
+
+    terminal.leave_insert_mode();
+    terminal.keys(":w\r");
+    terminal.wait_for("saved text", |_| {
+        std::fs::read_to_string(&file).is_ok_and(|text| text != "one\n")
+    });
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), ":q!\none\n");
+}
+
+#[test]
 fn a_deleted_start_folder_is_only_an_error() {
     let home = tempfile::tempdir().unwrap();
     let parent = tempfile::tempdir().unwrap();
@@ -215,7 +277,8 @@ fn a_deleted_start_folder_is_only_an_error() {
     terminal.keys(":w new.txt\r");
     terminal.keys(":saveas other.txt\r");
     let kept = parent.path().join("kept.txt");
-    terminal.keys("istill \x1b");
+    terminal.keys("istill ");
+    terminal.leave_insert_mode();
     terminal.keys(&format!(":w {}\r", kept.display()));
     terminal.wait_for("saved text", |_| {
         std::fs::read_to_string(&kept).is_ok_and(|text| text == "still one\n")

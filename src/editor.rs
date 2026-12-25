@@ -9589,11 +9589,13 @@ impl Editor {
         let interactive_startup = perf::PerfSpan::start("startup:interactive");
         terminal::enable_raw_mode()?;
         self.terminal_active = true;
+        // Before the questions, so that a paste during them doesn't run as commands. One
+        // that arrives before this line has no markers and can't be told from typing.
+        self.stdout.execute(event::EnableBracketedPaste)?;
         self.probe_terminal_graphics();
         self.stdout
             .execute(event::EnableMouseCapture)?
             .execute(event::EnableFocusChange)?
-            .execute(event::EnableBracketedPaste)?
             .execute(terminal::EnterAlternateScreen)?;
         self.keyboard_protocol = crate::keyboard::KeyboardProtocol::start(
             &mut self.stdout,
@@ -14954,6 +14956,7 @@ impl Editor {
                             .current_dialog
                             .as_ref()
                             .is_some_and(|dialog| !dialog.allows_event_passthrough());
+                    self.images.borrow_mut().terminal.ask_viewers();
                     self.render(buffer)?;
                 } else {
                     self.draw_cursor()?;

@@ -1536,6 +1536,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
+name = "detty"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "546a5ac4eadcd7e40885d0f38a3bdf880e457ae62f6cf5ec585297dc4c5333fb"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5847,6 +5857,7 @@ dependencies = [
  "clap_complete",
  "core-foundation 0.9.4",
  "crossterm",
+ "detty",
  "felix-core",
  "flate2",
  "fragile",

@@ -39,6 +39,13 @@ impl InternalEventReader {
         self.source.as_ref().expect("reader source not set").waker()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn unread(&mut self, bytes: &[u8]) {
+        if let Some(source) = self.source.as_mut() {
+            source.unread(bytes);
+        }
+    }
+
     pub(crate) fn poll<F>(&mut self, timeout: Option<Duration>, filter: &F) -> io::Result<bool>
     where
         F: Filter,
