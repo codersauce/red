@@ -137,6 +137,9 @@ pub struct SessionSnapshot {
     /// never destroys its recovery payload.
     #[serde(default)]
     pub plugin_extensions: HashMap<String, serde_json::Value>,
+    /// Whether the last write of these values to the preferences had failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_extensions_unsaved: bool,
     /// Unknown top-level fields retained for manifest-declared plugin migrations.
     #[serde(default, flatten)]
     pub legacy_extensions: std::collections::BTreeMap<String, serde_json::Value>,
@@ -177,6 +180,7 @@ impl SessionSnapshot {
             legacy_agent_workspace: None,
             agent_session_resumable: false,
             plugin_extensions: HashMap::new(),
+            plugin_extensions_unsaved: false,
             legacy_extensions: Default::default(),
         }
     }
@@ -2206,6 +2210,7 @@ mod tests {
             legacy_agent_workspace: None,
             agent_session_resumable: false,
             plugin_extensions: HashMap::new(),
+            plugin_extensions_unsaved: false,
             legacy_extensions: std::collections::BTreeMap::new(),
         }
     }

@@ -158,7 +158,10 @@ pub(crate) fn discover_workspace_paths(
     let mut entries = Vec::new();
     let mut truncated = false;
     for result in builder.build() {
-        let entry = result.with_context(|| format!("failed to walk {}", root.display()))?;
+        let entry = match result {
+            Err(error) if skip_walk_error(&error, root) => continue,
+            result => result.with_context(|| format!("failed to walk {}", root.display()))?,
+        };
         if entry.depth() == 0 {
             continue;
         }
@@ -186,6 +189,20 @@ pub(crate) fn discover_workspace_paths(
     }
     entries.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     Ok((entries, truncated))
+}
+
+/// A folder that can't be read, or that is gone meanwhile, must not hide all the others.
+/// Only the root itself decides whether the walk works at all.
+fn skip_walk_error(error: &ignore::Error, root: &Path) -> bool {
+    let skip = match error {
+        // The sequential walk only tells the path.
+        ignore::Error::WithPath { path, err } if err.depth().is_none() => path != root,
+        error => error.depth().is_some_and(|depth| depth > 0),
+    };
+    if skip {
+        crate::log!("[workspace-paths] skipped: {error}");
+    }
+    skip
 }
 
 fn workspace_walker(root: &Path, options: WorkspacePathOptions) -> WalkBuilder {
@@ -246,6 +263,7 @@ pub(crate) fn stream_workspace_files(
                     }
                     let entry = match result {
                         Ok(entry) => entry,
+                        Err(error) if skip_walk_error(&error, root) => return WalkState::Continue,
                         Err(error) => {
                             let _ = batch.sender.send(Err(error.to_string()));
                             cancelled.store(true, AtomicOrdering::Relaxed);
@@ -589,6 +607,52 @@ mod tests {
         .unwrap();
         assert!(!completed);
         assert!(received > 0 && received < 1200);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_folder_hides_only_its_own_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempfile::tempdir().unwrap();
+        for folder in 0..30 {
+            let folder = root.path().join(format!("folder-{folder:02}"));
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(folder.join("file"), "").unwrap();
+        }
+        let closed = root.path().join("folder-10");
+        let set_mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o000);
+        if std::fs::read_dir(&closed).is_ok() {
+            return; // Root can read everything.
+        }
+
+        let mut streamed = Vec::new();
+        let complete = stream_workspace_files(
+            root.path(),
+            false,
+            false,
+            &AtomicBool::new(false),
+            |batch| {
+                streamed.extend(batch);
+                true
+            },
+        );
+        let listed = discover_workspace_paths(
+            root.path(),
+            WorkspacePathOptions {
+                hidden: false,
+                ignored: false,
+                directories: false,
+                max_entries: None,
+            },
+        );
+        set_mode(0o755);
+
+        assert!(complete.unwrap());
+        assert_eq!(streamed.len(), 29);
+        assert_eq!(listed.unwrap().0.len(), 29);
     }
 
     #[test]

@@ -395,6 +395,11 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
         }
     }
 
+    // Running the editor ends with a session snapshot. Without a terminal, stop before there
+    // is an empty one that the next `--resume` would open.
+    terminal::enable_raw_mode().context("Red needs a terminal")?;
+    terminal::disable_raw_mode()?;
+
     let _panic_guard = EditorPanicGuard::install();
 
     let result = editor.run().await;

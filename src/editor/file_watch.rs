@@ -313,7 +313,7 @@ fn existing_parent(path: &Path) -> Option<PathBuf> {
 }
 
 impl Editor {
-    fn publish_external_file_notification(
+    pub(super) fn publish_external_file_notification(
         &mut self,
         id: BufferId,
         path: &str,
@@ -495,6 +495,7 @@ impl Editor {
 
             if self.reload_changed_file(index, runtime).await? {
                 self.resolve_external_file_notification(id);
+                self.resolve_buffer_issues(id);
                 needs_render = true;
             }
         }

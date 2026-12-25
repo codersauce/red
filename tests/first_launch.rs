@@ -18,3 +18,54 @@ fn first_launch_creates_config_directory_before_opening_default_log() {
     assert!(config_dir.join("red.log").is_file());
     assert!(!config_dir.join("config.toml").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_start_without_a_terminal_leaves_no_session_to_resume() {
+    use std::os::unix::process::CommandExt as _;
+    let home = tempfile::tempdir().unwrap();
+    let run = |argument: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_red"));
+        command
+            .arg(argument)
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path())
+            .stdin(std::process::Stdio::null());
+        // A new session has no controlling terminal that Red could use instead.
+        unsafe {
+            command.pre_exec(|| {
+                nix::unistd::setsid()?;
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let error = run("notes.txt");
+    assert!(error.contains("Red needs a terminal"), "{error}");
+    let error = run("--resume");
+    assert!(error.contains("no session snapshots found"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn completions_end_quietly_when_the_reader_closes_the_pipe() {
+    let home = tempfile::tempdir().unwrap();
+    for shell in ["bash", "zsh", "fish"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_red"))
+            .args(["completions", shell])
+            .env("XDG_CONFIG_HOME", home.path())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{shell}: {error}");
+        assert_eq!(error, "", "{shell}");
+    }
+}
