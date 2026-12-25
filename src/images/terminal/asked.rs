@@ -7,6 +7,7 @@ use detty::{
     TerminalKind,
 };
 
+use super::tmux_colors;
 use crate::images::GraphicsProtocol;
 
 /// How long the terminal may take to answer. Usually it needs a few milliseconds.
@@ -14,11 +15,19 @@ use crate::images::GraphicsProtocol;
 /// connection gets some time. Only a terminal that never answers takes all of it.
 const ASKING_LIMIT: Duration = Duration::from_millis(500);
 
+/// What tmux says. There is no report if it is still the same.
+struct News {
+    report: Option<Report>,
+    exact_colors: bool,
+}
+
 pub(super) struct Detection {
     /// What the terminal said, or tmux, and who looks through tmux. Asking tmux can take
     /// a while, so that part arrives after the first frame.
     report: Report,
-    asking: Option<mpsc::Receiver<Report>>,
+    asking: Option<mpsc::Receiver<News>>,
+    /// Whether tmux keeps the exact colors of text.
+    exact_colors: bool,
     /// The Windows console stands between Red and the terminal, as in Git Bash. It
     /// passes an iTerm2 image on, but doesn't know that the image takes any room.
     behind_console: bool,
@@ -33,6 +42,7 @@ impl Detection {
         Self {
             report,
             asking: None,
+            exact_colors: false,
             behind_console: false,
         }
     }
@@ -68,9 +78,10 @@ impl Detection {
         let (sender, receiver) = mpsc::channel();
         self.asking = Some(receiver);
         thread::spawn(move || {
-            if let Some(report) = Detector::new().detect_again(&previous) {
-                let _ = sender.send(report);
-            }
+            let _ = sender.send(News {
+                report: Detector::new().detect_again(&previous),
+                exact_colors: tmux_colors::are_exact(),
+            });
         });
     }
 
@@ -80,10 +91,9 @@ impl Detection {
             return false;
         };
         match asking.try_recv() {
-            Ok(report) => {
-                self.report = report;
+            Ok(news) => {
                 self.asking = None;
-                true
+                self.take_in(news)
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.asking = None;
@@ -91,6 +101,15 @@ impl Detection {
             }
             Err(mpsc::TryRecvError::Empty) => false,
         }
+    }
+
+    fn take_in(&mut self, news: News) -> bool {
+        let is_new = news.report.is_some() || news.exact_colors != self.exact_colors;
+        self.exact_colors = news.exact_colors;
+        if let Some(report) = news.report {
+            self.report = report;
+        }
+        is_new
     }
 
     pub(super) fn in_multiplexer(&self) -> bool {
@@ -104,15 +123,18 @@ impl Detection {
 
     pub(super) fn truecolor(&self) -> bool {
         // The console and the terminals behind it can, but Git Bash only says 256.
-        self.behind_console || self.report.capabilities.colors.value() == Some(&Colors::TrueColor)
+        // tmux takes them from every program, and rounds them itself if it has to.
+        self.behind_console
+            || self.in_tmux()
+            || self.report.capabilities.colors.value() == Some(&Colors::TrueColor)
     }
 
     /// Kitty, then iTerm2, then Sixel. In tmux only Kitty, and only if every
-    /// screen can show it.
+    /// screen can show it and gets the colors that name the images.
     pub(super) fn graphics(&self) -> Option<GraphicsProtocol> {
         if self.in_tmux() {
-            return can(&self.report.capabilities.kitty_through_tmux)
-                .then_some(GraphicsProtocol::Kitty);
+            let through = can(&self.report.capabilities.kitty_through_tmux);
+            return (through && self.exact_colors).then_some(GraphicsProtocol::Kitty);
         }
         let answers = &self.report.capabilities;
         // A slow connection can cost the answer. The kind of terminal still tells.
@@ -244,6 +266,31 @@ mod tests {
         assert_eq!(graphics(&vscode, KITTY_YES), Some(GraphicsProtocol::Kitty));
         let sixel = graphics(&vscode, b"\x1b[?62;4;9;22c");
         assert_eq!(sixel, Some(GraphicsProtocol::Sixel));
+    }
+
+    #[test]
+    fn in_tmux_images_need_the_exact_colors() {
+        let pane = format!("pane|1|%1|{}|$0|3.7c|on|external", FakeSystem::PROCESS_ID);
+        let answer = format!("{pane}\nclient|50|$0|/dev/pts/1|xterm-kitty||kitty(0.42.0)\n");
+        let system = machine(&[("TMUX", "/tmp/tmux,1,0"), ("TMUX_PANE", "%1")])
+            .command(&["tmux", "list-panes"], Ok(&answer));
+        let mut detection = Detection::with_report(Detector::with_system(system).detect());
+        assert_eq!(detection.graphics(), None);
+        assert!(detection.truecolor(), "block characters instead");
+
+        let mut colors = |exact_colors| {
+            let report = None;
+            let is_new = detection.take_in(News {
+                report,
+                exact_colors,
+            });
+            (is_new, detection.graphics())
+        };
+        assert_eq!(colors(false), (false, None));
+        assert_eq!(colors(true), (true, Some(GraphicsProtocol::Kitty)));
+        assert_eq!(colors(true), (false, Some(GraphicsProtocol::Kitty)));
+        // Somebody attached with another terminal.
+        assert_eq!(colors(false), (true, None));
     }
 
     #[test]

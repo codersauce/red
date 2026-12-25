@@ -14972,6 +14972,7 @@ impl Editor {
                             .current_dialog
                             .as_ref()
                             .is_some_and(|dialog| !dialog.allows_event_passthrough());
+                    self.resend_hidden_images();
                     self.images.borrow_mut().terminal.ask_viewers();
                     self.render(buffer)?;
                 } else {
