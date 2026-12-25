@@ -100,4 +100,14 @@ fn assert_self_check_report(output: Output) {
         unhealthy.is_empty(),
         "self-check reported unhealthy plugin statuses: {unhealthy:?}\n{stdout}"
     );
+
+    let terminal = if cfg!(feature = "terminal") {
+        "terminal: active"
+    } else {
+        "terminal: not in this build"
+    };
+    assert!(
+        lines.contains(&terminal),
+        "expected `{terminal}`:\n{stdout}"
+    );
 }

@@ -145,6 +145,24 @@ impl TerminalPane {
             && self.job.as_ref().is_none_or(|job| !job.is_running())
     }
 
+    /// Whether what a program prints here may write the user's clipboard. After an agent's
+    /// command it may not, even once the user has the terminal back, because something
+    /// the command left in the background can still print.
+    pub(super) fn may_copy(&self) -> bool {
+        let share = self.share.as_ref();
+        let is_handed_over = share.is_some_and(|share| share.access == TerminalAccess::Run);
+        self.agent.is_none() && !is_handed_over && !self.agent_ran
+    }
+
+    /// Called before the user's Enter. At the prompt it starts a command of their own, and
+    /// anywhere else it may only answer the agent's. When in doubt it is the agent's: a
+    /// command counts as running until the shell was seen at its prompt again.
+    pub(super) fn note_enter(&mut self) {
+        let is_running = self.job.as_ref().is_some_and(Job::is_running);
+        let is_at_prompt = !is_running && !self.session.is_busy() && !self.session.is_in_command();
+        self.agent_ran &= !is_at_prompt;
+    }
+
     /// What the title says about the agent's command.
     pub(super) fn job_status(&self, now: Instant) -> (&'static str, String) {
         let Some(job) = &self.job else {
@@ -195,10 +213,13 @@ impl TerminalPane {
     }
 
     fn fail_job(&mut self, reason: &str) {
-        if let Some(mut job) = self.job.take() {
-            for waiter in job.waiters.drain(..) {
-                let _ = waiter.reply.send(Err(reason.to_string()));
-            }
+        self.refuse_waiters(reason);
+        self.job = None;
+    }
+
+    fn refuse_waiters(&mut self, reason: &str) {
+        for waiter in self.job.iter_mut().flat_map(|job| job.waiters.drain(..)) {
+            let _ = waiter.reply.send(Err(reason.to_string()));
         }
     }
 
@@ -239,6 +260,7 @@ impl TerminalPane {
                 if is_there && (still || since(at) >= TYPING) {
                     let (done, _) = self.session.commands_done();
                     self.session.submit_command()?;
+                    self.agent_ran = true;
                     job.step = Step::Running(now, done);
                 } else if !is_there && since(at) >= ECHO_WAIT {
                     // Whatever the shell made of it is not what was asked for.
@@ -572,6 +594,13 @@ impl Editor {
             if let Err(error) = pane.step_job(now, still) {
                 pane.fail_job(&format!("{error:#}"));
             }
+            if pane.share.is_none() {
+                // Nobody waits for it any more, but the user's next command does.
+                if pane.job.as_ref().is_some_and(|job| !job.is_running()) {
+                    pane.job = None;
+                }
+                continue;
+            }
             let name = pane.name();
             let Some(job) = &mut pane.job else {
                 continue;
@@ -719,7 +748,12 @@ impl Editor {
         pane.share = None;
         pane.handoff = None;
         pane.session.set_read_only(false);
-        pane.fail_job("the user took the terminal back");
+        // What still runs is followed to its end, so that an answer the user types is not
+        // taken for a command of their own.
+        pane.refuse_waiters("the user took the terminal back");
+        if !pane.job.as_ref().is_some_and(Job::is_running) {
+            pane.job = None;
+        }
         self.name_terminal(id);
     }
 

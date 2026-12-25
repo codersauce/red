@@ -45,6 +45,39 @@ mod red_keyboard_tests {
     use crossterm_winapi::InputRecord;
     use winapi::um::wincon::{INPUT_RECORD, KEY_EVENT};
 
+    /// A key with this UTF-16 unit, without a virtual key.
+    fn unit(unit: u16, down: bool) -> KeyEventRecord {
+        // INPUT_RECORD is a Windows POD record.
+        let mut raw: INPUT_RECORD = unsafe { std::mem::zeroed() };
+        raw.EventType = KEY_EVENT;
+        unsafe {
+            let key = raw.Event.KeyEvent_mut();
+            key.bKeyDown = i32::from(down);
+            key.wRepeatCount = 1;
+            *key.uChar.UnicodeChar_mut() = unit;
+        }
+        match InputRecord::from(raw) {
+            InputRecord::KeyEvent(record) => record,
+            _ => panic!("expected a key record"),
+        }
+    }
+
+    #[test]
+    fn red_joins_the_two_keys_of_an_emoji() {
+        let mut half = None;
+        let typed: String = "a\u{1F600}\u{DF}"
+            .encode_utf16()
+            .flat_map(|code| [unit(code, true), unit(code, false)])
+            .filter_map(|record| typed_character(&record, &mut half))
+            .collect();
+        assert_eq!(typed, "a\u{1F600}\u{DF}");
+
+        // A half whose other one never comes doesn't change what follows.
+        assert_eq!(typed_character(&unit(0xD83D, true), &mut half), None);
+        assert_eq!(typed_character(&unit(0x62, true), &mut half), Some('b'));
+        assert_eq!(half, None);
+    }
+
     #[test]
     fn red_native_modified_enter_preserves_modifiers_and_release() {
         for (state, modifiers) in [
@@ -147,6 +180,24 @@ pub(crate) fn handle_key_event(
             let key_event = KeyEvent::new(KeyCode::Char(ch), modifiers);
             Some(Event::Key(key_event))
         }
+    }
+}
+
+/// The character of a key that was pressed. Signs such as emoji come as two keys,
+/// each with one half.
+pub(crate) fn typed_character(
+    record: &KeyEventRecord,
+    surrogate_buffer: &mut Option<u16>,
+) -> Option<char> {
+    if !record.key_down || record.u_char == 0 {
+        return None;
+    }
+    match char::from_u32(record.u_char.into()) {
+        Some(character) => {
+            *surrogate_buffer = None;
+            Some(character)
+        }
+        None => handle_surrogate(surrogate_buffer, record.u_char),
     }
 }
 

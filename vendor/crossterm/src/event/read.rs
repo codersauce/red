@@ -39,10 +39,9 @@ impl InternalEventReader {
         self.source.as_ref().expect("reader source not set").waker()
     }
 
-    #[cfg(unix)]
-    pub(crate) fn unread(&mut self, bytes: &[u8]) {
+    pub(crate) fn unread(&mut self, bytes: &[u8], more: bool) {
         if let Some(source) = self.source.as_mut() {
-            source.unread(bytes);
+            source.unread(bytes, more);
         }
     }
 

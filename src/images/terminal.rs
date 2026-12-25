@@ -1,23 +1,14 @@
 //! What the terminal can draw, and how large its cells are.
 //!
 //! Everything Red knows about image support goes through [`TerminalGraphics`].
-//! How it is found out differs: `asked` uses the detty library, which asks the
-//! terminal and tmux. On Windows, where that library doesn't run, `hints` looks
-//! only at the environment.
+//! `asked` finds it out with the detty library, which asks the terminal and tmux.
 
 use super::{CellPixels, GraphicsProtocol, ImagePresentation};
 use crate::config::MarkdownImagesMode;
 
-#[cfg(unix)]
 mod asked;
-#[cfg(any(not(unix), test))]
-#[cfg_attr(unix, allow(dead_code))]
-mod hints;
 
-#[cfg(unix)]
 use asked::Detection;
-#[cfg(not(unix))]
-use hints::Detection;
 
 /// Where the rendered cells and images end up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +211,7 @@ fn ioctl_cell_pixels() -> Option<(u16, u16)> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

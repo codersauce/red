@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,6 +10,14 @@ from pathlib import Path
 
 from scripts.check_plugin_api import check as check_api
 from scripts.ci_gate import ALWAYS_REQUIRED, gate_errors
+from scripts.check_release import (
+    ENGINE_NOTICES,
+    MAX_PROGRAM_BYTES,
+    NOTICES,
+    engine_errors,
+    notice_errors,
+    program_errors,
+)
 from scripts.ci_matrix import RUNNERS, matrix_for, paths_between, select_mode, warpbuild_platforms
 
 
@@ -431,6 +440,53 @@ class CiGateTest(unittest.TestCase):
                     gate_errors(event=event, head_ref=branch, mode="full", needs=needs),
                     ["build: expected success, got skipped"],
                 )
+
+    def test_release_packages_hold_every_notice(self) -> None:
+        licenses = REPOSITORY_ROOT / "licenses"
+        self.assertEqual({path.name for path in licenses.glob("*.txt")}, set(NOTICES))
+        with tempfile.TemporaryDirectory() as directory:
+            package = Path(directory)
+            for notice in licenses.glob("*.txt"):
+                shutil.copy(notice, package)
+            self.assertEqual(notice_errors(package), [])
+
+            (package / "wuffs.txt").unlink()
+            (package / "zig-MIT.txt").write_text("something else", encoding="utf-8")
+            self.assertEqual(
+                notice_errors(package),
+                [
+                    "wuffs.txt is missing from the package",
+                    "zig-MIT.txt in the package differs from licenses/zig-MIT.txt",
+                ],
+            )
+            # A notice that nobody has cannot be missed by comparing the two.
+            missing = notice_errors(package, licenses=package / "none")
+            self.assertEqual(len(missing), len(NOTICES))
+
+    def test_notices_belong_to_the_terminal_engine_in_use(self) -> None:
+        lock = (REPOSITORY_ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        self.assertEqual(engine_errors(lock), [])
+        self.assertLess(set(ENGINE_NOTICES), set(NOTICES))
+        newer = 'name = "ghostty-vt-sys"\nversion = "0.10.0+ghostty-vt.1.1.0"\n'
+        self.assertIn("0.10.0", engine_errors(newer)[0])
+
+    def test_program_must_fit_the_installed_updaters(self) -> None:
+        updater = (REPOSITORY_ROOT / "src/update.rs").read_text(encoding="utf-8")
+        self.assertIn("const MAX_BINARY_BYTES: u64 = 128 * 1024 * 1024;", updater)
+        with tempfile.TemporaryDirectory() as directory:
+            program = Path(directory) / "red"
+            with program.open("wb") as file:
+                file.truncate(MAX_PROGRAM_BYTES)
+            self.assertEqual(program_errors(program), [])
+            with program.open("ab") as file:
+                file.write(b"!")
+            self.assertIn("could not update", program_errors(program)[0])
+
+    def test_release_builds_must_have_a_working_terminal(self) -> None:
+        for name, count in [("ci.yml", 1), ("release.yml", 2)]:
+            workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
+            checks = re.findall(r"(?:grep -Fxq|-cnotcontains) ['\"]terminal: active['\"]", workflow)
+            self.assertEqual(len(checks), count, name)
 
     def test_manual_gate_requires_one_clippy_job(self) -> None:
         self.assertEqual(
