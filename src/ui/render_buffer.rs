@@ -86,6 +86,12 @@ impl Cell {
         self.style = style.clone();
     }
 
+    /// Puts another narrow letter into the cell and keeps its colors.
+    pub(crate) fn set_letter(&mut self, glyph: &str) {
+        let style = std::mem::take(&mut self.style);
+        self.set_grapheme(glyph, &style);
+    }
+
     /// Compares cells exactly while avoiding a general string comparison for ASCII.
     fn matches_rendered(&self, other: &Self) -> bool {
         if self.c != other.c || self.style != other.style {

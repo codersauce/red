@@ -8,6 +8,7 @@ use anyhow::Context;
 use std::sync::{Arc, Mutex};
 
 mod transport;
+pub(crate) use transport::over_ssh;
 pub use transport::{default_max_bytes, deserialize_max_bytes, ClipboardBackend, SessionClipboard};
 
 use serde::{Deserialize, Serialize};

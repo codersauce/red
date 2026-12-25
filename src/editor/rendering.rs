@@ -1676,7 +1676,6 @@ impl Editor {
                     > 0);
         self.previous_render_buffer.is_some()
             && self.learn_session.is_none()
-            && !self.blood_is_moving()
             && !self.force_full_redraw
             && self.last_rendered_window == self.window_manager.active_stable_window_id()
             && self.current_dialog.as_ref().is_none_or(|dialog| {
@@ -1736,6 +1735,7 @@ impl Editor {
 
     pub(crate) fn can_render_cursor_motion_delta(&self) -> bool {
         self.terminal_output_enabled
+            && !self.blood_is_moving()
             && self.visible_inline_suggestion().is_none()
             && self.can_reuse_editor_surfaces()
             && self.last_rendered_viewport.is_some()

@@ -4,35 +4,39 @@
 //! finished cell buffer just before it is compared with the terminal, so typing,
 //! scrolling and the cursor keep working under it. Text stays legible: blood tints
 //! the cells behind words and only draws shapes in blank ones.
+//!
+//! While blood mode is on, small moments bleed too: see `moments`.
 
+mod flow;
 mod fluid;
+mod moments;
 #[cfg(test)]
 mod tests;
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 use super::{rendering::resolve_cell_colors, Editor};
 use crate::{
-    color::{mix_color, Color},
+    color::{ensure_minimum_contrast, mix_color, Color},
     highlighter::Highlighter,
     theme::{Style, Theme},
     ui::{render_buffer::RenderBuffer, ScreenRect},
     unicode_utils::display_width,
 };
-use fluid::{smooth, Dice, Field, Fluid, STEP};
+use flow::Blood;
+use fluid::{smooth, Field};
+use moments::Watch;
 
 const THEME: &str = "blood.json";
 const FRAME: Duration = Duration::from_millis(16);
-/// A slow terminal gets slower blood instead of large jumps, but only for so long.
-const MAX_STEPS_PER_FRAME: usize = 6;
-const GIVE_UP: Duration = Duration::from_secs(9);
+/// The contrast that WCAG asks for in normal text.
+const READABLE: f32 = 4.5;
 
-/// The cursor beats twice, then bursts.
-const BURST: f32 = 0.62;
-const POUR_END: f32 = 1.7;
-const SOAK_ALL: f32 = 2.7;
-const SPILL_END: f32 = 4.6;
-const RETURN_END: f32 = 1.9;
+/// Less blood than this in a quarter of a cell doesn't show.
+const EDGE: f32 = 0.34;
 
 const INK: Color = rgb(0x0a, 0x0a, 0x0a);
 const CLOT: Color = rgb(0x5c, 0x08, 0x16);
@@ -49,42 +53,21 @@ pub(super) struct BloodMode {
     /// The theme to give back, and the Blood theme that replaced it.
     worn: Option<(Theme, Theme)>,
     motion: Option<Box<Motion>>,
-}
-
-enum Flow {
-    /// Blood pours out of the cursor.
-    Spill(Fluid),
-    /// Blood runs back into the cursor.
-    Return(Vec<Thread>),
-}
-
-/// A drop on its way home.
-struct Thread {
-    x: f32,
-    y: f32,
-    leaves_at: f32,
-    takes: f32,
-    bend: f32,
+    watch: Watch,
 }
 
 struct Motion {
-    flow: Flow,
+    blood: Blood,
     /// The last frame in the old theme. Cells keep its colors until blood reaches them.
     before: RenderBuffer,
     before_style: Style,
-    /// When blood reached each cell.
-    reached: Vec<f32>,
-    /// How long each cell takes to soak its neighbors.
-    absorbs: Vec<f32>,
     solid: Vec<bool>,
-    /// Center of the cursor's cell when the motion started, in pixels.
-    heart: (f32, f32),
+    /// Moments stay inside the window that they happened in.
+    area: Option<ScreenRect>,
     field: Field,
+    /// Colors of letters on blood. Only a few pairs exist, and each is slow to find.
+    readable: HashMap<([i32; 3], [i32; 3]), Color>,
     frame: RenderBuffer,
-    clock: f32,
-    poured: usize,
-    started: Instant,
-    last_step: Instant,
     last_frame: Option<Instant>,
 }
 
@@ -109,195 +92,41 @@ fn coarse(color: Color) -> Color {
 }
 
 impl Motion {
-    fn new(
-        before: RenderBuffer,
-        before_style: Style,
-        wound: (usize, usize),
-        returning: bool,
-        now: Instant,
-    ) -> Self {
-        let (width, height) = (before.width, before.height);
-        let heart = (wound.0 as f32 + 0.5, wound.1 as f32 * 2.0 + 1.0);
-        let mut dice = Dice::new(0x5eed);
-        let absorbs = (0..width * height)
-            .map(|_| dice.between(0.02, 1.0).powi(2) * 0.42 + 0.03)
-            .collect();
-        let mut solid = Vec::new();
-        glyphs(&before, &mut solid);
-        let mut reached = vec![f32::INFINITY; width * height];
-        let flow = if returning {
-            let far = (width as f32).hypot(height as f32 * 2.0);
-            let mut threads = Vec::new();
-            for (index, reached) in reached.iter_mut().enumerate() {
-                let (x, y) = (
-                    (index % width) as f32 + 0.5,
-                    (index / width) as f32 * 2.0 + 1.0,
-                );
-                let distance = (x - heart.0).hypot(y - heart.1) / far;
-                let leaves_at = (1.0 - distance) * 0.75 + dice.between(0.0, 0.18);
-                *reached = leaves_at;
-                if dice.unit() < if solid[index] { 0.42 } else { 0.05 } {
-                    let angle = (y - heart.1).atan2(x - heart.0);
-                    threads.push(Thread {
-                        x,
-                        y,
-                        leaves_at,
-                        takes: dice.between(0.55, 0.8),
-                        // Neighbors bend the same way, so drops gather into veins.
-                        bend: 0.75 * (angle * 7.0).sin(),
-                    });
-                }
-            }
-            Flow::Return(threads)
-        } else {
-            Flow::Spill(Fluid::new(width, height.saturating_sub(2) * 2))
-        };
+    fn new(blood: Blood, before: RenderBuffer, before_style: Style) -> Self {
         Self {
-            flow,
+            blood,
             before_style,
-            reached,
-            absorbs,
-            solid,
-            heart,
-            field: Field::new(width, height),
+            solid: Vec::new(),
+            area: None,
+            field: Field::new(before.width, before.height),
+            readable: HashMap::new(),
             frame: before.clone(),
             before,
-            clock: 0.0,
-            poured: 0,
-            started: now,
-            last_step: now,
             last_frame: None,
         }
-    }
-
-    fn length(&self) -> f32 {
-        match self.flow {
-            Flow::Spill(_) => SPILL_END,
-            Flow::Return(_) => RETURN_END,
-        }
-    }
-
-    fn is_over(&self, now: Instant) -> bool {
-        self.clock >= self.length() || now.duration_since(self.started) > GIVE_UP
     }
 
     fn fits(&self, live: &RenderBuffer) -> bool {
         (live.width, live.height) == (self.before.width, self.before.height)
     }
 
-    /// Advances to `now` in fixed steps, so the spill looks the same at any frame rate.
     fn advance(&mut self, live: &RenderBuffer, now: Instant) {
         // Text can change between two steps, and `compose` must not draw over it.
         glyphs(live, &mut self.solid);
-        let due = (now.duration_since(self.last_step).as_secs_f32() / STEP) as usize;
-        if due == 0 {
-            return;
-        }
-        self.last_step = if due > MAX_STEPS_PER_FRAME {
-            now
-        } else {
-            self.last_step + Duration::from_secs_f32(due as f32 * STEP)
-        };
-        for _ in 0..due.min(MAX_STEPS_PER_FRAME) {
-            self.step();
-        }
-        self.paint_field();
-        self.soak();
+        self.blood.advance(&self.solid, now, &mut self.field);
     }
 
-    fn step(&mut self) {
-        self.clock += STEP;
-        let width = self.before.width;
-        let Flow::Spill(fluid) = &mut self.flow else {
-            return;
-        };
-        let total = (width * fluid.floor * 13 / 100).clamp(120, 4200);
-        let poured = (smooth(BURST, POUR_END, self.clock).powf(0.8) * total as f32) as usize;
-        if poured > self.poured {
-            let (x, y) = self.heart;
-            fluid.erupt(x, y, poured - self.poured, self.clock, SPILL_END - 0.1);
-            self.poured = poured;
-        }
-        let solid = &self.solid;
-        fluid.step(self.clock, |x, row| {
-            solid.get(row * width + x).copied().unwrap_or(false)
-        });
-    }
-
-    fn paint_field(&mut self) {
-        self.field.clear();
-        let (x, y) = self.heart;
-        let clock = self.clock;
-        let swell = match &self.flow {
-            Flow::Spill(fluid) => {
-                self.field.beads(fluid, clock);
-                // Two beats, each stronger than the last, then the wound closes.
-                let beat = |at: f32, size: f32| size * (-((clock - at) / 0.085).powi(2)).exp();
-                let open = smooth(0.5, BURST, clock) * (1.0 - smooth(POUR_END, 2.1, clock));
-                beat(0.12, 1.6) + beat(0.42, 3.0) + open * 2.6
-            }
-            Flow::Return(threads) => {
-                for thread in threads {
-                    let t = (clock - thread.leaves_at) / thread.takes;
-                    if !(0.0..1.0).contains(&t) {
-                        continue;
-                    }
-                    let pull = t * t * (1.6 - 0.6 * t);
-                    let (dx, dy) = (thread.x - x, thread.y - y);
-                    let (sin, cos) = (thread.bend * (t * 2.4).min(1.0)).sin_cos();
-                    let away = 1.0 - pull;
-                    self.field.splat(
-                        x + (dx * cos - dy * sin) * away,
-                        y + (dx * sin + dy * cos) * away,
-                        1.6 - 0.35 * t,
-                        0.75,
-                    );
-                }
-                smooth(0.6, 1.4, clock) * (1.0 - smooth(1.5, RETURN_END, clock)) * 3.6
-            }
-        };
-        if swell > 0.3 {
-            self.field.splat(x, y, swell + 1.0, 1.6);
-        }
-    }
-
-    /// Spreads blood from cell to cell, the way ink runs through paper.
-    fn soak(&mut self) {
-        if matches!(self.flow, Flow::Return(_)) {
-            return;
-        }
-        let (width, height) = (self.before.width, self.before.height);
-        let clock = self.clock;
-        let hurry = 1.0 - 0.93 * smooth(SOAK_ALL - 0.9, SOAK_ALL, clock);
-        for row in 0..height {
-            for column in 0..width {
-                let index = row * width + column;
-                if self.reached[index] <= clock {
-                    continue;
-                }
-                let (x, y) = (column as isize * 2, row as isize * 2);
-                let wet = [(0, 0), (1, 0), (0, 1), (1, 1)]
-                    .iter()
-                    .any(|(dx, dy)| self.field.at(x + dx, y + dy) > 0.5);
-                let wait = self.absorbs[index] * hurry;
-                let ripe =
-                    |neighbor: usize, slower: f32| clock - self.reached[neighbor] > wait * slower;
-                let soaked = (clock > BURST)
-                    && ((row > 0 && ripe(index - width, 1.0))
-                        || (column > 0 && ripe(index - 1, 1.3))
-                        || (column + 1 < width && ripe(index + 1, 1.3))
-                        || (row + 1 < height && ripe(index + width, 3.0)));
-                if wet || soaked {
-                    self.reached[index] = clock;
-                }
-            }
-        }
+    fn is_wet(&self, column: usize, row: usize) -> bool {
+        let (x, y) = (column as isize * 2, row as isize * 2);
+        [(0, 0), (1, 0), (0, 1), (1, 1)]
+            .iter()
+            .any(|(dx, dy)| self.field.at(x + dx, y + dy) > EDGE)
     }
 
     /// Lit from the upper left. The surface comes from the slope of the field.
     fn shade(&self, x: isize, y: isize) -> Option<(f32, Color)> {
         let amount = self.field.at(x, y);
-        let cover = smooth(0.34, 0.62, amount);
+        let cover = smooth(EDGE, 0.62, amount);
         if cover <= 0.02 {
             return None;
         }
@@ -324,13 +153,28 @@ impl Motion {
     fn compose(&mut self, live: &RenderBuffer, live_style: &Style, kept: &[ScreenRect]) {
         self.frame.cells.clone_from(&live.cells);
         let width = live.width;
-        let returning = matches!(self.flow, Flow::Return(_));
-        for index in 0..live.cells.len() {
-            let (column, row) = (index % width, index / width);
+        let returning = self.blood.returns();
+        // A spill also colors cells without blood. A moment has nothing to do there.
+        let (columns, rows) = match self.area {
+            None => (0..width, 0..live.height),
+            Some(area) => {
+                let (columns, rows) = self.field.wet();
+                (
+                    columns.start.max(area.x)..columns.end.min(area.x + area.width).min(width),
+                    rows.start.max(area.y)..rows.end.min(area.y + area.height).min(live.height),
+                )
+            }
+        };
+        let cells = rows.flat_map(|row| columns.clone().map(move |column| (column, row)));
+        for (column, row) in cells {
+            let index = row * width + column;
+            if self.area.is_some() && !self.is_wet(column, row) {
+                continue;
+            }
             let cell = &live.cells[index];
             let (mut fg, mut bg) = resolve_cell_colors(&cell.style, live_style);
             let mut changed = false;
-            let since = self.clock - self.reached[index];
+            let since = self.blood.since(index);
             if since < 0.0 {
                 // Text that changed since then has no old colors of its own, so it
                 // gets the plain ones of the old page.
@@ -371,8 +215,18 @@ impl Motion {
             let target = &mut self.frame.cells[index];
             if self.solid[index] || !painted {
                 let cover = shades.iter().flatten().map(|shade| shade.0).sum::<f32>() / 4.0;
-                target.style.bg = Some(coarse(average(&colors, 0b1111)));
-                target.style.fg = Some(coarse(mix_color(fg, INK, smooth(0.3, 0.75, cover))));
+                let page = coarse(average(&colors, 0b1111));
+                let ink = coarse(mix_color(fg, INK, smooth(0.3, 0.75, cover)));
+                target.style.bg = Some(page);
+                target.style.fg = Some(if self.area.is_some() {
+                    // The user is working. Every word has to stay easy to read.
+                    *self
+                        .readable
+                        .entry((channels(ink), channels(page)))
+                        .or_insert_with(|| ensure_minimum_contrast(ink, page, READABLE))
+                } else {
+                    ink
+                });
             } else {
                 let (block, ink, paper) = quarters(&colors);
                 target.c = block;
@@ -385,12 +239,42 @@ impl Motion {
                 };
             }
         }
+        self.compose_letters(width);
         for rect in kept {
             for y in rect.y..(rect.y + rect.height).min(live.height) {
                 let cells =
                     y * width + rect.x.min(width)..y * width + (rect.x + rect.width).min(width);
                 self.frame.cells[cells.clone()].clone_from_slice(&live.cells[cells]);
             }
+        }
+    }
+
+    /// Cut letters fall behind the page. They keep away from the words, because a
+    /// letter in the gap between two words would change what the line says.
+    fn compose_letters(&mut self, width: usize) {
+        let clock = self.blood.clock();
+        for letter in self.blood.letters() {
+            let (column, row) = (letter.x.floor(), (letter.y / 2.0).floor());
+            if column < 0.0 || row < 0.0 {
+                continue;
+            }
+            let (column, row) = (column as usize, row as usize);
+            if self.area.is_none_or(|area| !area.contains(column, row)) {
+                continue;
+            }
+            let index = row * width + column;
+            let near = index - column.min(2)..=index + (width - 1 - column).min(2);
+            if self.solid[near].contains(&true) {
+                continue;
+            }
+            let age = letter.age(clock);
+            let cell = &mut self.frame.cells[index];
+            let page = cell.style.bg.unwrap_or(INK);
+            // Red on red needs a light letter, and a fading one goes dark.
+            let wet = distance(page, BLOOD) < distance(page, INK);
+            let ink = if wet { GLINT } else { FRESH };
+            cell.set_letter(&letter.glyph);
+            cell.style.fg = Some(coarse(mix_color(ink, CLOT, smooth(0.55, 1.0, age))));
         }
     }
 }
@@ -508,14 +392,19 @@ impl Editor {
                     .render_cursor_position()
                     .filter(|(x, y)| *x < frame.width && *y < frame.height)
                     .unwrap_or((frame.width / 2, frame.height / 3));
-                Box::new(Motion::new(
-                    frame,
-                    before_style,
-                    wound,
-                    returning,
-                    Instant::now(),
-                ))
+                let (width, height, now) = (frame.width, frame.height, Instant::now());
+                let blood = if returning {
+                    let mut solid = Vec::new();
+                    glyphs(&frame, &mut solid);
+                    Blood::drain(width, height, &solid, wound, now)
+                } else {
+                    Blood::spill(width, height, wound, now)
+                };
+                Box::new(Motion::new(blood, frame, before_style))
             });
+        self.blood.watch = Watch::new(crate::clipboard::over_ssh(|key| {
+            std::env::var_os(key).is_some_and(|value| !value.is_empty())
+        }));
         Ok(name)
     }
 
@@ -523,7 +412,7 @@ impl Editor {
     pub(super) fn present_frame(&mut self, buffer: &RenderBuffer) -> anyhow::Result<()> {
         let now = Instant::now();
         if let Some(mut motion) = self.blood.motion.take() {
-            if motion.fits(buffer) && !motion.is_over(now) {
+            if motion.fits(buffer) && !motion.blood.is_over(now) && self.shows_moments(&motion) {
                 motion.advance(buffer, now);
                 // Writing to the cells of a picture erases it, or names another one in
                 // tmux. The cursor has to be seen on every part of the page.
@@ -539,17 +428,24 @@ impl Editor {
                         height: 1,
                     });
                 }
+                if motion.area.is_some() {
+                    kept.extend(&buffer.overlay_rects);
+                }
                 motion.compose(buffer, &self.theme.style, &kept);
                 motion.last_frame = Some(now);
-                let result = self.flush_frame(&motion.frame);
-                self.blood.motion = Some(motion);
-                return result;
+                let sending = Instant::now();
+                self.flush_frame(&motion.frame)?;
+                if motion.area.is_none() || self.blood.watch.keeps_up(sending.elapsed(), now) {
+                    self.blood.motion = Some(motion);
+                    return Ok(());
+                }
             }
         }
         self.flush_frame(buffer)
     }
 
     pub(super) fn service_blood(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        self.watch_errors();
         let due = self
             .blood
             .motion

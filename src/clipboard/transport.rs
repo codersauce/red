@@ -47,6 +47,13 @@ struct Environment {
     term: String,
 }
 
+/// Whether the terminal is at the other end of an SSH connection.
+pub(crate) fn over_ssh(present: impl Fn(&str) -> bool) -> bool {
+    ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
+        .into_iter()
+        .any(present)
+}
+
 impl Environment {
     fn detect() -> Self {
         Self::from_env(std::io::stdout().is_terminal(), |key| {
@@ -55,12 +62,10 @@ impl Environment {
     }
 
     fn from_env(terminal: bool, value: impl Fn(&str) -> Option<String>) -> Self {
-        let present = |key| value(key).is_some_and(|value| !value.is_empty());
+        let present = |key: &str| value(key).is_some_and(|value| !value.is_empty());
         Self {
             terminal,
-            remote: ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"]
-                .iter()
-                .any(|key| present(key)),
+            remote: over_ssh(present),
             // Persistent Herdr panes may outlive the SSH connection that created them.
             herdr: value("HERDR_ENV").as_deref() == Some("1")
                 || value("TERM_PROGRAM").as_deref() == Some("herdr"),

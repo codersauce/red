@@ -1035,6 +1035,7 @@ impl Editor {
             }
         };
         self.committed_write(index);
+        self.bleed_saved();
         let severity = if plan.warning.is_some() {
             Severity::Warning
         } else {

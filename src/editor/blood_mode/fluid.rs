@@ -4,7 +4,7 @@
 //! most terminal fonts. Text is a porous medium: blood falls freely through blank
 //! space, piles up on words, and creeps through them.
 
-use std::f32::consts::TAU;
+use std::{f32::consts::TAU, ops::Range};
 
 /// Distance at which particles start to push and pull on each other.
 const REACH: f32 = 2.3;
@@ -55,6 +55,8 @@ pub(super) struct Fluid {
     pub floor: usize,
     pub gravity: f32,
     pub beads: Vec<Bead>,
+    /// Drops of a small wound that are not out yet.
+    waiting: Vec<Bead>,
     dice: Dice,
     heads: Vec<u32>,
     order: Vec<u32>,
@@ -69,6 +71,7 @@ impl Fluid {
             // Every screen takes about the same time to fall through.
             gravity: 1.5 * floor.max(16) as f32,
             beads: Vec::new(),
+            waiting: Vec::new(),
             dice: Dice::new(0xb100d),
             heads: Vec::new(),
             order: Vec::new(),
@@ -109,9 +112,47 @@ impl Fluid {
         }
     }
 
+    pub(super) fn len(&self) -> usize {
+        self.beads.len() + self.waiting.len()
+    }
+
+    /// Lets one drop out at `opens_at`. It runs down the page for `life` seconds.
+    pub(super) fn seep(&mut self, x: f32, y: f32, speed: (f32, f32), opens_at: f32, life: f32) {
+        self.waiting.push(Bead {
+            x,
+            y,
+            vx: speed.0,
+            vy: speed.1,
+            lands_at: opens_at,
+            dies_at: opens_at + life,
+            size: self.dice.between(1.0, 1.6),
+        });
+    }
+
+    /// Fast drops leave a short tail, so sprays look like threads and not like dust.
+    pub(super) fn drops(&self, now: f32, mut put: impl FnMut(f32, f32, f32, f32)) {
+        for bead in &self.beads {
+            // The last moments shrink a drop instead of removing it at once.
+            let left = ((bead.dies_at - now) * 4.0).clamp(0.3, 1.0);
+            put(bead.x, bead.y, bead.size * left, 0.62);
+            if now < bead.lands_at {
+                for (behind, thin) in [(0.012, 0.85), (0.026, 0.65)] {
+                    put(
+                        bead.x - bead.vx * behind,
+                        bead.y - bead.vy * behind,
+                        bead.size * thin,
+                        0.5,
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn step(&mut self, now: f32, solid: impl Fn(usize, usize) -> bool) {
         let (width, floor) = (self.width as f32, self.floor as f32);
         self.beads.retain(|bead| now < bead.dies_at);
+        let open = |bead: &mut Bead| now >= bead.lands_at;
+        self.beads.extend(self.waiting.extract_if(.., open));
         for bead in &mut self.beads {
             let flying = now < bead.lands_at;
             let inside =
@@ -214,24 +255,35 @@ impl Fluid {
 
 /// How much blood covers each quarter of a cell. Overlapping drops join into one
 /// surface. Positions are in pixels, and every pixel has two samples side by side.
-pub(super) struct Field {
+pub struct Field {
     width: usize,
     height: usize,
     amount: Vec<f32>,
+    /// Where drops were painted, as the first and last sample in each direction.
+    wet: Option<(usize, usize, usize, usize)>,
 }
 
 impl Field {
-    pub(super) fn new(columns: usize, rows: usize) -> Self {
+    pub fn new(columns: usize, rows: usize) -> Self {
         let (width, height) = (columns * 2, rows * 2);
         Self {
             width,
             height,
             amount: vec![0.0; width * height],
+            wet: None,
         }
     }
 
     pub(super) fn clear(&mut self) {
         self.amount.fill(0.0);
+        self.wet = None;
+    }
+
+    /// The columns and rows of the cells that can have blood in them.
+    pub(super) fn wet(&self) -> (Range<usize>, Range<usize>) {
+        self.wet.map_or((0..0, 0..0), |(left, top, right, bottom)| {
+            (left / 2..right.div_ceil(2), top / 2..bottom.div_ceil(2))
+        })
     }
 
     pub(super) fn splat(&mut self, x: f32, y: f32, radius: f32, strength: f32) {
@@ -239,6 +291,11 @@ impl Field {
         let top = (y - radius).floor().max(0.0) as usize;
         let right = (((x + radius) * 2.0).ceil().max(0.0) as usize).min(self.width);
         let bottom = ((y + radius).ceil().max(0.0) as usize).min(self.height);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let (l, t, r, b) = self.wet.unwrap_or((left, top, right, bottom));
+        self.wet = Some((l.min(left), t.min(top), r.max(right), b.max(bottom)));
         for sy in top..bottom {
             for sx in left..right {
                 let dx = (sx as f32 + 0.5) / 2.0 - x;
@@ -251,26 +308,7 @@ impl Field {
         }
     }
 
-    /// Fast drops leave a short tail, so sprays look like threads and not like dust.
-    pub(super) fn beads(&mut self, fluid: &Fluid, now: f32) {
-        for bead in &fluid.beads {
-            // The last moments shrink a drop instead of removing it at once.
-            let left = ((bead.dies_at - now) * 4.0).clamp(0.3, 1.0);
-            self.splat(bead.x, bead.y, bead.size * left, 0.62);
-            if now < bead.lands_at {
-                for (behind, thin) in [(0.012, 0.85), (0.026, 0.65)] {
-                    self.splat(
-                        bead.x - bead.vx * behind,
-                        bead.y - bead.vy * behind,
-                        bead.size * thin,
-                        0.5,
-                    );
-                }
-            }
-        }
-    }
-
-    pub(super) fn at(&self, x: isize, y: isize) -> f32 {
+    pub fn at(&self, x: isize, y: isize) -> f32 {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
         self.amount[y * self.width + x]
