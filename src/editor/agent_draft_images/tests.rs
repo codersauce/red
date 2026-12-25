@@ -203,6 +203,46 @@ async fn typed_text_waits_for_a_slow_picture_and_lands_behind_it() {
     assert_eq!(first_prompt(&editor), "see [Image #1] ok!");
 }
 
+#[tokio::test]
+async fn an_embedded_editor_replays_what_was_typed_during_a_slow_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut editor = editor(MarkdownImagesMode::Kitty);
+    editor.config.plugins.clear();
+    let mut core = crate::editor::DetachedEditorCore::embedded(editor)
+        .await
+        .unwrap();
+    // The window can tick before the next key, or not.
+    for ticks in [true, false] {
+        open_first_prompt(&mut core.editor, "see");
+        let (sender, picture_to_come) = mpsc::channel();
+        core.editor.clipboard = Box::new(SlowClipboard(Some(picture_to_come).into()));
+        core.editor
+            .paste_draft_image_into(&control_v(), dir.path())
+            .unwrap();
+        core.input(window_key('o')).await.unwrap();
+        core.input(window_key('k')).await.unwrap();
+        assert_eq!(first_prompt(&core.editor), "see");
+
+        sender.send(picture(40, 20)).unwrap();
+        core.editor.finish_picture_paste();
+        if ticks {
+            core.tick().await.unwrap();
+            assert!(first_prompt(&core.editor).ends_with("] ok"));
+        }
+        core.input(window_key('!')).await.unwrap();
+        let text = first_prompt(&core.editor);
+        assert!(text.starts_with("see [Image #") && text.ends_with("] ok!"));
+    }
+}
+
+fn window_key(character: char) -> crate::session_ipc::InputEvent {
+    crate::session_ipc::InputEvent::Key {
+        code: crate::session_ipc::KeyCode::Character(character),
+        modifiers: Vec::new(),
+        key_kind: crate::session_ipc::KeyKind::Press,
+    }
+}
+
 #[test]
 fn a_clipboard_that_fails_leaves_the_draft_alone() {
     let dir = tempfile::tempdir().unwrap();

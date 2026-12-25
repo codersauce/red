@@ -2293,7 +2293,43 @@ impl DetachedEditorCore {
             .service_background(&mut self.render_buffer, &mut self.runtime)
             .await?;
         self.stopped |= self.editor.take_deferred_quit();
+        self.replay_held_input().await
+    }
+
+    /// Handles what was typed while a picture was pasted. The terminal's event loop
+    /// does the same with its own queue.
+    async fn replay_held_input(&mut self) -> anyhow::Result<()> {
+        let mut events = VecDeque::new();
+        while !self.stopped {
+            // One of these events can start another paste, which holds the rest.
+            self.editor.picture_paste.release_into(&mut events);
+            let Some(event) = events.pop_front() else {
+                break;
+            };
+            self.process_event(event).await?;
+        }
         Ok(())
+    }
+
+    /// Returns whether background work was done as well.
+    async fn process_event(&mut self, event: Event) -> anyhow::Result<bool> {
+        let processed = self
+            .editor
+            .process_editor_event(
+                event,
+                &mut self.render_buffer,
+                &mut self.runtime,
+                EventRenderMode::CoalescedNavigation,
+            )
+            .await?;
+        self.stopped = processed.quit;
+        if processed.navigation_deferred {
+            self.editor
+                .finish_navigation_batch(&mut self.render_buffer, &mut self.runtime)
+                .await?;
+            self.stopped |= self.editor.take_deferred_quit();
+        }
+        Ok(processed.navigation_deferred)
     }
 
     #[must_use]
@@ -2401,22 +2437,8 @@ impl DetachedEditorCore {
                     detached_input_to_crossterm(event)
                 }
             };
-            let processed = self
-                .editor
-                .process_editor_event(
-                    event,
-                    &mut self.render_buffer,
-                    &mut self.runtime,
-                    EventRenderMode::CoalescedNavigation,
-                )
-                .await?;
-            self.stopped = processed.quit;
-            if processed.navigation_deferred {
-                self.editor
-                    .finish_navigation_batch(&mut self.render_buffer, &mut self.runtime)
-                    .await?;
-                self.stopped |= self.editor.take_deferred_quit();
-            } else {
+            self.replay_held_input().await?;
+            if !self.stopped && !self.process_event(event).await? {
                 self.service_background().await?;
             }
             if self.editor.persist_session_snapshot(/*force*/ false) {
