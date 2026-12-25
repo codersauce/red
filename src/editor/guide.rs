@@ -175,6 +175,8 @@ struct Late {
     fact: usize,
     /// Whether the result is a place worth naming.
     place: bool,
+    /// For a save, the files that have to be on disk afterwards.
+    saves: Option<Vec<BufferId>>,
     look: Look,
 }
 
@@ -1053,7 +1055,17 @@ impl Editor {
                     self.guide.layer.exchange.offers.push(label);
                 }
                 Step::HandOver(_) => self.guide.layer.exchange.agent_offered = true,
-                Step::Refused(why) => log!("guide: refused {why}"),
+                Step::Refused { why, acts } => {
+                    log!("guide: refused {why}");
+                    if acts {
+                        self.guide.broken = true;
+                        self.note_guide_fact(Fact {
+                            done: false,
+                            text: "Red could not read one of the steps".into(),
+                            ..Fact::default()
+                        });
+                    }
+                }
             }
         };
         if self.guide.layer.exchange.note != note {
@@ -1176,20 +1188,30 @@ impl Editor {
         let Some(late) = &self.guide.late else {
             return;
         };
-        let arrived = self.late_print(late.window, late.buffer) != late.before;
-        if !arrived && late.until > Instant::now() {
+        let changed = self.late_print(late.window, late.buffer) != late.before;
+        // Formatting changes the text before the file is written, and that can fail.
+        let (over, worked) = match &late.saves {
+            Some(files) => {
+                let over = !self.save_is_pending(files);
+                (over, over && !self.has_unsaved(files))
+            }
+            None => (changed, changed),
+        };
+        if !over && late.until > Instant::now() {
             return;
         }
         let late = self.guide.late.take().expect("checked above");
         self.guide.dirty = true;
-        if arrived {
+        if changed {
+            self.note_guide_change(late.window, late.buffer, late.text);
+            self.light_up_changes(&late.look, None, Tone::Ember);
+        }
+        if worked {
             let name = self.guide_window_name(late.window);
             let line = self
                 .window_manager
                 .window(late.window)
                 .map_or(0, |window| window.cursor_line() + 1);
-            self.note_guide_change(late.window, late.buffer, late.text);
-            self.light_up_changes(&late.look, None, Tone::Ember);
             if let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) {
                 fact.done = true;
                 if late.place {
@@ -1200,11 +1222,25 @@ impl Editor {
             self.guide.broken = true;
             let message = self.message_after_command().map(|(_, text)| text);
             if let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) {
-                let why = message.unwrap_or_else(|| "nothing changed".into());
+                let why = message.unwrap_or_else(|| match late.saves {
+                    Some(_) => "not saved yet".into(),
+                    None => "nothing changed".into(),
+                });
                 fact.told = Some(fact.text.clone());
                 fact.text = format!("{}: {why}", fact.text);
             }
         }
+    }
+
+    /// Whether a save still waits for a language server to format the text.
+    fn save_is_pending(&self, files: &[BufferId]) -> bool {
+        files.iter().any(|id| self.has_pending_format_save(*id))
+    }
+
+    fn has_unsaved(&self, files: &[BufferId]) -> bool {
+        self.buffer_manager
+            .iter()
+            .any(|file| files.contains(&file.id()) && file.is_dirty())
     }
 
     // Asking first ---------------------------------------------------------------
@@ -1955,10 +1991,21 @@ impl Editor {
         }
 
         let changed = self.guide_fingerprint() != before;
-        let unsaved = self
-            .buffer_manager
-            .iter()
-            .any(|file| file.id() == acted_on && file.is_dirty());
+        let saves = match command.id.as_str() {
+            "file.save" | SAVE_AND_QUIT => Some(vec![acted_on]),
+            "file.save_all" => Some(
+                self.buffer_manager
+                    .iter()
+                    .filter(|file| !file.terminal)
+                    .map(|file| file.id())
+                    .collect(),
+            ),
+            _ => None,
+        };
+        let problem = message.as_ref().is_some_and(|(problem, _)| *problem);
+        let save_waits = saves
+            .as_ref()
+            .is_some_and(|files| !problem && self.save_is_pending(files));
         let mut key = entry.shortcuts.first().cloned().or_else(|| {
             let colon = entry.colon.as_ref()?;
             Some(format!(":{}", colon.trim_start_matches(':')))
@@ -2011,20 +2058,17 @@ impl Editor {
                 (false, said("nothing to change"))
             }
             Some(Effect::Lasts | Effect::Discards) | None => {
-                let saves = ["file.save", "file.save_all"].contains(&command.id.as_str());
+                let unsaved = saves.as_ref().is_some_and(|files| self.has_unsaved(files));
                 let stays = matches!(action, Action::Quit(_)) || command.id == SAVE_AND_QUIT;
-                let failed = (saves && unsaved)
-                    || (stays && !self.guide.quit)
-                    || message.as_ref().is_some_and(|(problem, _)| *problem);
-                // Without a message a save may still be on its way.
-                self.guide.broken |= failed && !(saves && message.is_none());
+                let failed = unsaved || (stays && !self.guide.quit) || problem;
+                self.guide.broken |= failed && !save_waits;
                 match (&message, failed) {
+                    // Formatting before a save can take a moment.
+                    _ if save_waits => (false, title.clone()),
                     (_, false) if acts_on_text(&command.id, entry.effect) => {
                         (true, format!("{title}: {}", self.guide_window_name(window)))
                     }
                     (None, false) => (true, title.clone()),
-                    // Formatting before a save can take a moment.
-                    (None, true) if saves => (false, title.clone()),
                     _ => (!failed, said("it did not work")),
                 }
             }
@@ -2043,6 +2087,7 @@ impl Editor {
                 text,
                 fact: self.guide.layer.exchange.facts.len(),
                 place: matches!(entry.effect, Some(Effect::Moves | Effect::Edits)),
+                saves,
                 look: self.guide_look(),
             });
         }
@@ -2149,6 +2194,14 @@ impl Editor {
         if let Some(only_in) = only_in {
             paths.retain(|path| path.ends_with(only_in));
         }
+        // An open file decides itself: it can have changes that are not on disk.
+        paths.retain(|path| {
+            let open = self.buffer_manager.iter().position(|file| {
+                let name = file.file.as_deref().map(std::path::Path::new);
+                name.is_some_and(|name| crate::utils::same_file_path(name, path))
+            });
+            open.is_none_or(|index| self.exact_definition(index, name).is_some())
+        });
         let local = |path: &std::path::Path| {
             let path = path.strip_prefix(&root).unwrap_or(path);
             path.to_string_lossy().into_owned()
@@ -2177,16 +2230,20 @@ impl Editor {
         };
         self.guide_land(first, Some(path), 1, 0, buffer, runtime)
             .await?;
-        // The open buffer decides: it can have changes that are not on disk.
-        let found = self.definitions_in_buffer(self.buffer_manager.active_index(), name);
-        let (line, column) = found
-            .first()
-            .map_or((1, 0), |one| (one.line + 1, one.column));
-        self.guide_land(first, None, line, column, buffer, runtime)
+        let Some(found) = self.exact_definition(self.buffer_manager.active_index(), name) else {
+            // The file changed since the search.
+            self.guide.broken = true;
+            return Ok(Fact {
+                done: false,
+                text: format!("No “{name}” in {} any more", local(path)),
+                told: Some(format!("No “{name}” in {} any more", name_of(path))),
+                key: None,
+            });
+        };
+        let line = found.line + 1;
+        self.guide_land(first, None, line, found.column, buffer, runtime)
             .await?;
-        self.guide.definition = found
-            .first()
-            .map(|one| (self.current_buffer().id(), one.line, one.lines));
+        self.guide.definition = Some((self.current_buffer().id(), found.line, found.lines));
         for other in paths.iter().skip(1).take(3) {
             let other = local(other);
             self.offer_guide_place(
@@ -2201,6 +2258,16 @@ impl Editor {
             told: Some(format!("Opened {}, line {line}", name_of(path))),
             key: None,
         })
+    }
+
+    /// Never a name that is only similar.
+    fn exact_definition(
+        &self,
+        index: usize,
+        name: &str,
+    ) -> Option<crate::explore::NamedDefinition> {
+        let found = self.definitions_in_buffer(index, name);
+        found.into_iter().next().filter(|one| one.exact)
     }
 
     fn definitions_in_buffer(

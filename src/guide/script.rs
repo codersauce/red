@@ -58,8 +58,12 @@ pub(crate) enum Step {
     Undo,
     /// Suggest continuing in the agent window.
     HandOver(String),
-    /// A step red cannot read. Shown in the log, never to the user.
-    Refused(String),
+    /// A step red cannot read. The log says which.
+    Refused {
+        why: String,
+        /// It could have done something that the next steps rely on.
+        acts: bool,
+    },
 }
 
 /// Splits a stream into steps and prose.
@@ -142,7 +146,10 @@ fn read_step(line: &str) -> Option<Step> {
         )),
         _ => Err("unknown step".to_string()),
     };
-    Some(step.unwrap_or_else(|error| Step::Refused(format!("{line}: {error}"))))
+    Some(step.unwrap_or_else(|error| Step::Refused {
+        why: format!("{line}: {error}"),
+        acts: !["point", "offer"].contains(&verb),
+    }))
 }
 
 #[cfg(test)]
@@ -186,10 +193,16 @@ mod tests {
 
     #[test]
     fn unknown_steps_are_refused_rather_than_guessed() {
-        for line in [">do\n", ">point nowhere | x\n", ">point w1\n", ">run ls\n"] {
+        for (line, acts) in [
+            (">do\n", true),
+            (">do cursor.go_to main\n", true),
+            (">run ls\n", true),
+            (">point nowhere | x\n", false),
+            (">point w1\n", false),
+        ] {
             let steps = Script::default().push(line);
             assert!(
-                matches!(steps.as_slice(), [Step::Refused(_)]),
+                matches!(steps.as_slice(), [Step::Refused { acts: found, .. }] if *found == acts),
                 "{line}: {steps:?}"
             );
         }

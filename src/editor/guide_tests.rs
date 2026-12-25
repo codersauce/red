@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     buffer::Buffer,
     config::Config,
-    editor::EventRenderMode,
+    editor::{EventRenderMode, PendingLspEdit, PendingLspFormatSave},
     guide::voice::Speaker,
     lsp::LspManager,
     theme::{Style, Theme},
@@ -1332,6 +1332,120 @@ async fn nothing_is_thrown_away_after_a_save_that_failed() {
     assert!(!h.editor.take_deferred_quit());
     assert!(h.editor.current_buffer().is_dirty());
     assert!(h.shows("Not done: "), "{:#?}", h.rows());
+}
+
+/// Formatting before a save changes the text first. Writing it can still fail.
+#[tokio::test]
+async fn a_save_that_waits_for_formatting_counts_only_when_the_file_is_written() {
+    for (command, written) in [
+        ("file.save", false),
+        ("file.save_all", false),
+        ("file.save", true),
+        ("file.save_all", true),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("notes.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let mut h = Harness::new();
+        h.run(Action::OpenFile(path.to_string_lossy().into_owned()))
+            .await;
+        h.run(Action::JoinLines(2)).await;
+        // The other file has no changes that could be lost.
+        h.editor.buffer_manager[0].dirty = false;
+        let index = h.editor.buffer_manager.active_index();
+
+        // Like the real command with a language server: it asks and writes nothing yet.
+        let commands = &mut h.editor.guide.catalog.commands;
+        let save = commands.iter_mut().find(|c| c.id == command).unwrap();
+        save.action = Action::Refresh;
+        let file = h.editor.current_buffer();
+        let uri = file.uri().unwrap().unwrap();
+        let pending =
+            PendingLspEdit::new(file.id(), file.revision(), uri).with_save(PendingLspFormatSave {
+                save_as: None,
+                previous_file: None,
+                retry_invalid_edits: false,
+            });
+        h.editor.pending_lsp_edit_requests.insert(7, pending);
+        h.ask("save and quit").await;
+        h.answer(&format!(">do {command}\n>do file.force_quit\nBye."))
+            .await;
+        h.say_yes().await;
+        assert!(h.editor.guide.late.is_some(), "{:#?}", h.rows());
+
+        // The server's edits arrive while the file is not written yet.
+        h.run(Action::JoinLines(2)).await;
+        h.settle().await;
+        assert!(h.editor.guide.late.is_some(), "{:#?}", h.rows());
+        assert!(!h.editor.take_deferred_quit());
+
+        h.editor.pending_lsp_edit_requests.clear();
+        if written {
+            h.editor.buffer_manager[index].write(None, false).unwrap();
+        }
+        h.settle().await;
+        assert!(h.editor.guide.late.is_none());
+        assert_eq!(h.editor.take_deferred_quit(), written, "{command}");
+        assert_eq!(h.editor.buffer_manager[index].is_dirty(), !written);
+        if !written {
+            assert!(h.shows("not saved yet"), "{:#?}", h.rows());
+            assert!(h.shows("Not done: "), "{:#?}", h.rows());
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_edited_after_a_step_that_red_could_not_read() {
+    let (mut h, file) = with_code().await;
+    let before = h.text(file);
+    h.ask("comment out main").await;
+    // Without the bar, this names no place.
+    h.answer(">do cursor.go_to main\n>do edit.comment\nCommented out.")
+        .await;
+    assert_eq!(h.text(file), before);
+    assert!(
+        h.shows("could not read one of the steps"),
+        "{:#?}",
+        h.rows()
+    );
+    assert!(!h.shows("Commented out."));
+
+    // A pointer that leads nowhere changes nothing for the others.
+    h.ask("comment out main").await;
+    h.answer(">point nowhere | here\n>do cursor.go_to | main\n>do edit.comment\nDone.")
+        .await;
+    assert_ne!(h.text(file), before, "{:#?}", h.rows());
+}
+
+/// The file on disk still has the function, but the user renamed it and did not save.
+#[tokio::test]
+async fn an_open_file_with_changes_decides_what_it_defines() {
+    let project = tempfile::tempdir().unwrap();
+    let git = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(project.path())
+        .status()
+        .unwrap();
+    assert!(git.success());
+    let path = |name: &str| project.path().join(name).to_string_lossy().into_owned();
+    std::fs::write(path("start.rs"), "fn start() {}\n").unwrap();
+    std::fs::write(path("parts.rs"), "fn first() {}\nfn launch() {}\n").unwrap();
+    let mut h = Harness::new();
+    h.run(Action::OpenFile(path("parts.rs"))).await;
+    h.run(Action::MoveTo(3, 2)).await;
+    h.run(Action::InsertString("old_".into())).await;
+    let parts = h.editor.buffer_manager.active_index();
+    let changed = h.editor.buffer_manager[parts].contents();
+    assert!(changed.contains("old_launch"), "{changed}");
+    h.run(Action::OpenFile(path("start.rs"))).await;
+    h.settle().await;
+
+    h.ask("comment out launch").await;
+    h.answer(">do cursor.go_to | launch\n>do edit.comment all\nDone.")
+        .await;
+    assert!(h.shows("No “launch” in this project"), "{:#?}", h.rows());
+    assert_eq!(h.editor.buffer_manager[parts].contents(), changed);
+    assert_eq!(h.editor.current_buffer().contents(), "fn start() {}\n");
 }
 
 #[tokio::test]

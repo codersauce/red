@@ -1686,7 +1686,6 @@ impl WindowManager {
     }
 
     /// Exchange neighboring leaf views while preserving the split tree and its geometry.
-    #[cfg(feature = "helix")]
     pub fn swap_adjacent(&mut self, direction: Direction) -> Option<()> {
         let target = self.find_window_in_direction(direction)?;
         let active = self.active_window_id();

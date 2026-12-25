@@ -223,7 +223,7 @@ pub(super) fn spoken_name(name: &str) -> String {
 
 /// Finds the definitions of a name in one file, in source order.
 ///
-/// Much cheaper than [`analyze`], so it also works on very large files. Exact names
+/// Much cheaper than a full analysis, so it also works on very large files. Exact names
 /// win; only without one are there names that have the wanted words among others.
 /// `None` when the language has no grammar here.
 pub fn definitions_named(
