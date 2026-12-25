@@ -2,7 +2,7 @@
 
 use super::REPEAT_HOST_CHANGE;
 use crate::editor::{
-    with_line_ending, Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextRange,
+    set_line_ending, Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextRange,
 };
 use crossterm::event::{Event, KeyCode, KeyModifiers};
 use vimlet::{
@@ -315,7 +315,14 @@ impl Editor {
         let typed =
             self.is_insert() || matches!(transaction, Transaction::Continue | Transaction::End);
         if typed || !visual && matches!(semantic, Some(vimlet::Action::ReplaceChar('\n'))) {
-            self.adopt_line_endings(&mut edits, &mut cursor);
+            self.adopt_line_endings(&mut edits, &mut cursor, None);
+        } else if paste {
+            let ending = edits
+                .iter()
+                .find_map(|edit| self.put_line_ending(&edit.inserted));
+            if ending.is_some() {
+                self.adopt_line_endings(&mut edits, &mut cursor, ending);
+            }
         }
         let inserting = self.is_insert().then(|| self.cursor_text_position());
         if inserting.is_some() {
@@ -428,20 +435,22 @@ impl Editor {
         })
     }
 
-    /// Vimlet starts typed and repeated lines with a line feed. Uses the ending of the line
-    /// that each edit is on instead, and keeps `cursor` on the same character.
-    fn adopt_line_endings(&self, edits: &mut [AppliedEdit], cursor: &mut ByteOffset) {
+    /// Vimlet starts typed and repeated lines with a line feed. Uses `ending` or that of the
+    /// line that each edit is on instead, and keeps `cursor` on the same character.
+    fn adopt_line_endings(
+        &self,
+        edits: &mut [AppliedEdit],
+        cursor: &mut ByteOffset,
+        ending: Option<&str>,
+    ) {
         let (mut removed, mut inserted) = (0, 0);
         for edit in edits {
             let start = edit.range.start.0;
             let Some(position) = self.current_buffer().byte_idx_to_position(start) else {
                 continue;
             };
-            let text = with_line_ending(
-                &edit.inserted.replace("\r\n", "\n"),
-                self.line_ending_near(position.line),
-            )
-            .into_owned();
+            let ending = ending.unwrap_or_else(|| self.line_ending_near(position.line));
+            let text = set_line_ending(&edit.inserted, ending).into_owned();
             cursor.0 =
                 follow_line_endings(cursor.0, start + inserted - removed, &edit.inserted, &text);
             edit.inserted = text;

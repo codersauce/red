@@ -61,6 +61,7 @@ impl Placement {
             Self::Insert => piece.chars,
             Self::Paste(MultiCursorPasteAnchor::Before) => 0,
             Self::Paste(MultiCursorPasteAnchor::After) => piece.chars.saturating_sub(1),
+            Self::FirstLine if piece.text.starts_with("\r\n") => 2,
             Self::FirstLine => usize::from(piece.text.starts_with('\n')),
         };
         CharRange::new(start + offset, start + offset)
@@ -1012,7 +1013,7 @@ impl Editor {
         targets: Vec<CharRange>,
         content: &Content,
     ) -> bool {
-        let lines = content.text.lines().collect::<Vec<_>>().join("\n");
+        let lines = trim_line_ending(&content.text);
         if lines.is_empty() {
             return false;
         }
@@ -1023,12 +1024,12 @@ impl Editor {
             .map(|range| self.current_buffer().char_idx_to_position(range.start).line)
             .collect::<Vec<_>>();
         let active_source_line = source_lines.get(active).copied();
-        let prefixed = format!("\n{lines}");
-        let suffixed = format!("{lines}\n");
-        let prefix = Piece::new(&prefixed);
-        let suffix = Piece::new(&suffixed);
-        let mut replacements = Vec::with_capacity(targets.len());
         let last = self.current_buffer().len();
+        let prefixed = format!("{}{lines}", self.line_ending_near(last));
+        let suffixed = &content.text;
+        let prefix = Piece::new(&prefixed);
+        let suffix = Piece::new(suffixed);
+        let mut replacements = Vec::with_capacity(targets.len());
         let unterminated = self
             .current_buffer()
             .get(last)
@@ -1128,6 +1129,10 @@ impl Editor {
         placement: Placement,
     ) {
         let selected = self.cursor_selections().active_index();
+        let pieces: Vec<_> = pieces.into_iter().take(targets.len()).collect();
+        let put_ending = pieces
+            .iter()
+            .find_map(|piece| self.put_line_ending(piece.text));
         let mut pieces = pieces.into_iter();
         let mut order = targets
             .iter()
@@ -1163,19 +1168,20 @@ impl Editor {
             if let Some(piece) = piece {
                 covered = target.end;
                 let target_range = target.text_range(self.current_buffer());
-                let (text, piece) = if matches!(placement, Placement::Insert) {
-                    let text = self.with_line_ending_near(piece.text, target_range.start.line);
-                    let chars = text.chars().count();
-                    (text, Piece { chars, ..piece })
-                } else {
-                    (Cow::Borrowed(piece.text), piece)
+                let text = match (placement, put_ending) {
+                    (Placement::Insert, _) => {
+                        self.with_line_ending_near(piece.text, target_range.start.line)
+                    }
+                    (_, Some(ending)) => super::set_line_ending(piece.text, ending),
+                    (_, None) => Cow::Borrowed(piece.text),
                 };
-                edits.push((target_range, text));
+                let piece = Piece::new(&text);
                 updated[index] = placement.range(start, piece);
                 if let Some(typed) = typed.get_mut(index) {
                     *typed += piece.chars;
                 }
                 shift += piece.chars as isize - (target.end - target.start) as isize;
+                edits.push((target_range, text));
             } else {
                 // A short block register leaves the unmatched source intact.
                 updated[index] = CharRange::new(start, start + (target.end - target.start));
