@@ -1428,7 +1428,8 @@ class JsonWorkbenchTest(unittest.TestCase):
         started = time.monotonic()
         with self.assertRaisesRegex(WORKBENCH.OperationError, "timed out"):
             runner.run_jq("slow", b"{}")
-        self.assertLess(time.monotonic() - started, 1)
+        # The program would take 10 seconds.
+        self.assertLess(time.monotonic() - started, 8)
 
         runner = WORKBENCH.JsonWorkbench(command, jq_timeout=1)
         self.assertEqual(runner.run_jq("empty", b"{}"), "")

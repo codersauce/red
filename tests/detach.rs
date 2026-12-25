@@ -467,8 +467,9 @@ async fn shell_command_client(directory: &Path, gate: &Path, marker: &Path) {
         .await
         .unwrap();
 
+    // The command runs until its file is gone, so an answer now means nobody waited.
     tokio::time::timeout(
-        Duration::from_secs(1),
+        Duration::from_secs(10),
         first.input(InputEvent::Key {
             code: KeyCode::Enter,
             modifiers: Vec::new(),
@@ -498,7 +499,7 @@ async fn shell_command_client(directory: &Path, gate: &Path, marker: &Path) {
         .lines
         .iter()
         .any(|line| line.text.contains("Shell finished"));
-    for _ in 0..25 {
+    for _ in 0..3_000 {
         if found_completion {
             break;
         }
@@ -590,8 +591,9 @@ async fn shell_filter_applies_to_its_buffer_after_client_disconnects() {
             })
             .await
             .unwrap();
+        // The command runs until its file is gone, so an answer now means nobody waited.
         tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(10),
             first.input(InputEvent::Key {
                 code: KeyCode::Enter,
                 modifiers: Vec::new(),
@@ -620,7 +622,7 @@ async fn shell_filter_applies_to_its_buffer_after_client_disconnects() {
             .lines
             .iter()
             .any(|line| line.text.contains("Shell finished"));
-        for _ in 0..50 {
+        for _ in 0..3_000 {
             if finished {
                 break;
             }

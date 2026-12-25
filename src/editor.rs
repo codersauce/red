@@ -1834,7 +1834,7 @@ pub struct Editor {
     /// Reading tools: symbol follow, skeleton dimming, and the context sidebar.
     explore: crate::explore::Session,
     #[cfg(test)]
-    explore_index_pause: Option<std::sync::mpsc::Receiver<()>>,
+    explore_pause: Option<std::sync::mpsc::Receiver<()>>,
     explore_index: Option<explore_ui::ExploreIndexRun>,
     explore_buffer_parse: Option<explore_ui::ExploreBufferParse>,
     explore_buffer_parse_next: Option<explore_ui::ExploreBufferSnapshot>,
@@ -3933,7 +3933,7 @@ impl Editor {
             syntax_indentation,
             explore: crate::explore::Session::default(),
             #[cfg(test)]
-            explore_index_pause: None,
+            explore_pause: None,
             explore_index: None,
             explore_buffer_parse: None,
             explore_buffer_parse_next: None,
