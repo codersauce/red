@@ -179,6 +179,22 @@ pub struct Request {
 static ID: AtomicUsize = AtomicUsize::new(1);
 
 impl Request {
+    /// Whether this only asks about the text, so that it can be asked again or dropped.
+    pub(crate) fn is_question(&self) -> bool {
+        matches!(
+            self.method.as_str(),
+            "textDocument/completion"
+                | "textDocument/declaration"
+                | "textDocument/definition"
+                | "textDocument/documentSymbol"
+                | "textDocument/hover"
+                | "textDocument/implementation"
+                | "textDocument/references"
+                | "textDocument/signatureHelp"
+                | "textDocument/typeDefinition"
+        )
+    }
+
     /// Creates a request with the next process-wide correlation ID.
     pub fn new(method: &str, params: Value) -> Request {
         Request {

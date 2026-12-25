@@ -13454,6 +13454,11 @@ impl Editor {
                 .pending_completions
                 .get(&id)
                 .is_none_or(|pending| self.snapshot_for_completion_response(pending).is_some()),
+            // Jump only to the last one that the user asked for.
+            "textDocument/definition" => {
+                let asked = &self.pending_definition_requests;
+                !asked.contains(&id) || asked.iter().all(|newer| *newer <= id)
+            }
             _ => true,
         }
     }
@@ -14063,6 +14068,8 @@ impl Editor {
             request.method.as_str(),
             "textDocument/completion" | "textDocument/diagnostic" | "textDocument/inlayHint"
         ) || matches!(error.code, -32800 | -32802)
+            // Red asks again, unless the user has moved on.
+            || error.is_content_modified() && request.is_question()
         {
             return true;
         }
@@ -45409,6 +45416,40 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
             .last_error
             .as_deref()
             .is_some_and(|error| error.contains("timed out")));
+    }
+
+    #[test]
+    fn a_newer_question_replaces_only_one_of_the_same_owner() {
+        let mut editor = test_editor(80, 10);
+        editor.pending_definition_requests.extend([3, 5]);
+        editor.track_hover(7);
+        for (id, method, wanted) in [
+            (3, "textDocument/definition", false),
+            (5, "textDocument/definition", true),
+            // Asked by the agent.
+            (4, "textDocument/definition", true),
+            (6, "textDocument/hover", false),
+            (7, "textDocument/hover", true),
+            (8, "textDocument/documentSymbol", true),
+        ] {
+            assert_eq!(editor.wants_answer(id, method), wanted, "{id} {method}");
+        }
+    }
+
+    #[test]
+    fn an_outdated_question_ends_quietly_but_a_failed_edit_does_not() {
+        for (method, quiet) in [
+            ("textDocument/definition", true),
+            ("textDocument/completion", true),
+            ("textDocument/rename", false),
+        ] {
+            let mut editor = test_editor(80, 10);
+            let request = crate::lsp::Request::new(method, json!({}));
+            let error = crate::lsp::ResponseError::content_modified(request);
+            editor.handle_lsp_message(&InboundMessage::Error(error), Some(method.to_string()));
+            assert_eq!(editor.last_error.is_none(), quiet, "{method}");
+            assert_eq!(editor.notifications.records().len(), usize::from(!quiet));
+        }
     }
 
     #[test]

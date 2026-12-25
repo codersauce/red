@@ -1190,19 +1190,7 @@ impl RealLspClient {
     /// `ContentModified`. rust-analyzer does so while it loads a project, whenever its own
     /// data changes. Other servers use this code with a message about what is wrong.
     fn retry_broken_off(&mut self, request: &Request, error: &ResponseError) -> bool {
-        let is_question = matches!(
-            request.method.as_str(),
-            "textDocument/completion"
-                | "textDocument/declaration"
-                | "textDocument/definition"
-                | "textDocument/documentSymbol"
-                | "textDocument/hover"
-                | "textDocument/implementation"
-                | "textDocument/references"
-                | "textDocument/signatureHelp"
-                | "textDocument/typeDefinition"
-        );
-        if !error.is_content_modified() || !is_question || self.is_outdated(request) {
+        if !error.is_content_modified() || !request.is_question() || self.is_outdated(request) {
             return false;
         }
         let question = self.broken_off.questions.entry(request.id).or_default();
@@ -1214,17 +1202,12 @@ impl RealLspClient {
         true
     }
 
-    /// Whether the text has changed since the question, a newer one of its kind is open, or
-    /// nobody waits for the answer.
+    /// Whether the text has changed since the question, or nobody waits for the answer.
     fn is_outdated(&self, request: &Request) -> bool {
         let uri = request.params.pointer("/textDocument/uri");
         uri.and_then(Value::as_str)
             .and_then(|uri| self.broken_off.changes.get(uri))
             .is_some_and(|changed| *changed > request.timestamp)
-            || self
-                .pending_responses
-                .values()
-                .any(|newer| newer.method == request.method && newer.id > request.id)
             || self
                 .broken_off
                 .questions
@@ -4272,6 +4255,33 @@ mod test {
     }
 
     #[tokio::test]
+    async fn questions_about_several_documents_are_all_asked_again() {
+        let (mut client, mut requests, responses) = diagnostic_test_client(DIAGNOSTIC_URI);
+        let mut ids = Vec::new();
+        for uri in [DIAGNOSTIC_URI, "file:///tmp/other.rs"] {
+            let params = json!({ "textDocument": { "uri": uri } });
+            let method = "textDocument/documentSymbol";
+            ids.push(client.send_request(method, params, false).await.unwrap());
+            requests.recv().await.unwrap();
+        }
+        for id in &ids {
+            let error = diagnostic_error(*id, -32801, None);
+            responses.send(error).await.unwrap();
+            assert!(client.recv_response().await.unwrap().is_none());
+        }
+        for question in client.broken_off.questions.values_mut() {
+            question.retry_at = Some(Instant::now());
+        }
+        assert!(client.recv_response().await.unwrap().is_none());
+        let mut again = Vec::new();
+        while let Ok(OutboundMessage::Request(request)) = requests.try_recv() {
+            again.push(request.id);
+        }
+        again.sort_unstable();
+        assert_eq!(again, ids);
+    }
+
+    #[tokio::test]
     async fn an_outdated_question_is_not_asked_again() {
         let file = std::env::temp_dir().join("outdated.rs");
         let file = file.to_str().unwrap();
@@ -4279,9 +4289,7 @@ mod test {
         // The last value says whether it becomes outdated only during the pause.
         for (method, reason, in_pause) in [
             ("textDocument/hover", "change", false),
-            ("textDocument/completion", "newer", false),
             ("textDocument/definition", "change", true),
-            ("textDocument/hover", "newer", true),
             ("textDocument/hover", "given up", true),
             ("textDocument/references", "cancelled", true),
             ("textDocument/formatting", "no question", false),
@@ -4289,10 +4297,7 @@ mod test {
         ] {
             let (mut client, mut requests, responses) = diagnostic_test_client(&uri);
             let params = json!({ "textDocument": { "uri": uri } });
-            let id = client
-                .send_request(method, params.clone(), false)
-                .await
-                .unwrap();
+            let id = client.send_request(method, params, false).await.unwrap();
             let broken_off = || diagnostic_error(id, -32801, None);
             if in_pause {
                 responses.send(broken_off()).await.unwrap();
@@ -4311,9 +4316,6 @@ mod test {
                     .did_change(file, "fn changed() {}".into())
                     .await
                     .unwrap();
-            }
-            if reason == "newer" {
-                client.send_request(method, params, false).await.unwrap();
             }
             client.pending_diagnostics.clear();
             while requests.try_recv().is_ok() {}
