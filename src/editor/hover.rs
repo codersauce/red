@@ -62,6 +62,12 @@ impl Editor {
         Ok(())
     }
 
+    pub(super) fn wants_hover(&self, id: i64) -> bool {
+        self.pending_hover
+            .as_ref()
+            .is_some_and(|pending| pending.id == id && pending.origin == self.hover_origin())
+    }
+
     pub(super) fn hover_action(&mut self, response: &ResponseMessage) -> Option<Action> {
         let pending = self.pending_hover.take_if(|p| p.id == response.id)?;
         if pending.origin != self.hover_origin()

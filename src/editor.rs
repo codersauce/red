@@ -10189,6 +10189,7 @@ impl Editor {
         // queued document updates even when diagnostics are hidden. A bounded
         // batch also keeps progress bursts from holding later responses behind
         // one 10 ms editor tick per message.
+        self.give_up_unwanted_questions();
         for _ in 0..LSP_MESSAGES_PER_TICK {
             match self.lsp.recv_response().await {
                 Ok(Some((msg, method))) => {
@@ -13436,6 +13437,27 @@ impl Editor {
             .then(|| pending.snapshot.clone())
     }
 
+    /// Ends broken-off questions that wait to be asked again, if their answer would be dropped.
+    fn give_up_unwanted_questions(&mut self) {
+        for (id, method) in self.lsp.broken_off_questions() {
+            if !self.wants_answer(id, &method) {
+                self.lsp.give_up_question(id);
+            }
+        }
+    }
+
+    fn wants_answer(&self, id: i64, method: &str) -> bool {
+        match method {
+            "textDocument/hover" => self.wants_hover(id),
+            "textDocument/signatureHelp" => self.wants_signature_help(id),
+            "textDocument/completion" => self
+                .pending_completions
+                .get(&id)
+                .is_none_or(|pending| self.snapshot_for_completion_response(pending).is_some()),
+            _ => true,
+        }
+    }
+
     fn show_completion_fallback(&mut self, pending: PendingCompletion) -> bool {
         if pending.displayed_immediately {
             return false;
@@ -14117,8 +14139,14 @@ impl Editor {
                 InboundMessage::RequestError { id, .. } => Some(*id),
                 _ => None,
             };
+            let wanted = failed.is_some_and(|id| self.wants_answer(id, "textDocument/hover"));
             self.pending_hover
                 .take_if(|pending| Some(pending.id) == failed);
+            // The user has moved on, so this is no news.
+            if matches!(msg, InboundMessage::Error(error) if error.is_content_modified()) && !wanted
+            {
+                return None;
+            }
         }
         fn parse_diagnostics(
             msg: &ResponseMessage,
@@ -37655,6 +37683,58 @@ red.command {{
             .join("\n")
             .contains("Hover after progress"));
         assert!(editor.lsp.recv_response().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_broken_off_hover_is_asked_again_until_the_user_moves_on() {
+        for (moves_on, asked_again) in [(false, true), (true, false)] {
+            let (mut editor, responses, mut requests) = lsp_progress_test_editor();
+            let mut buffer =
+                RenderBuffer::new(/*width*/ 80, /*height*/ 24, &Style::default());
+            let mut runtime = Runtime::new();
+            let id = editor
+                .lsp
+                .send_request("textDocument/hover", json!({}), /*force*/ true)
+                .await
+                .unwrap();
+            editor.track_hover(id);
+            while requests.try_recv().is_ok() {}
+            responses
+                .try_send(InboundMessage::Error(
+                    crate::lsp::ResponseError::content_modified(crate::lsp::Request {
+                        id,
+                        ..crate::lsp::Request::new("textDocument/hover", json!({}))
+                    }),
+                ))
+                .unwrap();
+            editor
+                .service_background(&mut buffer, &mut runtime)
+                .await
+                .unwrap();
+            assert_eq!(editor.lsp.broken_off_questions().len(), 1);
+
+            if moves_on {
+                let key = Event::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::NONE));
+                editor.handle_event(&key).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            for _ in 0..2 {
+                editor
+                    .service_background(&mut buffer, &mut runtime)
+                    .await
+                    .unwrap();
+            }
+            let sent = std::iter::from_fn(|| requests.try_recv().ok());
+            let again = sent
+                .filter(|sent| {
+                    matches!(sent, crate::lsp::OutboundMessage::Request(sent) if sent.id == id)
+                })
+                .count();
+            assert_eq!(again, usize::from(asked_again));
+            assert_eq!(editor.pending_hover.is_some(), asked_again);
+            assert!(editor.lsp.broken_off_questions().is_empty());
+            assert!(editor.last_error.is_none(), "{:?}", editor.last_error);
+        }
     }
 
     #[tokio::test]

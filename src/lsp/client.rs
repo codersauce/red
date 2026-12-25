@@ -793,10 +793,19 @@ async fn process_lsp_message(
 /// Questions that the server broke off with `ContentModified`.
 #[derive(Default)]
 struct BrokenOff {
-    /// When to ask again, if not done yet, and how often the server broke the question off.
-    questions: HashMap<i64, (Option<Instant>, u32)>,
+    questions: HashMap<i64, Question>,
     /// When the text of a document last changed.
     changes: HashMap<String, Instant>,
+}
+
+#[derive(Default)]
+struct Question {
+    /// When to ask again, if not done yet.
+    retry_at: Option<Instant>,
+    /// How often the server broke it off.
+    times: u32,
+    /// Whether nobody waits for the answer any more.
+    given_up: bool,
 }
 
 pub struct RealLspClient {
@@ -1179,10 +1188,8 @@ impl RealLspClient {
 
     /// Whether to ask again later, because the server broke off a question with
     /// `ContentModified`. rust-analyzer does so while it loads a project, whenever its own
-    /// data changes. A question about a text that has changed since is left alone, as is
-    /// one that a newer one of its kind has replaced.
+    /// data changes. Other servers use this code with a message about what is wrong.
     fn retry_broken_off(&mut self, request: &Request, error: &ResponseError) -> bool {
-        const CONTENT_MODIFIED: i64 = -32801;
         let is_question = matches!(
             request.method.as_str(),
             "textDocument/completion"
@@ -1195,26 +1202,34 @@ impl RealLspClient {
                 | "textDocument/signatureHelp"
                 | "textDocument/typeDefinition"
         );
-        let text_changed = request
-            .params
-            .pointer("/textDocument/uri")
-            .and_then(Value::as_str)
-            .and_then(|uri| self.broken_off.changes.get(uri))
-            .is_some_and(|changed| *changed > request.timestamp);
-        let replaced = self
-            .pending_responses
-            .values()
-            .any(|newer| newer.method == request.method && newer.id > request.id);
-        if error.code != CONTENT_MODIFIED || !is_question || text_changed || replaced {
+        if !error.is_content_modified() || !is_question || self.is_outdated(request) {
             return false;
         }
-        let (retry_at, times) = self.broken_off.questions.entry(request.id).or_default();
-        let pause = BROKEN_OFF_PAUSE.saturating_mul(1 << (*times).min(8));
-        *retry_at = Some(Instant::now() + pause.min(LONGEST_BROKEN_OFF_PAUSE));
-        *times += 1;
+        let question = self.broken_off.questions.entry(request.id).or_default();
+        let pause = BROKEN_OFF_PAUSE.saturating_mul(1 << question.times.min(8));
+        question.retry_at = Some(Instant::now() + pause.min(LONGEST_BROKEN_OFF_PAUSE));
+        question.times += 1;
         // Keeps its time, so all attempts together end with REQUEST_TIMEOUT.
         self.pending_responses.insert(request.id, request.clone());
         true
+    }
+
+    /// Whether the text has changed since the question, a newer one of its kind is open, or
+    /// nobody waits for the answer.
+    fn is_outdated(&self, request: &Request) -> bool {
+        let uri = request.params.pointer("/textDocument/uri");
+        uri.and_then(Value::as_str)
+            .and_then(|uri| self.broken_off.changes.get(uri))
+            .is_some_and(|changed| *changed > request.timestamp)
+            || self
+                .pending_responses
+                .values()
+                .any(|newer| newer.method == request.method && newer.id > request.id)
+            || self
+                .broken_off
+                .questions
+                .get(&request.id)
+                .is_some_and(|question| question.given_up)
     }
 
     /// Consume expected background diagnostic cancellations without hiding
@@ -1564,15 +1579,24 @@ impl LspClient for RealLspClient {
             self.request_diagnostics(&uri).await?;
         }
 
-        let mut again = Vec::new();
-        self.broken_off.questions.retain(|id, (retry_at, _)| {
-            let request = self.pending_responses.get(id);
-            if retry_at.take_if(|at| now >= *at).is_some() {
-                again.extend(request.cloned());
+        let pending = &self.pending_responses;
+        let questions = &mut self.broken_off.questions;
+        questions.retain(|id, _| pending.contains_key(id));
+        let due = questions
+            .iter()
+            .filter(|(_, question)| question.retry_at.is_some_and(|at| now >= at))
+            .map(|(id, _)| pending[id].clone())
+            .collect::<Vec<_>>();
+        for request in due {
+            if self.is_outdated(&request) {
+                self.pending_responses.remove(&request.id);
+                let method = request.method.clone();
+                let error = ResponseError::content_modified(request);
+                return Ok(Some((InboundMessage::Error(error), Some(method))));
             }
-            request.is_some()
-        });
-        for request in again {
+            if let Some(question) = self.broken_off.questions.get_mut(&request.id) {
+                question.retry_at = None;
+            }
             self.deliver(OutboundMessage::Request(request)).await?;
         }
 
@@ -2090,7 +2114,23 @@ impl LspClient for RealLspClient {
         (self.server_status_for_file(file) == "ready").then_some(self.instance_id)
     }
 
+    fn broken_off_questions(&self) -> Vec<(i64, String)> {
+        let waiting = self.broken_off.questions.iter();
+        waiting
+            .filter(|(_, question)| question.retry_at.is_some() && !question.given_up)
+            .filter_map(|(id, _)| Some((*id, self.pending_responses.get(id)?.method.clone())))
+            .collect()
+    }
+
+    fn give_up_question(&mut self, id: i64) {
+        if let Some(question) = self.broken_off.questions.get_mut(&id) {
+            question.given_up = true;
+            question.retry_at = question.retry_at.map(|_| Instant::now());
+        }
+    }
+
     async fn cancel_request_for_file(&mut self, _file: &str, id: i64) -> Result<(), LspError> {
+        self.give_up_question(id);
         self.send_notification("$/cancelRequest", json!({"id": id}), false)
             .await
     }
@@ -3925,7 +3965,11 @@ mod test {
         InboundMessage::Error(ResponseError {
             id: Some(id),
             code,
-            message: "server cancelled the request".to_string(),
+            message: match code {
+                -32801 => "content modified",
+                _ => "server cancelled the request",
+            }
+            .to_string(),
             data,
             request: None,
         })
@@ -4199,9 +4243,9 @@ mod test {
 
                 // Expire the deadline directly so the test does not sleep.
                 let question = client.broken_off.questions.get_mut(&id).unwrap();
-                let due = question.0.unwrap();
+                let due = question.retry_at.unwrap();
                 assert!(due >= before + pause && due <= Instant::now() + pause);
-                question.0 = Some(Instant::now());
+                question.retry_at = Some(Instant::now());
                 assert!(client.recv_response().await.unwrap().is_none());
                 let Some(OutboundMessage::Request(again)) = requests.recv().await else {
                     panic!("expected the same question");
@@ -4232,10 +4276,16 @@ mod test {
         let file = std::env::temp_dir().join("outdated.rs");
         let file = file.to_str().unwrap();
         let uri = file_uri(file).unwrap();
-        for (method, change, newer) in [
-            ("textDocument/hover", true, false),
-            ("textDocument/completion", false, true),
-            ("textDocument/formatting", false, false),
+        // The last value says whether it becomes outdated only during the pause.
+        for (method, reason, in_pause) in [
+            ("textDocument/hover", "change", false),
+            ("textDocument/completion", "newer", false),
+            ("textDocument/definition", "change", true),
+            ("textDocument/hover", "newer", true),
+            ("textDocument/hover", "given up", true),
+            ("textDocument/references", "cancelled", true),
+            ("textDocument/formatting", "no question", false),
+            ("textDocument/definition", "other message", false),
         ] {
             let (mut client, mut requests, responses) = diagnostic_test_client(&uri);
             let params = json!({ "textDocument": { "uri": uri } });
@@ -4243,25 +4293,49 @@ mod test {
                 .send_request(method, params.clone(), false)
                 .await
                 .unwrap();
-            if change {
+            let broken_off = || diagnostic_error(id, -32801, None);
+            if in_pause {
+                responses.send(broken_off()).await.unwrap();
+                assert!(client.recv_response().await.unwrap().is_none());
+            }
+            if reason == "given up" {
+                assert_eq!(client.broken_off_questions(), [(id, method.to_string())]);
+                client.give_up_question(id);
+                assert!(client.broken_off_questions().is_empty());
+            }
+            if reason == "cancelled" {
+                client.cancel_request_for_file(file, id).await.unwrap();
+            }
+            if reason == "change" {
                 client
                     .did_change(file, "fn changed() {}".into())
                     .await
                     .unwrap();
             }
-            if newer {
+            if reason == "newer" {
                 client.send_request(method, params, false).await.unwrap();
             }
+            client.pending_diagnostics.clear();
             while requests.try_recv().is_ok() {}
-            responses
-                .send(diagnostic_error(id, -32801, None))
-                .await
-                .unwrap();
+            if in_pause {
+                let question = client.broken_off.questions.get_mut(&id).unwrap();
+                question.retry_at = Some(Instant::now());
+            } else {
+                let mut error = broken_off();
+                if let (InboundMessage::Error(error), "other message") = (&mut error, reason) {
+                    error.message = "could not locate Cargo workspace".to_string();
+                }
+                responses.send(error).await.unwrap();
+            }
             assert!(matches!(
                 client.recv_response().await.unwrap(),
                 Some((InboundMessage::Error(error), _)) if error.id == Some(id)
             ));
-            assert!(!client.pending_responses.contains_key(&id), "{method}");
+            assert!(
+                !client.pending_responses.contains_key(&id),
+                "{method} {reason}"
+            );
+            assert!(requests.try_recv().is_err(), "{method} {reason}");
         }
     }
 

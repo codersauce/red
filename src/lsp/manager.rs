@@ -1833,6 +1833,19 @@ impl LspClient for LspManager {
         self.clients.get(&key)?.server_instance_for_file(file)
     }
 
+    fn broken_off_questions(&self) -> Vec<(i64, String)> {
+        let clients = self.clients.values();
+        clients
+            .flat_map(|client| client.broken_off_questions())
+            .collect()
+    }
+
+    fn give_up_question(&mut self, id: i64) {
+        for client in self.clients.values_mut() {
+            client.give_up_question(id);
+        }
+    }
+
     async fn cancel_request_for_file(&mut self, file: &str, id: i64) -> Result<(), LspError> {
         if let Some(index) = self
             .pending_requests
