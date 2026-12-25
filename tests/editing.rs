@@ -3284,12 +3284,15 @@ async fn format_on_save_restores_save_as_identity_and_insert_transaction_after_s
         .undo_history
         .is_transaction_active());
 
-    let error = editor
+    // An error here would end the editor, and the unsaved text with it.
+    editor
         .test_execute_production_action(Action::SaveAs(target_file.clone()))
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert!(error.to_string().contains("injected didOpen failure"));
+    assert!(editor
+        .test_last_error()
+        .is_some_and(|message| message.contains("injected didOpen failure")));
     assert!(editor.test_is_insert());
     assert!(editor
         .test_current_buffer()

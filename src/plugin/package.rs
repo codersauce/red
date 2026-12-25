@@ -231,6 +231,16 @@ pub struct ActivePackage {
     pub manifest: PluginPackageManifest,
 }
 
+type Installation = (InstalledPlugin, PluginPackageManifest);
+
+/// An installation that can't be used, because a part of it is missing or can't be read.
+#[derive(Debug)]
+pub struct DamagedPackage {
+    /// Name of the package's folder, which is its id in an intact installation.
+    pub name: String,
+    pub error: anyhow::Error,
+}
+
 /// External package lifecycle authority for one Red configuration root.
 #[derive(Debug, Clone)]
 pub struct PluginPackageManager {
@@ -1130,15 +1140,27 @@ impl PluginPackageManager {
             .collect())
     }
 
+    /// Lists the installations that every other listing leaves out, in name order.
+    pub fn damaged(&self) -> Result<Vec<DamagedPackage>> {
+        Ok(self.scan()?.1)
+    }
+
     /// Snapshots current manifests in identifier order for one configuration pass.
     pub fn active_packages(&self) -> Result<Vec<ActivePackage>> {
-        let mut packages = self.inventory()?;
+        Ok(self.active_and_damaged_packages()?.0)
+    }
+
+    /// Also returns the packages that the configuration has to do without.
+    pub(crate) fn active_and_damaged_packages(
+        &self,
+    ) -> Result<(Vec<ActivePackage>, Vec<DamagedPackage>)> {
+        let (mut packages, damaged) = self.scan()?;
         packages.retain(|(plugin, _)| plugin.enabled && plugin.compatible);
         // A legacy formatter must never claim the Python slot ahead of a custom pack.
         let custom_python = packages.iter().any(|(plugin, manifest)| {
             manifest.languages.contains_key("python") && !plugin.is_legacy_python_pack()
         });
-        Ok(packages
+        let active = packages
             .into_iter()
             .filter(|(plugin, manifest)| {
                 !plugin.is_legacy_python_pack()
@@ -1153,14 +1175,21 @@ impl PluginPackageManager {
                 source: plugin.source,
                 manifest,
             })
-            .collect())
+            .collect();
+        Ok((active, damaged))
     }
 
-    pub(crate) fn inventory(&self) -> Result<Vec<(InstalledPlugin, PluginPackageManifest)>> {
+    pub(crate) fn inventory(&self) -> Result<Vec<Installation>> {
+        Ok(self.scan()?.0)
+    }
+
+    /// Reads every installation. A damaged one must not take the others away.
+    fn scan(&self) -> Result<(Vec<Installation>, Vec<DamagedPackage>)> {
         let mut plugins = Vec::new();
+        let mut damaged = Vec::new();
         let directory = self.packages_dir();
         if !directory.is_dir() {
-            return Ok(plugins);
+            return Ok((plugins, damaged));
         }
         for entry in fs::read_dir(&directory)
             .with_context(|| format!("failed to list {}", directory.display()))?
@@ -1173,13 +1202,22 @@ impl PluginPackageManager {
             {
                 continue;
             }
-            let Some(record) = read_record(&entry.path())? else {
-                continue;
-            };
-            plugins.push(installed_from_record(record, &self.config_dir)?);
+            let installed = read_record(&entry.path()).and_then(|record| {
+                record
+                    .map(|record| installed_from_record(record, &self.config_dir))
+                    .transpose()
+            });
+            match installed {
+                Ok(installed) => plugins.extend(installed),
+                Err(error) => damaged.push(DamagedPackage {
+                    name: entry.file_name().to_string_lossy().into_owned(),
+                    error,
+                }),
+            }
         }
         plugins.sort_by(|(left, _), (right, _)| left.id.cmp(&right.id));
-        Ok(plugins)
+        damaged.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok((plugins, damaged))
     }
 
     /// Returns the script entrypoint of each enabled package.
@@ -1446,7 +1484,12 @@ impl PluginPackageManager {
     pub fn remove(&self, id: &PluginId, purge: bool) -> Result<()> {
         self.mutate(|tx| {
             let install = self.packages_dir().join(id.as_str());
-            self.require_record(id)?;
+            match self.record(id) {
+                Ok(record) => anyhow::ensure!(record.is_some(), "plugin `{id}` is not installed"),
+                // A damaged installation is what the user wants to get rid of.
+                Err(_) if fs::symlink_metadata(&install).is_ok_and(|dir| dir.is_dir()) => {}
+                Err(error) => return Err(error),
+            }
             tx.retire_directory(&install)?;
             if purge {
                 tx.retire_directory(&self.data_dir(id))?;
@@ -3628,6 +3671,49 @@ root_markers = ["Acmefile", ".git"]
         fs::write(&data, "{}").unwrap();
         manager.remove(&plugin.id, false).unwrap();
         assert!(data.exists());
+    }
+
+    #[tokio::test]
+    async fn a_damaged_package_leaves_the_others_and_can_be_removed() {
+        type Damage = fn(record: &Path, checkout: &Path);
+        let damages: [Damage; 5] = [
+            |record, _| fs::write(record, "{\"id\":").unwrap(),
+            |_, checkout| fs::write(checkout.join(PLUGIN_MANIFEST_FILE), "[plug").unwrap(),
+            |_, checkout| fs::remove_file(checkout.join(PLUGIN_MANIFEST_FILE)).unwrap(),
+            |_, checkout| fs::remove_dir_all(checkout).unwrap(),
+            |_, checkout| fs::remove_file(checkout.join("src/main.lua")).unwrap(),
+        ];
+        for damage in damages {
+            let config = tempfile::tempdir().unwrap();
+            let checkouts = tempfile::tempdir().unwrap();
+            let manager = PluginPackageManager::new(config.path());
+            let mut ids = Vec::new();
+            for id in ["bad", "good"] {
+                let checkout = checkouts.path().join(id);
+                fs::create_dir(&checkout).unwrap();
+                write_package(&checkout, id, "1.0.0");
+                ids.push(manager.install_path(&checkout).await.unwrap().id);
+            }
+            damage(
+                &manager.packages_dir().join("bad").join(INSTALL_RECORD_FILE),
+                &checkouts.path().join("bad"),
+            );
+
+            let mut loaded =
+                crate::config::Config::load_user_toml("", &config.path().join("config.toml"), &[])
+                    .unwrap();
+            let active = crate::language::active_packages(&mut loaded, config.path());
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].manifest.plugin.id.as_str(), "good");
+            assert_eq!(loaded.diagnostics.len(), 1);
+            assert_eq!(loaded.diagnostics[0].code, "CFG304");
+
+            assert_eq!(manager.list().unwrap().len(), 1);
+            assert_eq!(manager.damaged().unwrap()[0].name, "bad");
+            manager.remove(&ids[0], false).unwrap();
+            assert!(manager.damaged().unwrap().is_empty());
+            assert!(manager.remove(&ids[0], false).is_err());
+        }
     }
 
     #[tokio::test]

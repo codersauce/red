@@ -1,6 +1,9 @@
 //! Common file primitives. Services choose their path policy, limits and error messages.
 
-use std::io::{self, Read};
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 /// Returns None if either the initial size or the bytes actually read exceed
 /// the limit. The second check covers growth after the metadata lookup.
@@ -28,15 +31,118 @@ pub(crate) fn read_bounded_text(
     limit: u64,
 ) -> io::Result<Option<String>> {
     read_bounded_bytes(reader, length, limit)?
-        .map(|bytes| {
-            String::from_utf8(bytes).map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "stream did not contain valid UTF-8",
-                )
-            })
-        })
+        .map(|bytes| String::from_utf8(bytes).map_err(|_| invalid_utf8()))
         .transpose()
+}
+
+/// Reads a file that a person or another program named. Opening a named pipe waits for a
+/// program at its other end, so this refuses it instead. The shell's own pipes, as in
+/// `red <(command)`, have that program already.
+pub(crate) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
+    let refuse = || {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{path:?} is a pipe or socket, not a file"),
+        ))
+    };
+    if is_pipe(path) {
+        return refuse();
+    }
+    #[cfg(unix)]
+    if !is_inherited(path) {
+        use std::os::unix::fs::{FileTypeExt as _, OpenOptionsExt as _};
+        // A pipe can take the file's place at any time, so don't wait here either.
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)?;
+        if file.metadata()?.file_type().is_fifo() {
+            return refuse();
+        }
+        let mut contents = Vec::new();
+        file.read_to_end(&mut contents)?;
+        return Ok(contents);
+    }
+    std::fs::read(path)
+}
+
+pub(crate) fn read_text_file(path: &Path) -> io::Result<String> {
+    String::from_utf8(read_file(path)?).map_err(|_| invalid_utf8())
+}
+
+fn invalid_utf8() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "stream did not contain valid UTF-8",
+    )
+}
+
+#[cfg(unix)]
+fn is_inherited(path: &Path) -> bool {
+    ["/dev/fd", "/dev/stdin", "/proc/self/fd"]
+        .iter()
+        .any(|parent| path.starts_with(parent))
+}
+
+/// Whether opening the path could wait for another program.
+#[cfg(unix)]
+pub(crate) fn is_pipe(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    !is_inherited(path)
+        && std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.file_type().is_fifo() || metadata.file_type().is_socket()
+        })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_pipe(_path: &Path) -> bool {
+    false
+}
+
+/// Writes to a named pipe that another program is reading, without waiting for one.
+#[cfg(unix)]
+pub(crate) fn write_pipe(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::{
+        io::Write as _,
+        os::unix::fs::OpenOptionsExt as _,
+        time::{Duration, Instant},
+    };
+    const PATIENCE: Duration = Duration::from_secs(1);
+
+    let mut pipe = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(nix::libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| match error.raw_os_error() {
+            Some(nix::libc::ENXIO) => {
+                io::Error::other(format!("no program is reading from the pipe {path:?}"))
+            }
+            _ => error,
+        })?;
+    let mut rest = contents;
+    let mut last_progress = Instant::now();
+    while !rest.is_empty() {
+        match pipe.write(rest) {
+            Ok(written) => {
+                rest = &rest[written..];
+                last_progress = Instant::now();
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    && last_progress.elapsed() < PATIENCE =>
+            {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(crate) fn write_pipe(path: &Path, contents: &[u8]) -> io::Result<()> {
+    std::fs::write(path, contents)
 }
 
 /// Publish a complete new file only if the destination is still vacant.
@@ -251,5 +357,91 @@ pub(crate) mod unix {
                 changed_nanoseconds: metadata.ctime_nsec(),
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::{os::unix::fs::OpenOptionsExt as _, time::Duration};
+
+    use nix::sys::stat::Mode;
+
+    use super::*;
+
+    /// Fails instead of hanging the test run if `work` waits for another program.
+    fn promptly<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(work()));
+        result
+            .recv_timeout(Duration::from_secs(10))
+            .expect("waits for a program at the other end of the pipe")
+    }
+
+    fn pipe() -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pipe");
+        nix::unistd::mkfifo(&path, Mode::S_IRWXU).unwrap();
+        (directory, path)
+    }
+
+    #[test]
+    fn a_named_pipe_is_refused_instead_of_waiting_for_a_writer() {
+        let (_directory, path) = pipe();
+        assert!(is_pipe(&path));
+        let error = promptly(move || read_text_file(&path)).unwrap_err();
+        assert!(error.to_string().contains("is a pipe or socket"));
+    }
+
+    #[test]
+    fn a_named_pipe_is_compared_with_other_files_without_opening_it() {
+        let (directory, path) = pipe();
+        let other = directory.path().join("other");
+        std::fs::write(&other, "").unwrap();
+        assert!(!promptly(move || crate::utils::same_file_path(
+            &path, &other
+        )));
+    }
+
+    #[test]
+    fn writing_to_a_named_pipe_needs_a_reader() {
+        let (_directory, path) = pipe();
+        let unread = path.clone();
+        let error = promptly(move || write_pipe(&unread, b"text")).unwrap_err();
+        assert!(error.to_string().contains("no program is reading"));
+
+        // More than a pipe holds, so the write has to go on while the reader reads.
+        let text = "0123456789".repeat(100_000);
+        let mut reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        let sent = text.clone();
+        let writer = std::thread::spawn(move || write_pipe(&path, sent.as_bytes()));
+        let mut received = Vec::new();
+        let start = std::time::Instant::now();
+        while received.len() < text.len() && start.elapsed() < Duration::from_secs(20) {
+            let mut chunk = [0; 4096];
+            match reader.read(&mut chunk) {
+                Ok(read) => received.extend_from_slice(&chunk[..read]),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        writer.join().unwrap().unwrap();
+        assert!(received == text.as_bytes());
+    }
+
+    #[test]
+    fn a_pipe_from_the_shell_is_read_to_its_end() {
+        use std::{io::Write as _, os::fd::AsRawFd as _};
+        let (reader, writer) = nix::unistd::pipe().unwrap();
+        let (reader, mut writer) = (std::fs::File::from(reader), std::fs::File::from(writer));
+        writer.write_all(b"from a command").unwrap();
+        drop(writer);
+        let path = std::path::PathBuf::from(format!("/dev/fd/{}", reader.as_raw_fd()));
+        assert_eq!(
+            promptly(move || read_text_file(&path)).unwrap(),
+            "from a command"
+        );
     }
 }

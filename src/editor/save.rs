@@ -688,11 +688,11 @@ impl Editor {
             Some(save_as) => {
                 let file = expand_user_path(save_as)?.to_string_lossy().into_owned();
                 // A managed scratch buffer can still occupy an LSP document URI.
-                let target = Path::new(&file).absolutize()?;
+                let target = normalized_file_path(save_as)?;
                 if self.buffer_manager.iter().any(|b| {
                     self.scratch_buffers.contains_key(&b.id())
                         && b.file.as_deref().is_some_and(|path| {
-                            Path::new(path).absolutize().is_ok_and(|p| p == target)
+                            normalized_file_path(path).is_ok_and(|path| path == target)
                         })
                 }) {
                     self.set_legacy_message(Some(format!(
@@ -877,13 +877,18 @@ impl Editor {
 
         let index = self.buffer_manager.active_index();
         let original = if let Some(path) = target {
-            if !self.check_save_destination(path)? {
-                return Ok(false);
+            // The name can be one that Red can't resolve, or the current folder is gone.
+            let identity = self.check_save_destination(path).and_then(|free| {
+                Ok(free.then_some(SaveIdentity {
+                    rollback_file: self.current_buffer().file.clone(),
+                    uri_to_sync: self.current_buffer().uri()?,
+                }))
+            });
+            match identity {
+                Ok(Some(identity)) => Some(identity),
+                Ok(None) => return Ok(false),
+                Err(error) => return self.abandon_save(index, &error, buffer),
             }
-            Some(SaveIdentity {
-                rollback_file: self.current_buffer().file.clone(),
-                uri_to_sync: self.current_buffer().uri()?,
-            })
         } else {
             None
         };
@@ -892,9 +897,13 @@ impl Editor {
         let prepared = self.prepare_save(target, force, buffer, runtime).await;
         let plan = match prepared {
             Ok(Some(plan)) => plan,
-            other => {
+            Ok(None) => {
                 self.resume_insert_transaction(resume);
-                return other.map(|_| false);
+                return Ok(false);
+            }
+            Err(error) => {
+                self.resume_insert_transaction(resume);
+                return self.abandon_save(index, &error, buffer);
             }
         };
         let result = self.buffer_manager[index].write(target, force);
@@ -902,6 +911,54 @@ impl Editor {
         self.finish_save(index, result, original, plan, runtime)
             .await?;
         Ok(true)
+    }
+
+    /// Reports a save that failed before anything was written.
+    fn abandon_save(
+        &mut self,
+        index: usize,
+        error: &anyhow::Error,
+        buffer: &mut RenderBuffer,
+    ) -> anyhow::Result<bool> {
+        let id = self.buffer_manager[index].id();
+        self.report_save_failure(index, error.to_string());
+        self.finish_deferred_quit(id, false);
+        self.render(buffer)?;
+        Ok(false)
+    }
+
+    /// Saves over the version on disk that the conflict dialog showed. A newer version
+    /// opens the dialog again with its own difference.
+    #[inline(never)]
+    pub(super) fn overwrite_reviewed_file<'a>(
+        &'a mut self,
+        buffer: &'a mut RenderBuffer,
+        runtime: &'a mut Runtime,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            let Some((id, reviewed)) = self.reviewed_disk_version.take() else {
+                return Ok(());
+            };
+            if id != self.current_buffer().id() {
+                return Ok(());
+            }
+            // The dialog showed this exact text, so formatting must not change it now.
+            let index = self.buffer_manager.active_index();
+            let resume = self.pause_edit_transaction();
+            let (result, changed_again) =
+                self.buffer_manager[index].write_over(reviewed.as_deref());
+            self.resume_insert_transaction(resume);
+            self.finish_save(index, result, None, SavePlan::default(), runtime)
+                .await?;
+            if changed_again && self.open_disk_conflict_dialog(runtime).await {
+                self.set_legacy_message(Some(
+                    "The file changed again. Nothing was written; this is the new difference."
+                        .to_string(),
+                ));
+            }
+            self.sync_inline_change_summaries();
+            self.render(buffer)
+        })
     }
 
     async fn prepare_save(
@@ -984,10 +1041,15 @@ impl Editor {
                 .sync_lsp_document_identity(original.uri_to_sync.as_deref(), index)
                 .await
             {
-                if !plan.using_lsp || !formatter_unavailable(&error) {
-                    return Err(error);
+                // The file is written, so a language server that failed is only worth a note.
+                if plan.using_lsp && formatter_unavailable(&error) {
+                    self.set_legacy_message(Some(format_fallback(
+                        "sync_document_identity",
+                        &error,
+                    )));
+                } else {
+                    self.report_lsp_failure("rename document", &error);
                 }
-                self.set_legacy_message(Some(format_fallback("sync_document_identity", &error)));
             }
         }
         self.notify_lsp_saved(index).await;

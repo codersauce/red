@@ -83,6 +83,8 @@ pub mod syntax_indent;
 pub mod tab_stops;
 pub mod terminal_input;
 pub mod terminal_output;
+#[doc(hidden)]
+pub mod termination;
 pub mod text_layout;
 mod text_position;
 mod textobjects;

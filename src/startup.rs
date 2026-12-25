@@ -164,8 +164,7 @@ pub fn finalize_runtime_config(
     let config_dir = Config::config_dir();
     anyhow::ensure!(cfg!(feature = "helix") || loaded.config.editing_model != crate::config::EditingModel::Helix,
         "Helix editing requires a Red build with the helix feature. Select vim or rebuild with --features helix.");
-    let package_manager = crate::plugin::package::PluginPackageManager::new(&config_dir);
-    let packages = package_manager.active_packages()?;
+    let packages = crate::language::active_packages(&mut loaded, &config_dir);
     for package in &packages {
         let manifest = &package.manifest;
         apply_plugin_default_keymaps(&mut loaded.config.keys, &manifest.keymaps);
