@@ -6,6 +6,12 @@ use std::{fs, process::Stdio, time::Duration};
 
 const LIMIT: u64 = 4 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+/// How much longer a worker waits before it ends itself. Its parent normally ends it first.
+const GRACE: Duration = Duration::from_secs(5);
+/// Tells the worker after how many seconds to end itself.
+const WORKER_LIMIT: &str = "RED_PLUGIN_WORKER";
+/// The exit code of a worker that ended itself.
+const OUT_OF_TIME: i32 = 124;
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -81,15 +87,20 @@ async fn supervise(input: Input) -> Result<Value> {
     if let Some(root) = std::env::var_os("SystemRoot") {
         cmd.env("SystemRoot", root);
     }
-    cmd.env("RED_PLUGIN_WORKER", "1");
+    cmd.env(WORKER_LIMIT, (TIMEOUT + GRACE).as_secs().to_string());
     let mut child = cmd.spawn().context("start fixture worker")?;
-    match tokio::time::timeout(TIMEOUT, child.wait()).await {
-        Ok(status) => ensure!(status?.success(), "fixture worker exited unexpectedly"),
+    let status = match tokio::time::timeout(TIMEOUT, child.wait()).await {
+        Ok(status) => Some(status?),
         Err(_) => {
             child.kill().await?;
-            anyhow::bail!("plugin fixture exceeded its 15 second deadline")
+            None
         }
-    }
+    };
+    // If this process was held up, the worker can have ended itself first.
+    let Some(status) = status.filter(|status| status.code() != Some(OUT_OF_TIME)) else {
+        anyhow::bail!("plugin fixture exceeded its 15 second deadline")
+    };
+    ensure!(status.success(), "fixture worker exited unexpectedly");
     let res = read(&result)?;
     if let Some(e) = res.get("error").and_then(Value::as_str) {
         anyhow::bail!("{e}")
@@ -97,11 +108,25 @@ async fn supervise(input: Input) -> Result<Value> {
     Ok(res)
 }
 
+/// Ends this process after `limit`, even if its parent is gone. A plain thread does it,
+/// because a busy plugin can keep the async runtime from running anything else.
+fn end_after(limit: Duration) -> Result<()> {
+    std::thread::Builder::new()
+        .name("plugin-worker-limit".into())
+        .spawn(move || {
+            std::thread::sleep(limit);
+            std::process::exit(OUT_OF_TIME)
+        })
+        .context("start the worker's time limit")?;
+    Ok(())
+}
+
 pub(crate) async fn worker(path: &Path, run_fixture: RunFixture) -> Result<()> {
-    ensure!(
-        std::env::var_os("RED_PLUGIN_WORKER").is_some(),
-        "use red plugin check, test or try"
-    );
+    let limit = std::env::var(WORKER_LIMIT)
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .context("use red plugin check, test or try")?;
+    end_after(Duration::from_secs(limit))?;
     let input = serde_json::from_value(read(path)?)?;
     // The editor and Lua callbacks can exhaust the Windows executable's 1 MiB
     // main stack. Build and poll the fixture on a Tokio thread in this child.
