@@ -187,6 +187,8 @@ impl Motion {
 
     /// Advances to `now` in fixed steps, so the spill looks the same at any frame rate.
     fn advance(&mut self, live: &RenderBuffer, now: Instant) {
+        // Text can change between two steps, and `compose` must not draw over it.
+        glyphs(live, &mut self.solid);
         let due = (now.duration_since(self.last_step).as_secs_f32() / STEP) as usize;
         if due == 0 {
             return;
@@ -196,7 +198,6 @@ impl Motion {
         } else {
             self.last_step + Duration::from_secs_f32(due as f32 * STEP)
         };
-        glyphs(live, &mut self.solid);
         for _ in 0..due.min(MAX_STEPS_PER_FRAME) {
             self.step();
         }

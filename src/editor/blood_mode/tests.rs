@@ -113,6 +113,29 @@ fn text_typed_during_a_spill_shows_at_once() {
 }
 
 #[test]
+fn text_typed_between_two_steps_shows_through_blood() {
+    let start = Instant::now();
+    let mut motion = Motion::new(page(&PAGE), PAGE, (30, 6), false, start);
+    let mut live = page(&BLOOD_PAGE);
+    let mut now = start;
+    let index = loop {
+        now += Duration::from_millis(33);
+        assert!(!motion.is_over(now));
+        motion.advance(&live, now);
+        motion.compose(&live, &BLOOD_PAGE, &[]);
+        let mut cells = motion.frame.cells.iter().zip(&live.cells);
+        if let Some(index) = cells.position(|(shown, real)| shown.text != real.text) {
+            break index;
+        }
+    };
+    // No step is due yet, but the frame already has the new text.
+    live.set_text(index % live.width, index / live.width, "x", &BLOOD_PAGE);
+    motion.advance(&live, now);
+    motion.compose(&live, &BLOOD_PAGE, &[]);
+    assert_eq!(motion.frame.cells[index].text, "x");
+}
+
+#[test]
 fn the_cursor_shows_where_blood_has_not_been_yet() {
     let start = Instant::now();
     let mut motion = Motion::new(page(&PAGE), PAGE, (30, 6), false, start);
