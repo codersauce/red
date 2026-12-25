@@ -197,12 +197,16 @@ impl Editor {
         });
     }
 
-    /// The user pressed `u`.
+    /// The user pressed `u`. What is left of a running answer does not count any more.
     pub(super) async fn undo_by_key(
         &mut self,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        if self.guide.request.is_running() {
+            self.stop_guide();
+            self.guide.layer.exchange.phase = Phase::Idle;
+        }
         let fact = self.undo_guide(buffer, runtime).await?;
         self.guide.session.last_effect = Some(self.without_secret_names(&fact.for_model()));
         let exchange = &mut self.guide.layer.exchange;
@@ -351,6 +355,10 @@ impl Editor {
             if left && self.guide.keys.away == Some(Away::Editor) {
                 // The user's next key must not go to another mode, line or window.
                 return Ok(Some("I'll go on when you are back."));
+            }
+            if left && self.guide.keys.may_undo() {
+                // A step now could need an answer or a result that the undo would miss.
+                return Ok(None);
             }
             if let Some(held) = self.guide.consent.next_approved() {
                 self.guide.dirty = true;

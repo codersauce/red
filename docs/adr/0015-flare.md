@@ -39,6 +39,8 @@ While the user works in the editor, the remaining steps wait until they are back
 
 `u` undoes everything the last request did: layout, focus, display and text. Text goes back through the undo history of its buffer. What the user was typing becomes an undo step of its own first, so it is never taken back with it. `u` is not offered once the user has changed that text, after something that lasts, or when the request and then the user changed the splits. It closes only what the request opened.
 
+In a running answer, `u` stops it and takes back its steps. It is offered there once the answer has done something, while the line is empty, no step waits for a late result and no question is due. Otherwise it is a letter. A letter that may become an undo holds back the next step until it is certain that no word follows, so that nothing starts which the undo would miss.
+
 Red writes the lines with the check marks after comparing the editor before and after. A model writes its sentence before it can know the result.
 
 ### What it sees

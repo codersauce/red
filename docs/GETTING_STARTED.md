@@ -401,7 +401,7 @@ It cannot type into a terminal or read one, but the agent can. Ask for that and 
 | Keys | Action |
 | --- | --- |
 | `Enter` | Ask |
-| `u` | Take back everything the last request did |
+| `u` | Take back everything the last request did. If Flare is still answering, stop that too |
 | `1` to `9` | Choose one of the offers |
 | `Tab` | Continue in the agent window |
 | `Ctrl-c` | Stop the answer |

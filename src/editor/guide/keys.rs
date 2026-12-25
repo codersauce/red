@@ -54,6 +54,14 @@ pub(super) struct HeldKey {
     due: bool,
 }
 
+impl Keys {
+    /// The user pressed `u`, and it is not yet certain that no word follows.
+    pub(super) fn may_undo(&self) -> bool {
+        let held = self.held.as_ref();
+        held.is_some_and(|key| key.wish == GuideKey::Undo)
+    }
+}
+
 impl Editor {
     pub(in crate::editor) fn guide_is_open(&self) -> bool {
         self.guide.open
@@ -270,6 +278,7 @@ impl Editor {
                 self.guide.keys.wishes.push_back(wish);
             }
         }
+        self.guide.layer.exchange.can_undo = self.undo_is_offered();
         let wish = self.guide.layer.handle(event);
         self.guide.motion.light.typed(Instant::now());
         self.guide.keys.typed_at = (wish == GuideKey::Taken).then(Instant::now);

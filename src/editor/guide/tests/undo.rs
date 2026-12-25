@@ -384,3 +384,162 @@ async fn undo_finds_the_line_again_that_the_user_left() {
     let back = h.editor.buffer_manager[window.buffer_index].get(window.cursor_line());
     assert_eq!(back.unwrap(), "four\n", "{:#?}", h.rows());
 }
+
+impl Harness {
+    /// Part of an answer that goes on.
+    async fn begin_answer(&mut self, text: &str) {
+        let turn = self.editor.guide.request.turn;
+        self.stream(turn, text).await;
+    }
+
+    fn is_answering(&self) -> bool {
+        self.editor.guide.request.is_running()
+    }
+}
+
+#[tokio::test]
+async fn u_stops_a_running_answer_and_takes_back_its_steps() {
+    let mut h = Harness::new();
+    let before = h.geometry();
+    h.ask("split this").await;
+    assert!(!h.shows("u undo"), "{:#?}", h.rows());
+    h.begin_answer(">do window.split_vertical\n>do view.disable_wrap\nDo")
+        .await;
+    assert_eq!(h.geometry().len(), 2);
+    assert!(h.shows("Ctrl+c stop · u undo"), "{:#?}", h.rows());
+
+    h.short_key('u').await;
+    assert!(!h.is_answering());
+    assert!(matches!(h.speaker.say.try_recv(), Ok(Say::Stop)));
+    assert_eq!(h.geometry(), before);
+    assert!(h.editor.window().wrap);
+    assert!(h.shows("Back as before"), "{:#?}", h.rows());
+    assert!(!h.shows("Stopped."), "{:#?}", h.rows());
+
+    // The model had already written more.
+    h.answer("ne.\n>do window.split_vertical\n>do panel.layout_reset\nSplit.")
+        .await;
+    assert_eq!(h.geometry(), before);
+    assert!(!h.editor.guide.consent.has_steps());
+    assert!(h.shows("Back as before"), "{:#?}", h.rows());
+    assert!(!h.shows("Split."), "{:#?}", h.rows());
+}
+
+/// Between `u` and the next letter nothing starts that the undo could miss.
+#[tokio::test]
+async fn steps_wait_until_it_is_certain_what_u_means() {
+    for word in [true, false] {
+        let mut h = Harness::new();
+        let before = h.geometry();
+        h.ask("split this").await;
+        h.begin_answer(">do window.split_vertical\n").await;
+        h.chars("u").await;
+        let held = h.editor.guide.keys.held.as_mut().unwrap();
+        held.pressed += Duration::from_secs(60);
+        h.answer(">do view.disable_wrap\n>do panel.layout_reset\nDone.")
+            .await;
+        assert!(h.editor.window().wrap);
+        assert!(!h.editor.guide.consent.has_steps());
+
+        if word {
+            h.chars("se tabs").await;
+            assert!(h.shows("› use tabs"), "{:#?}", h.rows());
+            assert_eq!(h.geometry().len(), 2);
+            assert!(!h.editor.window().wrap);
+            assert!(h.editor.guide.consent.has_steps());
+            assert!(h.speaker.say.try_recv().is_err(), "nothing was stopped");
+        } else {
+            let held = h.editor.guide.keys.held.as_mut().unwrap();
+            held.pressed = Instant::now() - KEY_OR_WORD;
+            h.settle().await;
+            h.settle().await;
+            assert_eq!(h.geometry(), before);
+            assert!(h.editor.window().wrap);
+            assert!(!h.editor.guide.consent.has_steps());
+        }
+    }
+}
+
+#[tokio::test]
+async fn u_in_a_running_answer_leaves_the_request_before_alone() {
+    let mut h = Harness::new();
+    h.ask("split this").await;
+    h.answer(">do window.split_vertical\nDone.").await;
+    assert!(h.shows("u undo"), "{:#?}", h.rows());
+    h.ask("why?").await;
+    h.begin_answer("Because").await;
+    assert!(!h.shows("u undo"), "{:#?}", h.rows());
+    h.short_key('u').await;
+    assert!(h.shows("› u"), "{:#?}", h.rows());
+    assert!(h.is_answering());
+    assert_eq!(h.geometry().len(), 2);
+}
+
+#[tokio::test]
+async fn u_does_not_skip_or_answer_a_question() {
+    let mut h = Harness::new();
+    h.ask("split this and reset the panels").await;
+    h.begin_answer(">do window.split_vertical\n>do panel.layout_reset\nDo")
+        .await;
+    assert!(h.editor.guide.consent.has_steps());
+    assert!(!h.shows("u undo"), "{:#?}", h.rows());
+    h.short_key('u').await;
+    assert!(h.shows("› u"), "{:#?}", h.rows());
+    assert!(h.is_answering() && h.editor.guide.consent.has_steps());
+
+    // The question comes as always, and `u` is no answer to it.
+    h.press(KeyCode::Backspace, KeyModifiers::NONE).await;
+    h.answer("ne.").await;
+    h.pause(TYPING_PAUSE).await;
+    assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
+    h.pause(Duration::from_millis(400)).await;
+    h.short_key('u').await;
+    assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
+    assert_eq!(h.geometry().len(), 2);
+}
+
+#[tokio::test]
+async fn u_waits_for_a_late_result_of_a_running_answer() {
+    let mut h = Harness::new();
+    let file = h.editor.window().id.0;
+    let before = h.text(file);
+    h.set_action("lsp.format", Action::Refresh);
+    h.expect_formatting(7);
+    h.ask("turn wrapping off and format this").await;
+    h.begin_answer(">do view.disable_wrap\n>do lsp.format\nDo")
+        .await;
+    assert!(h.editor.guide.late.is_some(), "{:#?}", h.rows());
+    assert!(!h.shows("u undo"), "{:#?}", h.rows());
+    h.short_key('u').await;
+    assert!(h.shows("› u"), "{:#?}", h.rows());
+    assert!(h.is_answering() && h.editor.guide.late.is_some());
+    assert!(!h.editor.window().wrap);
+
+    // Stands in for the edits that the language server sends.
+    h.press(KeyCode::Backspace, KeyModifiers::NONE).await;
+    h.editor.pending_lsp_edit_requests.clear();
+    h.run(Action::JoinLines(2)).await;
+    h.settle().await;
+    assert!(h.is_answering() && h.text(file) != before);
+    assert!(h.shows("u undo"), "{:#?}", h.rows());
+    h.short_key('u').await;
+    assert_eq!(h.text(file), before);
+    assert!(h.editor.window().wrap && !h.is_answering());
+}
+
+#[tokio::test]
+async fn u_waits_for_a_search_of_a_running_answer() {
+    let mut h = Harness::new();
+    h.ask("turn wrapping off and go to no_such_name").await;
+    let turn = h.editor.guide.request.turn;
+    let text = ">do view.disable_wrap\n>do cursor.go_to | no_such_name in no_such_file\n".into();
+    h.speaker.heard.send(Heard::Text { turn, text }).unwrap();
+    h.editor
+        .service_guide(&mut h.screen, &mut h.runtime)
+        .await
+        .unwrap();
+    assert!(h.editor.guide.search.is_some());
+    assert!(h.editor.guide_can_undo() && !h.editor.undo_is_offered());
+    h.settle().await;
+    assert!(h.is_answering() && h.editor.undo_is_offered());
+}

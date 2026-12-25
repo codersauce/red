@@ -341,6 +341,16 @@ impl Editor {
             })
     }
 
+    /// Whether `u` works now. In a running answer it takes back only what that answer
+    /// did, and it neither skips a question nor leaves a result that comes afterwards.
+    pub(super) fn undo_is_offered(&self) -> bool {
+        let own = |checkpoint: &Checkpoint| checkpoint.turn == self.guide.request.turn;
+        let settled = self.guide.search.is_none()
+            && !self.guide.consent.has_steps()
+            && self.guide.undo.checkpoint.as_ref().is_some_and(own);
+        self.guide_can_undo() && (settled || !self.guide.request.is_running())
+    }
+
     /// Focus, layout and undo change without an action, so plugins would miss them.
     pub(super) async fn tell_plugins_of_guide(
         &mut self,

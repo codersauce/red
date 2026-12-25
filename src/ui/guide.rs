@@ -101,6 +101,7 @@ pub(crate) struct Exchange {
     /// The assistant suggests the agent window for this.
     pub agent_offered: bool,
     pub phase: Phase,
+    /// Whether `u` takes something back now. In a running answer it stops that first.
     pub can_undo: bool,
     /// A step of this request needs the user's key first.
     pub asks_first: bool,
@@ -205,7 +206,7 @@ impl GuideLayer {
                 }
                 KeyCode::Tab if !self.exchange.asked.is_empty() => return GuideKey::HandOver,
                 KeyCode::Tab => return GuideKey::Taken,
-                KeyCode::Char('u') if plain && empty && self.exchange.can_undo && !self.busy() => {
+                KeyCode::Char('u') if plain && empty && self.exchange.can_undo => {
                     return GuideKey::Undo;
                 }
                 KeyCode::Char(digit @ '1'..='9') if plain && empty && !self.busy() => {
@@ -243,6 +244,9 @@ impl GuideLayer {
         let mut actions = Vec::new();
         if self.busy() {
             actions.push(essential("stop", "Ctrl+c", "stop"));
+            if self.exchange.can_undo && !self.has_text() {
+                actions.push(essential("undo", "u", "undo"));
+            }
         } else {
             if self.exchange.can_undo {
                 actions.push(essential("undo", "u", "undo"));
@@ -609,6 +613,20 @@ mod tests {
         assert_eq!(layer.handle(&key(KeyCode::Tab)), GuideKey::HandOver);
         type_in(&mut layer, "2u");
         assert_eq!(layer.handle(&key(KeyCode::Esc)), GuideKey::Close);
+    }
+
+    #[test]
+    fn a_running_answer_offers_undo_exactly_when_the_key_works() {
+        for (can_undo, text) in [(true, ""), (true, "why"), (false, "")] {
+            let mut layer = GuideLayer::default();
+            type_in(&mut layer, text);
+            layer.exchange.phase = Phase::Answering;
+            layer.exchange.can_undo = can_undo;
+            let offered = layer.actions().iter().any(|action| action.id == "undo");
+            let works = layer.handle(&key(KeyCode::Char('u'))) == GuideKey::Undo;
+            assert_eq!(offered, works, "{can_undo} {text:?}");
+            assert_eq!(works, can_undo && text.is_empty());
+        }
     }
 
     #[test]

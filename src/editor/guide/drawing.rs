@@ -70,7 +70,7 @@ impl Editor {
             })
             .collect();
         let avoid = self.better_uncovered(buffer, &arrows);
-        self.guide.layer.exchange.can_undo = self.guide_can_undo();
+        self.guide.layer.exchange.can_undo = self.undo_is_offered();
         self.guide.layer.has_keyboard = self.guide.keys.away.is_none();
         let light = &self.guide.motion.light;
         let before = (light.is_waking(now) || light.is_leaving(now)).then(|| buffer.clone());
