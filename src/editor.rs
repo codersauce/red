@@ -8007,7 +8007,8 @@ impl Editor {
             .config
             .scrolloff
             .unwrap_or(0)
-            .min(viewport_height.saturating_sub(1));
+            // Without room for both margins, each redraw would restore the other one.
+            .min(viewport_height.saturating_sub(1) / 2);
         let has_display_row_margin = scrolloff > 0
             && (self.window().wrap || has_comments)
             && self.window_manager.active_window().is_some_and(|window| {
