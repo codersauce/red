@@ -850,7 +850,8 @@ impl Editor {
             return false;
         }
         let targets = self.cursor_selections().selected_ranges();
-        self.replace_multi_cursor_targets(targets, text);
+        let text = self.with_line_ending_near(text, self.buffer_line());
+        self.replace_multi_cursor_targets(targets, &text);
         self.move_to_active_multi_cursor(true);
         true
     }
@@ -858,7 +859,14 @@ impl Editor {
     /// Inserts a register at every cursor, as a paste divides it.
     pub(super) fn insert_register_at_multi_cursors(&mut self, content: &Content) {
         let targets = self.cursor_selections().selected_ranges();
-        let pieces = content_pieces(content, targets.len());
+        let line = self.buffer_line();
+        let adopt = |text: &String| self.with_line_ending_near(text, line).into_owned();
+        let content = Content {
+            kind: content.kind.clone(),
+            text: adopt(&content.text),
+            multi_cursor_segments: content.multi_cursor_segments.iter().map(adopt).collect(),
+        };
+        let pieces = content_pieces(&content, targets.len());
         self.apply_multi_cursor_replacements(targets, pieces, Placement::Insert);
         self.move_to_active_multi_cursor(true);
     }

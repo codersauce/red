@@ -446,6 +446,78 @@ async fn joined_and_inserted_lines_keep_crlf() {
     );
 }
 
+/// Types `keys`. `<Paste>` is a paste of several lines from the terminal.
+async fn type_and_paste(editor: &mut Editor, keys: &str) {
+    for (index, part) in keys.split("<Paste>").enumerate() {
+        if index > 0 {
+            let lines = Event::Paste("p1\n  p2\np3".into());
+            editor.test_execute_event(lines).await.unwrap();
+        }
+        type_keys(editor, part).await;
+    }
+}
+
+#[tokio::test]
+async fn inserted_lines_get_the_line_ending_of_the_file() {
+    let text = "one two\none two\nlast\n";
+    for keys in [
+        "i<C-r>c<Esc>",
+        "i<Left><C-r>c<Esc>",
+        "i<Left><C-r>c<C-r>c<Esc>",
+        "i<Left><C-r>c<Esc>02.",
+        "3i<Left><C-r>c<Esc>",
+        "o<Left><C-r>c<Esc>",
+        "<C-v>jI<C-r>c<Esc>",
+        "<C-v>jA<C-r>c<Esc>",
+        "<C-v>jc<C-r>c<Esc>",
+        "i<Paste><Esc>",
+        "ix<Up><Paste><Esc>",
+        "<C-v>jI<Paste><Esc>j0.",
+        "<C-n><C-n>a<C-r>c<Esc>",
+        "<C-n><C-n>a<Paste><Esc>",
+        "<C-n><C-n>a<C-r>c<C-w><BS><BS><Esc>",
+    ] {
+        let mut lf = editor(text, (0, 2));
+        type_and_paste(&mut lf, keys).await;
+        assert!(!lf.current_buffer().contents().contains('\r'), "{keys}");
+
+        let crlf_text = text.replace('\n', "\r\n");
+        let mut crlf = editor(&crlf_text, (0, 2));
+        type_and_paste(&mut crlf, keys).await;
+        let expected = lf.current_buffer().contents().replace('\n', "\r\n");
+        assert_eq!(crlf.current_buffer().contents(), expected, "{keys}");
+        assert_eq!(outcome(&crlf).1, outcome(&lf).1, "{keys}");
+        type_keys(&mut crlf, "uuuu").await;
+        assert_eq!(crlf.current_buffer().contents(), crlf_text, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn lines_inserted_after_a_suggestion_get_the_line_ending_of_the_file() {
+    for keys in ["<C-r>c", "x<C-r>c", "x<Left><C-r>c", "<Paste>", "x<Paste>"] {
+        let mut lf = after_suggestion("albaz word\n\nlast\n", (1, 0), "ial", "").await;
+        type_and_paste(&mut lf, keys).await;
+        let mut crlf = after_suggestion("albaz word\r\n\r\nlast\r\n", (1, 0), "ial", "").await;
+        type_and_paste(&mut crlf, keys).await;
+        let expected = lf.current_buffer().contents().replace('\n', "\r\n");
+        assert_eq!(crlf.current_buffer().contents(), expected, "{keys}");
+        assert_eq!(outcome(&crlf).1, outcome(&lf).1, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn inserted_lines_follow_the_nearest_line_in_a_mixed_file() {
+    for (cursor, expected) in [
+        ((0, 1), "onc1\r\n  c2\r\nc3e\r\ntwo\nlast"),
+        ((1, 1), "one\r\ntwc1\n  c2\nc3o\nlast"),
+        ((2, 1), "one\r\ntwo\nlac1\n  c2\nc3st"),
+    ] {
+        let mut editor = editor("one\r\ntwo\nlast", cursor);
+        type_keys(&mut editor, "a<Left><Right><C-r>c<Esc>").await;
+        assert_eq!(editor.current_buffer().contents(), expected);
+    }
+}
+
 #[tokio::test]
 async fn a_block_register_goes_into_the_column_of_the_cursor() {
     // A tab that the column splits becomes spaces, and short lines are filled up.

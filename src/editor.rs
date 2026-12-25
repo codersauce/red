@@ -22476,6 +22476,7 @@ impl Editor {
                         return Ok(false);
                     }
                     let line = self.buffer_line();
+                    let text = &self.with_line_ending_near(text, line);
                     let char_cx = self.grapheme_to_char_on_line(self.window().cx, line);
                     let start = TextPosition::new(line, char_cx);
                     let end = self.current_buffer().range_for_text(start, text).end;
@@ -26805,6 +26806,16 @@ impl Editor {
         ending(line)
             .or_else(|| ending(line.checked_sub(1)?))
             .unwrap_or("\n")
+    }
+
+    /// `text` with the line ending that a new line beside `line` gets.
+    fn with_line_ending_near<'a>(&self, text: &'a str, line: usize) -> Cow<'a, str> {
+        match crate::unicode_utils::normalize_newlines(text) {
+            Cow::Borrowed(text) => with_line_ending(text, self.line_ending_near(line)),
+            Cow::Owned(text) => {
+                Cow::Owned(with_line_ending(&text, self.line_ending_near(line)).into_owned())
+            }
+        }
     }
 
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
