@@ -172,11 +172,8 @@ impl Editor {
         let entry = self.guide.catalog.command(&command.id);
         let title = entry.map_or_else(|| "That".to_string(), |entry| entry.title.clone());
         Fact {
-            done: false,
-            already: false,
-            text: format!("{title}: {error:#}"),
-            told: Some(title),
-            key: None,
+            told: Some(title.clone()),
+            ..refused(format!("{title}: {error:#}"))
         }
     }
 
@@ -303,7 +300,7 @@ impl Editor {
 
         let was_deferred = std::mem::replace(&mut self.defer_motion_render, true);
         let earlier_message = self.last_error.take();
-        let result = match command.side.filter(|_| command.id == NEW_TERMINAL) {
+        let quits = match command.side.filter(|_| command.id == NEW_TERMINAL) {
             Some(side) => {
                 self.clear_pane_zoom();
                 self.open_terminal_at(None, Place::Beside(side), buffer)
@@ -324,20 +321,9 @@ impl Editor {
             Some(Effect::Moves | Effect::Edits) => self.note_guide_jump(window, from),
             _ => {}
         }
-
-        let focuses = entry.effect == Some(Effect::Focuses);
-        let leads = focuses || entry.effect == Some(Effect::Moves);
-        let stays = reach::focus_after(&command.id, entry.effect) == FocusAfter::Kept;
-        if let Some(origin) = origin.filter(|_| stays || (focuses && !arrived)) {
-            self.focus_target(&origin);
-        }
-        if focuses && ![NEW_TERMINAL, "terminal.toggle"].contains(&command.id.as_str()) {
-            self.note_guide_place();
-        } else if leads {
-            self.guide.request.so_far.off_file = false;
-        }
+        self.settle_focus(command, entry.effect, origin, arrived);
         self.defer_motion_render = was_deferred;
-        self.guide.quit |= result?;
+        self.guide.quit |= quits?;
         self.render(buffer)?;
         self.note_guide_windows();
         if entry.effect.is_none() {
@@ -358,24 +344,23 @@ impl Editor {
         };
         let key = self.key_of_step(command, entry);
         let result = self.what_came_of(command, entry, &action, &title, &outcome);
-        // A link can open in a split while the focus stays where it is.
-        self.guide.request.so_far.broken |=
-            matches!(result, StepResult::Done(_)) && leads && !arrived;
         let problem = outcome.has_problem();
         let (done, text) = match result {
             StepResult::Done(text) => (true, text),
             StepResult::Failed(text) => (false, text),
-            StepResult::Later => (false, title.clone()),
+            StepResult::Later => {
+                self.wait_for_result(command, entry.effect, &outcome);
+                (false, title.clone())
+            }
         };
+        // A link can open in a split while the focus stays where it is.
+        let leads = matches!(entry.effect, Some(Effect::Focuses | Effect::Moves));
+        self.guide.request.so_far.broken |= done && leads && !arrived;
         // The message can have paths and terminal titles in it. Those stay here.
         let told = outcome
             .message
-            .as_ref()
             .filter(|(_, why)| text.ends_with(why.as_str()))
-            .map(|_| title.clone());
-        if !done && text == title {
-            self.wait_for_result(command, entry.effect, outcome);
-        }
+            .map(|_| title);
         Ok(Fact {
             done,
             already: entry.effect == Some(Effect::Looks) && !problem,
@@ -383,6 +368,26 @@ impl Editor {
             told,
             key,
         })
+    }
+
+    /// The focus goes back to where it was, unless the command was to move it.
+    fn settle_focus(
+        &mut self,
+        command: &Command,
+        effect: Option<Effect>,
+        origin: Option<FocusTarget>,
+        arrived: bool,
+    ) {
+        let focuses = effect == Some(Effect::Focuses);
+        let stays = reach::focus_after(&command.id, effect) == FocusAfter::Kept;
+        if let Some(origin) = origin.filter(|_| stays || (focuses && !arrived)) {
+            self.focus_target(&origin);
+        }
+        if focuses && ![NEW_TERMINAL, "terminal.toggle"].contains(&command.id.as_str()) {
+            self.note_guide_place();
+        } else if focuses || effect == Some(Effect::Moves) {
+            self.guide.request.so_far.off_file = false;
+        }
     }
 
     /// Window commands act on the active window, so the one that is meant becomes that.

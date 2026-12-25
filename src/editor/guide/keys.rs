@@ -16,7 +16,7 @@ use crate::{
     guide::{KEY, NAME},
     ui::{
         guide::{GuideKey, GuideLayer},
-        guide_light::Glow,
+        guide_light::{self, Glow},
     },
 };
 
@@ -191,8 +191,7 @@ impl Editor {
             Event::Mouse(mouse) => {
                 let rect = self.guide.layer.rect();
                 let (x, y) = (usize::from(mouse.column), usize::from(mouse.row));
-                let inside = (rect.x..rect.x + rect.width).contains(&x)
-                    && (rect.y..rect.y + rect.height).contains(&y);
+                let inside = guide_light::inside(rect, x, y);
                 // A question keeps the keyboard until it is answered.
                 let asking = self.guide.consent.asking.is_some();
                 if matches!(mouse.kind, MouseEventKind::Down(_)) && !asking {

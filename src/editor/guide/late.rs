@@ -140,18 +140,18 @@ impl Editor {
         &mut self,
         command: &Command,
         effect: Option<Effect>,
-        outcome: Outcome,
+        outcome: &Outcome,
     ) {
-        let Outcome { window, file, .. } = outcome;
+        let Outcome { window, file, .. } = *outcome;
         self.guide.late = Some(Late {
             until: Instant::now() + LATE,
             before: self.late_print(window, file),
             window,
             buffer: file,
-            text: outcome.text,
+            text: outcome.text.clone(),
             fact: self.guide.layer.exchange.facts.len(),
             place: matches!(effect, Some(Effect::Moves | Effect::Edits)),
-            saves: outcome.saves,
+            saves: outcome.saves.clone(),
             formats: (command.id == FORMAT).then(|| self.last_error.clone()),
             look: self.guide_look(),
         });

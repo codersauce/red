@@ -428,7 +428,7 @@ impl Editor {
     }
 
     /// Runs a command, or holds it back until the user agrees.
-    pub(super) async fn do_for_guide(
+    async fn do_for_guide(
         &mut self,
         command: Command,
         buffer: &mut RenderBuffer,
