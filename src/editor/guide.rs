@@ -58,7 +58,7 @@ use motion::{Look, Motion};
 /// Streamed text can arrive faster than it is worth painting.
 const FRAME: Duration = Duration::from_millis(30);
 /// `u` and digits act at once only if no letter follows: "use tabs" starts with one.
-const KEY_OR_WORD: Duration = Duration::from_millis(280);
+pub(super) const KEY_OR_WORD: Duration = Duration::from_millis(280);
 /// Longer sessions get slower. A fresh one starts between two requests.
 const TURNS_PER_SESSION: u32 = 12;
 /// An unused session ends after this time with the layer closed.
@@ -68,18 +68,18 @@ const REMEMBERED_EXCHANGES: usize = 6;
 const MOST_STEPS: usize = 20;
 const MOST_TERMINALS: usize = 3;
 const CLOSE: &str = "window.close";
-const FORMAT: &str = "lsp.format";
+pub(super) const FORMAT: &str = "lsp.format";
 const CLOSE_OTHERS: &str = "window.only";
 /// How long a language server may take to answer, or a menu to open.
-const LATE: Duration = Duration::from_secs(4);
+pub(super) const LATE: Duration = Duration::from_secs(4);
 /// How long a search through the project may take.
-const SEARCH: Duration = Duration::from_secs(10);
+pub(super) const SEARCH: Duration = Duration::from_secs(10);
 /// They can open the browser.
 const LINKS: [&str; 2] = ["editor.follow_link", "editor.follow_link_in_split"];
 const SAVE_AND_QUIT: &str = "file.save_and_quit";
 
 /// A definition, for as long as its buffer has this revision.
-struct Definition {
+pub(super) struct Definition {
     file: BufferId,
     revision: u64,
     name: String,
@@ -88,11 +88,11 @@ struct Definition {
 }
 
 /// A buffer, its revision, and the line and column of the cursor.
-type TextPlace = (BufferId, u64, usize, usize);
+pub(super) type TextPlace = (BufferId, u64, usize, usize);
 
 /// Who has the keyboard while the layer is open but does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Away {
+pub(super) enum Away {
     /// A menu that the guide opened. The layer takes over again when it closes.
     Menu(Mode),
     /// The user clicked into the editor and keeps the layer beside their work.
@@ -164,43 +164,43 @@ pub(super) struct GuideState {
 }
 
 /// A place that the assistant points at.
-struct Pointer {
-    target: Target,
-    label: String,
+pub(super) struct Pointer {
+    pub(super) target: Target,
+    pub(super) label: String,
     /// When the light sets out for it.
-    since: Instant,
+    pub(super) since: Instant,
 }
 
 /// The request that is being answered.
-struct Running {
-    script: Script,
-    ended: bool,
+pub(super) struct Running {
+    pub(super) script: Script,
+    pub(super) ended: bool,
 }
 
 /// A letter that is a shortcut if no word follows.
-struct HeldKey {
-    pressed: Instant,
+pub(super) struct HeldKey {
+    pub(super) pressed: Instant,
     typed: char,
-    wish: GuideKey,
+    pub(super) wish: GuideKey,
     /// The time is over. A busy editor may not have read the next letter yet, so the
     /// shortcut counts when red has looked for input once more.
-    due: bool,
+    pub(super) due: bool,
 }
 
 /// A command that waits for the user, with the buffer that its window showed.
-struct Held {
-    command: Command,
-    buffer: Option<BufferId>,
+pub(super) struct Held {
+    pub(super) command: Command,
+    pub(super) buffer: Option<BufferId>,
 }
 
 /// A look through the project for a definition, outside of the editor's loop.
-struct Search {
-    place: String,
-    until: Instant,
+pub(super) struct Search {
+    pub(super) place: String,
+    pub(super) until: Instant,
     /// Ends it early.
-    stop: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<FoundFiles>,
-    found: Option<FoundFiles>,
+    pub(super) stop: Arc<AtomicBool>,
+    pub(super) task: tokio::task::JoinHandle<FoundFiles>,
+    pub(super) found: Option<FoundFiles>,
 }
 
 /// The project's root, and the files in it that have the definition.
@@ -213,51 +213,51 @@ impl Drop for Search {
 }
 
 /// A command whose result comes from a language server or another program.
-struct Late {
-    until: Instant,
-    before: String,
-    window: WindowId,
-    buffer: BufferId,
-    text: Option<String>,
-    fact: usize,
+pub(super) struct Late {
+    pub(super) until: Instant,
+    pub(super) before: String,
+    pub(super) window: WindowId,
+    pub(super) buffer: BufferId,
+    pub(super) text: Option<String>,
+    pub(super) fact: usize,
     /// Whether the result is a place worth naming.
-    place: bool,
+    pub(super) place: bool,
     /// For a save, the files that have to be on disk afterwards.
-    saves: Option<Vec<BufferId>>,
+    pub(super) saves: Option<Vec<BufferId>>,
     /// A formatter that finds nothing to change has done its work. This is the message
     /// from before, since a new one says that it failed.
-    formats: Option<Option<String>>,
-    look: Look,
+    pub(super) formats: Option<Option<String>>,
+    pub(super) look: Look,
 }
 
 /// How things were before a request changed them.
-struct Checkpoint {
-    turn: u64,
+pub(super) struct Checkpoint {
+    pub(super) turn: u64,
     arrangement: WindowArrangement,
     /// What each window showed. A closed one needs it to come back.
     shown: Vec<(WindowId, BufferId)>,
     /// The text of each of these windows and the line of its cursor.
     texts: HashMap<WindowId, (Rope, usize)>,
     /// Terminals and empty buffers that the request opened.
-    opened: Vec<BufferId>,
+    pub(super) opened: Vec<BufferId>,
     /// Where the cursor was in windows that the request moved it in.
-    jumped: Vec<Jumped>,
+    pub(super) jumped: Vec<Jumped>,
     /// Commands that undo themselves when they run again.
-    toggled: Vec<Toggled>,
+    pub(super) toggled: Vec<Toggled>,
     edited: Vec<Edited>,
     /// False until something changed that can be taken back.
-    changed: bool,
+    pub(super) changed: bool,
     /// The layout before the request, and as it left it. What it did not change is not
     /// taken back, and what the user changed since is theirs.
     was: Layout,
     left: Layout,
 }
 
-struct Toggled {
-    window: WindowId,
-    action: Action,
+pub(super) struct Toggled {
+    pub(super) window: WindowId,
+    pub(super) action: Action,
     /// What it was switched to. If it is something else now, the user did that.
-    left: Option<bool>,
+    pub(super) left: Option<bool>,
 }
 
 /// What `u` takes back besides text and cursors.
@@ -279,16 +279,16 @@ struct Edited {
 }
 
 /// A window in which a request moved the cursor.
-struct Jumped {
-    window: WindowId,
-    from: Spot,
+pub(super) struct Jumped {
+    pub(super) window: WindowId,
+    pub(super) from: Spot,
     /// What it showed afterwards.
-    landed: BufferId,
+    pub(super) landed: BufferId,
 }
 
 /// A place to come back to.
-struct Spot {
-    view: ActiveBufferView,
+pub(super) struct Spot {
+    pub(super) view: ActiveBufferView,
     /// The place counts for this text only.
     text: Rope,
     line: usize,
@@ -300,21 +300,21 @@ struct Spot {
 // Keys and drawing -------------------------------------------------------------
 
 impl Editor {
-    pub(super) fn guide_is_open(&self) -> bool {
+    pub(in crate::editor) fn guide_is_open(&self) -> bool {
         self.guide.open
     }
 
-    pub(super) fn guide_has_keyboard(&self) -> bool {
+    pub(in crate::editor) fn guide_has_keyboard(&self) -> bool {
         self.guide.open && self.guide.away.is_none()
     }
 
-    pub(super) fn guide_covers_terminal(&self) -> bool {
+    pub(in crate::editor) fn guide_covers_terminal(&self) -> bool {
         self.guide_has_keyboard()
             && self.active_live_terminal().is_some()
             && !self.panel_manager.has_focused_panel()
     }
 
-    pub(super) fn guide_cursor_position(&self) -> Option<(usize, usize)> {
+    pub(in crate::editor) fn guide_cursor_position(&self) -> Option<(usize, usize)> {
         if self.guide.motion.light.is_waking(Instant::now()) {
             return None;
         }
@@ -322,12 +322,12 @@ impl Editor {
     }
 
     /// The text cursor is part of the light while the layer has the keyboard.
-    pub(super) fn guide_cursor_color(&self) -> Option<Color> {
+    pub(in crate::editor) fn guide_cursor_color(&self) -> Option<Color> {
         self.guide_has_keyboard()
             .then(|| Glow::new(&self.theme).ember)
     }
 
-    pub(super) fn toggle_guide(&mut self) {
+    pub(in crate::editor) fn toggle_guide(&mut self) {
         if self.guide_has_keyboard() {
             self.close_guide();
             return;
@@ -356,14 +356,14 @@ impl Editor {
 
     /// Whether something that a command opened takes the user's keys: a menu, a dialog or
     /// the mode for resizing.
-    fn menu_is_open(&self) -> bool {
+    pub(super) fn menu_is_open(&self) -> bool {
         self.current_dialog.is_some()
             || self.keyboard_shortcuts.is_some()
             || self.pane_resize_mode.is_some()
     }
 
     /// Closes a menu that the guide opened, so that it never waits behind the layer.
-    fn close_guide_menu(&mut self) {
+    pub(super) fn close_guide_menu(&mut self) {
         if matches!(self.guide.away, Some(Away::Menu(_))) {
             self.current_dialog = None;
             self.keyboard_shortcuts = None;
@@ -372,7 +372,7 @@ impl Editor {
         }
     }
 
-    fn close_guide(&mut self) {
+    pub(super) fn close_guide(&mut self) {
         self.guide.open = false;
         self.guide.away = None;
         self.guide.held_key = None;
@@ -383,7 +383,7 @@ impl Editor {
         self.guide.dirty = true;
     }
 
-    fn stop_guide(&mut self) {
+    pub(super) fn stop_guide(&mut self) {
         self.guide.outdated = false;
         self.guide.held.clear();
         self.guide.approved.clear();
@@ -405,7 +405,7 @@ impl Editor {
     }
 
     /// The first look at every event. `None` leaves it to the rest of the editor.
-    pub(super) fn guide_event(&mut self, event: &Event) -> Option<Option<KeyAction>> {
+    pub(in crate::editor) fn guide_event(&mut self, event: &Event) -> Option<Option<KeyAction>> {
         if self.opens_guide(event) {
             self.toggle_guide();
             self.service_background_before_next_input = true;
@@ -449,7 +449,7 @@ impl Editor {
 
     /// The key opens the layer unless the user bound it to something else, in Normal mode
     /// or in the current one.
-    pub(super) fn opens_guide(&self, event: &Event) -> bool {
+    pub(in crate::editor) fn opens_guide(&self, event: &Event) -> bool {
         if !matches!(event, Event::Key(key) if key.kind == KeyEventKind::Press)
             || Self::key_string_for_event(event).as_deref() != Some(KEY)
         {
@@ -474,7 +474,7 @@ impl Editor {
         is_free(&keys.normal) && in_mode && !for_program
     }
 
-    fn guide_key(&mut self, event: &Event) {
+    pub(super) fn guide_key(&mut self, event: &Event) {
         if let Event::Key(key) = event {
             if key.kind == KeyEventKind::Release {
                 return;
@@ -530,7 +530,7 @@ impl Editor {
 
     /// Draws the layer and the arrows on top of everything else. Returns where the
     /// cursor goes when the layer has the keyboard.
-    pub(super) fn render_guide(
+    pub(in crate::editor) fn render_guide(
         &mut self,
         buffer: &mut RenderBuffer,
     ) -> Option<Option<(usize, usize)>> {
@@ -638,7 +638,11 @@ impl Editor {
     }
 
     /// Where a target is in this frame. `None` when it is not on the screen.
-    fn guide_target(&self, buffer: &RenderBuffer, target: &Target) -> Option<ScreenRect> {
+    pub(super) fn guide_target(
+        &self,
+        buffer: &RenderBuffer,
+        target: &Target,
+    ) -> Option<ScreenRect> {
         let rect = |x, y, width, height| ScreenRect {
             x,
             y,
@@ -720,7 +724,7 @@ impl Editor {
 // Sight ------------------------------------------------------------------------
 
 impl Editor {
-    fn refresh_guide_catalog(&mut self, runtime: &Runtime) {
+    pub(super) fn refresh_guide_catalog(&mut self, runtime: &Runtime) {
         let commands = self.plugin_registry.registered_commands(runtime);
         let keys = &self.config.keys;
         #[cfg(feature = "helix")]
@@ -864,7 +868,7 @@ impl Editor {
 
 impl Editor {
     /// What the model is told of it. Some file names are secret already.
-    fn guide_told_sight(&self) -> Sight {
+    pub(super) fn guide_told_sight(&self) -> Sight {
         let mut sight = self.guide_sight();
         for window in &mut sight.windows {
             if window.kind == "file" && self.is_secret_name(&window.name) {
@@ -882,7 +886,7 @@ impl Editor {
     }
 
     /// Red's own lines name files. For the model, not the secret names.
-    fn without_secret_names(&self, text: &str) -> String {
+    pub(super) fn without_secret_names(&self, text: &str) -> String {
         const INSTEAD: &str = "a private file";
         let mut text = text.to_string();
         for file in self.buffer_manager.iter() {
@@ -1017,13 +1021,13 @@ impl Editor {
     }
 
     /// `u` must not promise to take back something that lasts.
-    fn settle_lasting(&mut self) {
+    pub(super) fn settle_lasting(&mut self) {
         if std::mem::take(&mut self.guide.lasting) {
             self.guide.checkpoint = None;
         }
     }
 
-    fn start_guide_voice(&mut self, runtime: &Runtime) {
+    pub(super) fn start_guide_voice(&mut self, runtime: &Runtime) {
         self.guide.lost = false;
         self.refresh_guide_catalog(runtime);
         self.guide.session_turns = 0;
@@ -1033,7 +1037,7 @@ impl Editor {
         ));
     }
 
-    fn ask_guide(&mut self, question: String, runtime: &Runtime) {
+    pub(super) fn ask_guide(&mut self, question: String, runtime: &Runtime) {
         self.stop_guide();
         self.settle_lasting();
         self.guide.offers.clear();
@@ -1091,7 +1095,7 @@ impl Editor {
         });
     }
 
-    async fn hear_guide(
+    pub(super) async fn hear_guide(
         &mut self,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -1171,7 +1175,7 @@ impl Editor {
 
     /// Carries out the steps that are complete and shows the text so far. Stops at a
     /// step whose result is not there yet, because the next one can depend on it.
-    async fn continue_guide(
+    pub(super) async fn continue_guide(
         &mut self,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -1280,7 +1284,7 @@ impl Editor {
     }
 
     /// Runs a command, or holds it back until the user agrees.
-    async fn do_for_guide(
+    pub(super) async fn do_for_guide(
         &mut self,
         mut command: Command,
         buffer: &mut RenderBuffer,
@@ -1340,7 +1344,7 @@ impl Editor {
 
     /// Why a command must not run now: something is to change, and the steps before it
     /// did not lead to a place that is certain.
-    fn why_not_now(&self, command: &Command) -> Option<&'static str> {
+    pub(super) fn why_not_now(&self, command: &Command) -> Option<&'static str> {
         let effect = self.guide.catalog.command(&command.id);
         let effect = effect.and_then(|entry| entry.effect);
         let own = [FOCUS, GO_TO].contains(&command.id.as_str());
@@ -1359,7 +1363,7 @@ impl Editor {
         }
     }
 
-    fn held_steps_lead_elsewhere(&self) -> bool {
+    pub(super) fn held_steps_lead_elsewhere(&self) -> bool {
         self.guide.held.iter().any(|held| {
             let entry = self.guide.catalog.command(&held.command.id);
             let effect = entry.and_then(|entry| entry.effect);
@@ -1369,7 +1373,7 @@ impl Editor {
 
     /// The window that the held steps go to, if that is certain before they run. Then
     /// the question can name it, and what runs in it.
-    fn focus_after_held(&self) -> Option<WindowId> {
+    pub(super) fn focus_after_held(&self) -> Option<WindowId> {
         let mut at = self.window_manager.active_stable_window_id()?;
         for held in &self.guide.held {
             let id = held.command.id.as_str();
@@ -1405,19 +1409,19 @@ impl Editor {
         Some(at)
     }
 
-    fn shows_file(&self, window: WindowId) -> bool {
+    pub(super) fn shows_file(&self, window: WindowId) -> bool {
         let files = self.guide_file_windows(None);
         files.iter().any(|(id, _)| *id == window)
     }
 
-    fn buffer_in(&self, window: Option<u64>) -> Option<BufferId> {
+    pub(super) fn buffer_in(&self, window: Option<u64>) -> Option<BufferId> {
         let window = self.window_manager.window(WindowId(window?))?;
         let buffer = self.buffer_manager.get(window.buffer_index)?;
         Some(buffer.id())
     }
 
     /// Waits for a search. Returns whether it is still going on.
-    async fn look_for_search_result(&mut self) -> bool {
+    pub(super) async fn look_for_search_result(&mut self) -> bool {
         let Some(search) = self.guide.search.as_mut().filter(|s| s.found.is_none()) else {
             return false;
         };
@@ -1435,7 +1439,7 @@ impl Editor {
     }
 
     /// The user went on in the editor, so a change from now on can be theirs.
-    fn give_up_late_result(&mut self) {
+    pub(super) fn give_up_late_result(&mut self) {
         let Some(late) = self.guide.late.take() else {
             return;
         };
@@ -1446,7 +1450,7 @@ impl Editor {
     }
 
     /// Finishes a command whose result arrives after it ran.
-    fn look_for_late_result(&mut self) {
+    pub(super) fn look_for_late_result(&mut self) {
         let Some(late) = &self.guide.late else {
             return;
         };
@@ -1514,17 +1518,17 @@ impl Editor {
     }
 
     /// Whether a save still waits for a language server to format the text.
-    fn save_is_pending(&self, files: &[BufferId]) -> bool {
+    pub(super) fn save_is_pending(&self, files: &[BufferId]) -> bool {
         files.iter().any(|id| self.has_pending_format_save(*id))
     }
 
     /// Whether a language server still has to answer a request to format a file.
-    fn is_formatting(&self, file: BufferId) -> bool {
+    pub(super) fn is_formatting(&self, file: BufferId) -> bool {
         let mut pending = self.pending_lsp_edit_requests.values();
         pending.any(|edit| edit.buffer_id == file && edit.save.is_none())
     }
 
-    fn has_unsaved(&self, files: &[BufferId]) -> bool {
+    pub(super) fn has_unsaved(&self, files: &[BufferId]) -> bool {
         self.buffer_manager
             .iter()
             .any(|file| files.contains(&file.id()) && file.is_dirty())
@@ -1533,7 +1537,7 @@ impl Editor {
     // Asking first ---------------------------------------------------------------
 
     /// Asks once for everything that a request holds back.
-    fn ask_for_guide(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+    pub(super) fn ask_for_guide(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let covered = self.current_dialog.is_some()
             || self.keyboard_shortcuts.is_some()
             || matches!(self.guide.away, Some(Away::Menu(_)));
@@ -1685,7 +1689,7 @@ impl Editor {
     }
 
     /// Buffers with changes that are not on disk.
-    fn unsaved(&self, only: Option<WindowId>) -> Vec<Unsaved> {
+    pub(super) fn unsaved(&self, only: Option<WindowId>) -> Vec<Unsaved> {
         let only = only
             .and_then(|id| self.window_manager.window(id))
             .map(|window| window.buffer_index);
@@ -1759,7 +1763,7 @@ impl Editor {
     }
 
     /// The user's answer in the dialog. Returns whether the editor quits.
-    pub(super) async fn answer_for_guide(
+    pub(in crate::editor) async fn answer_for_guide(
         &mut self,
         question: u64,
         accepted: bool,
@@ -1795,7 +1799,7 @@ impl Editor {
 
     /// Runs the next command that the user agreed to. One that did not work, such as a
     /// failed save, keeps the others from running.
-    async fn do_approved(
+    pub(super) async fn do_approved(
         &mut self,
         held: Held,
         buffer: &mut RenderBuffer,
@@ -1875,7 +1879,7 @@ impl Editor {
     }
 
     /// Gives the keyboard to a menu that a command opened, also if it comes late.
-    fn watch_guide_menu(&mut self) {
+    pub(super) fn watch_guide_menu(&mut self) {
         let Some(until) = self.guide.opening else {
             return;
         };
@@ -1888,7 +1892,7 @@ impl Editor {
         }
     }
 
-    fn guide_effects(&self) -> Option<String> {
+    pub(super) fn guide_effects(&self) -> Option<String> {
         let effects: Vec<_> = self
             .guide
             .layer
@@ -1900,7 +1904,7 @@ impl Editor {
         (!effects.is_empty()).then(|| self.without_secret_names(&effects.join("; ")))
     }
 
-    fn note_guide_fact(&mut self, fact: Fact) {
+    pub(super) fn note_guide_fact(&mut self, fact: Fact) {
         let still = self.guide.motion.light.still;
         if fact.done && !still && self.preferences.greet_from_guide() {
             // The first thing it ever did for this user.
@@ -1959,7 +1963,7 @@ impl Editor {
     }
 
     /// What the agent gets as a draft that the user can still change.
-    fn guide_handover(&self) -> String {
+    pub(super) fn guide_handover(&self) -> String {
         let mut prompt = format!("I started this in the editor's {NAME} layer:\n\n");
         let exchange = &self.guide.layer.exchange;
         let current = (exchange.asked.clone(), exchange.shown_answer().to_string());
@@ -1985,7 +1989,7 @@ impl Editor {
         prompt
     }
 
-    async fn hand_guide_over(
+    pub(super) async fn hand_guide_over(
         &mut self,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -2025,7 +2029,7 @@ fn refused(text: &str) -> Fact {
     }
 }
 
-fn not_done(title: Option<String>, why: &str) -> Fact {
+pub(super) fn not_done(title: Option<String>, why: &str) -> Fact {
     let title = title.unwrap_or_else(|| "Going there".into());
     Fact {
         text: format!("{title}: {why}"),
@@ -2085,7 +2089,7 @@ fn question_text(asked: &[Asked]) -> String {
 }
 
 /// A buffer with changes that are not on disk: its id, revision and name.
-type Unsaved = (BufferId, u64, String);
+pub(super) type Unsaved = (BufferId, u64, String);
 
 /// Whether a question about this command says which window or file it is for.
 fn names_its_window(entry: &CommandPaletteEntry) -> bool {
@@ -2094,7 +2098,7 @@ fn names_its_window(entry: &CommandPaletteEntry) -> bool {
 
 /// Where a line is after the text changed, if that is certain: everything up to it is as
 /// before, or it is the only line with that text, then and now.
-fn line_after_changes(before: &Rope, line: usize, after: &Rope) -> Option<usize> {
+pub(super) fn line_after_changes(before: &Rope, line: usize, after: &Rope) -> Option<usize> {
     if before == after {
         return Some(line);
     }
@@ -2119,13 +2123,13 @@ fn line_after_changes(before: &Rope, line: usize, after: &Rope) -> Option<usize>
 }
 
 /// The newest change in a buffer's undo history. `None` is the text as it was opened.
-fn latest_change(buffer: &crate::buffer::Buffer) -> Option<String> {
+pub(super) fn latest_change(buffer: &crate::buffer::Buffer) -> Option<String> {
     let latest = buffer.undo_history.latest_transaction()?;
     Some(latest.id.clone())
 }
 
 /// Commands that make no sense in a terminal. Without a named window they go to a file.
-fn acts_on_text(id: &str, effect: Option<Effect>) -> bool {
+pub(super) fn acts_on_text(id: &str, effect: Option<Effect>) -> bool {
     matches!(effect, Some(Effect::Edits | Effect::Moves))
         || ["file.save", "file.reload", "file.save_and_quit"].contains(&id)
         || (effect == Some(Effect::Opens) && id.starts_with("lsp."))
@@ -2135,7 +2139,7 @@ fn acts_on_text(id: &str, effect: Option<Effect>) -> bool {
 
 impl Editor {
     /// What a command can change, for comparing before and after.
-    fn guide_fingerprint(&self) -> String {
+    pub(super) fn guide_fingerprint(&self) -> String {
         let windows: Vec<_> = self
             .window_manager
             .windows()
@@ -2161,7 +2165,7 @@ impl Editor {
     }
 
     /// Where the next step acts: the focused pane, its buffer and the cursor.
-    fn guide_place(&self) -> (Option<FocusTarget>, BufferId, usize, usize) {
+    pub(super) fn guide_place(&self) -> (Option<FocusTarget>, BufferId, usize, usize) {
         let (window, shows) = (self.window(), self.current_buffer());
         let cursor = match shows.terminal {
             true => (0, 0),
@@ -2182,7 +2186,7 @@ impl Editor {
     }
 
     /// The same for the one window and buffer that a late result can arrive in.
-    fn late_print(&self, window: WindowId, buffer: BufferId) -> String {
+    pub(super) fn late_print(&self, window: WindowId, buffer: BufferId) -> String {
         let shown = self.window_manager.window(window).map(|window| {
             let shows = self.buffer_manager.get(window.buffer_index);
             (
@@ -2208,7 +2212,7 @@ impl Editor {
             .collect()
     }
 
-    fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
+    pub(super) fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
         let files = self.guide_file_windows(None).into_iter();
         files
             .filter_map(|(id, index)| {
@@ -2221,7 +2225,7 @@ impl Editor {
     }
 
     /// Before a step: whatever is not as the last one left it was someone else's doing.
-    fn check_places(&mut self) {
+    pub(super) fn check_places(&mut self) {
         let mut now = self.text_places();
         for (window, place) in &mut now {
             if self.guide.places.get(window) != Some(place) {
@@ -2233,7 +2237,7 @@ impl Editor {
 
     /// After a step: what changed is its work, but it does not make a place certain again
     /// unless it went to one.
-    fn note_places(&mut self, went_to_one: bool) {
+    pub(super) fn note_places(&mut self, went_to_one: bool) {
         let active = self.window_manager.active_stable_window_id();
         let now = self.text_places();
         let before = std::mem::replace(&mut self.guide.places, now);
@@ -2254,7 +2258,7 @@ impl Editor {
     }
 
     /// How many lines the definition has that the cursor is on, if that is certain.
-    fn defined_lines(&self) -> Option<u16> {
+    pub(super) fn defined_lines(&self) -> Option<u16> {
         let known = self.guide.definition.as_ref()?;
         let file = self.current_buffer();
         if file.id() != known.file {
@@ -2288,7 +2292,7 @@ impl Editor {
         });
     }
 
-    async fn run_guide_command(
+    pub(super) async fn run_guide_command(
         &mut self,
         command: &Command,
         buffer: &mut RenderBuffer,
@@ -2373,7 +2377,7 @@ impl Editor {
 
     /// What the user is typing becomes their own undo step. It has to end before the
     /// place in the history is noted, or `u` would take it back too.
-    async fn end_typing_for_guide(
+    pub(super) async fn end_typing_for_guide(
         &mut self,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
@@ -2405,7 +2409,7 @@ impl Editor {
     }
 
     /// Notes that a buffer's text changed since `before`, so that undo can go back.
-    fn note_guide_edit(&mut self, id: BufferId, before: Option<String>) {
+    pub(super) fn note_guide_edit(&mut self, id: BufferId, before: Option<String>) {
         let Some(after) = self
             .buffer_manager
             .iter()
@@ -2433,7 +2437,12 @@ impl Editor {
     }
 
     /// Takes over a change that arrived after its command.
-    fn note_guide_change(&mut self, window: WindowId, buffer: BufferId, text: Option<String>) {
+    pub(super) fn note_guide_change(
+        &mut self,
+        window: WindowId,
+        buffer: BufferId,
+        text: Option<String>,
+    ) {
         self.note_guide_edit(buffer, text);
         let shows = self
             .window_manager
@@ -2454,7 +2463,7 @@ impl Editor {
     }
 
     /// Windows that show files: the named one first, then the active one.
-    fn guide_file_windows(&self, named: Option<u64>) -> Vec<(WindowId, usize)> {
+    pub(super) fn guide_file_windows(&self, named: Option<u64>) -> Vec<(WindowId, usize)> {
         let active = self.window_manager.active_stable_window_id();
         let mut files: Vec<(WindowId, usize)> = self
             .window_manager
@@ -2762,7 +2771,7 @@ impl Editor {
     /// in the project, and opens the file it finds there.
     ///
     /// The place is a line number, a name, or `name in path`.
-    async fn guide_go_to(
+    pub(super) async fn guide_go_to(
         &mut self,
         command: &Command,
         buffer: &mut RenderBuffer,
@@ -3007,7 +3016,7 @@ impl Editor {
         Ok(())
     }
 
-    fn guide_spot(&self) -> Spot {
+    pub(super) fn guide_spot(&self) -> Spot {
         Spot {
             view: self.active_buffer_view(),
             text: self.current_buffer().contents_snapshot(),
@@ -3017,7 +3026,7 @@ impl Editor {
         }
     }
 
-    fn return_to_guide_spot(&mut self, spot: Spot) {
+    pub(super) fn return_to_guide_spot(&mut self, spot: Spot) {
         let text = self.current_buffer().contents_snapshot();
         if self.current_buffer().id() != spot.view.id {
             return;
@@ -3070,7 +3079,7 @@ impl Editor {
     }
 
     /// Whether Enter in the open menu of commands runs one that Flare asks about.
-    fn enter_would_need_consent(&mut self) -> bool {
+    pub(super) fn enter_would_need_consent(&mut self) -> bool {
         let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         // This only says what the key stands for.
         let Some(KeyAction::Multiple(actions)) = self
@@ -3153,7 +3162,7 @@ impl Editor {
         })
     }
 
-    fn guide_window_name(&self, id: WindowId) -> String {
+    pub(super) fn guide_window_name(&self, id: WindowId) -> String {
         self.guide_sight()
             .windows
             .into_iter()
@@ -3183,7 +3192,7 @@ impl Editor {
     }
 
     /// Takes a checkpoint before the first change of a request.
-    fn remember_for_guide(&mut self) {
+    pub(super) fn remember_for_guide(&mut self) {
         if self
             .guide
             .checkpoint
@@ -3245,7 +3254,7 @@ impl Editor {
         }
     }
 
-    fn shown_buffers(&self) -> Vec<(WindowId, BufferId)> {
+    pub(super) fn shown_buffers(&self) -> Vec<(WindowId, BufferId)> {
         self.window_manager
             .windows()
             .into_iter()
@@ -3257,7 +3266,7 @@ impl Editor {
     }
 
     /// Whether `u` would show this buffer again, so it has to stay.
-    pub(super) fn guide_can_bring_back(&self, id: BufferId) -> bool {
+    pub(in crate::editor) fn guide_can_bring_back(&self, id: BufferId) -> bool {
         self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
             checkpoint.shown.iter().any(|(_, buffer)| *buffer == id) && self.guide_can_undo()
         })
@@ -3293,7 +3302,7 @@ impl Editor {
 
     /// What depends on the moment: a window that closes with something the user could
     /// miss, or a link to somewhere else.
-    fn needs_consent(&self, command: &Command) -> bool {
+    pub(super) fn needs_consent(&self, command: &Command) -> bool {
         (LINKS.contains(&command.id.as_str()) && self.link_can_leave(command) != Some(false))
             || !self.busy_terminals_closed_by(command).is_empty()
             || (command.id == CLOSE_OTHERS && self.panel_manager.any_visible())
@@ -3322,7 +3331,7 @@ impl Editor {
         }
     }
 
-    fn note_guide_windows(&mut self) {
+    pub(super) fn note_guide_windows(&mut self) {
         let left = self.guide_layout();
         if let Some(checkpoint) = &mut self.guide.checkpoint {
             checkpoint.left = left;
@@ -3330,7 +3339,7 @@ impl Editor {
     }
 
     /// Which way a display option is switched in a window.
-    fn toggle_state(&self, window: WindowId, action: &Action) -> Option<bool> {
+    pub(super) fn toggle_state(&self, window: WindowId, action: &Action) -> Option<bool> {
         let window = self.window_manager.window(window)?;
         match action {
             Action::ToggleWrap => Some(window.wrap),
@@ -3348,7 +3357,7 @@ impl Editor {
         self.toggle_state(toggled.window, &toggled.action) == toggled.left
     }
 
-    fn guide_can_undo(&self) -> bool {
+    pub(super) fn guide_can_undo(&self) -> bool {
         self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
             let (was, left) = (&checkpoint.was, &checkpoint.left);
             (checkpoint.changed || checkpoint.toggled.iter().any(|one| self.is_as_toggled(one)))
@@ -3371,7 +3380,7 @@ impl Editor {
     }
 
     /// Focus, layout and undo change without an action, so plugins would miss them.
-    async fn tell_plugins_of_guide(
+    pub(super) async fn tell_plugins_of_guide(
         &mut self,
         before: EditorEventSnapshot,
         runtime: &mut Runtime,
@@ -3381,7 +3390,7 @@ impl Editor {
     }
 
     /// Takes back everything the last request did.
-    async fn undo_guide(
+    pub(super) async fn undo_guide(
         &mut self,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
