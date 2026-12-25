@@ -571,7 +571,10 @@ mod tests {
             "login_page.png",
             "_a_ *b* ~~c~~ `d` [e](f) ![g] <h> &amp; i\\_j 100%5F.png",
         ] {
-            let markdown = markdown(&Path::new("/a").join(name));
+            let path = Path::new("/a").join(name);
+            // A backslash starts a new folder on Windows.
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let markdown = markdown(&path);
             let options = crate::ui::markdown::markdown_options();
             let words: String = Parser::new_ext(&markdown, options)
                 .filter_map(|event| match event {
