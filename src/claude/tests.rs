@@ -91,6 +91,7 @@ impl Rig {
                     text: text.into(),
                     context: None,
                     recap: None,
+                    images: Vec::new(),
                 },
             )
             .unwrap();
@@ -327,7 +328,7 @@ async fn claude_bash_requires_an_exact_one_shot_decision_and_reports_results() {
             assert_eq!(call.request.session_id, session);
             assert_eq!(call.request.turn, Some(turn));
             assert!(
-                matches!(call.request.call, EditorToolCall::ApproveNative { message } if message.contains("cargo test"))
+                matches!(call.request.call, EditorToolCall::ApproveNative { message, .. } if message.contains("cargo test"))
             );
             call.response
                 .send(Ok(
@@ -423,4 +424,74 @@ async fn claude_retires_reused_approval_ids_and_accepts_claude_bypass_mode() {
     }
     let turn = rig.prompt(&session, "bypass");
     assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+}
+
+#[tokio::test]
+async fn claude_terminal_commands_ask_once_for_each_exact_command() {
+    if !terminal::AVAILABLE {
+        return;
+    }
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    // The prompt is the command. Claude's own question about the tool stays silent.
+    for (prompt, asks, approve) in [
+        ("terminal cargo test", true, false),
+        ("terminal cargo test", true, true),
+        ("terminal cargo test", false, true),
+        ("terminal cargo test --all", true, true),
+    ] {
+        let turn = rig.prompt(&session, prompt);
+        let mut call = rig.tool().await;
+        if asks {
+            let EditorToolCall::ApproveNative {
+                message,
+                command,
+                lasting,
+            } = &call.request.call
+            else {
+                panic!("{:?}", call.request.call);
+            };
+            assert!(*lasting);
+            assert_eq!(command.as_deref(), prompt.strip_prefix("terminal "));
+            for part in ["without a sandbox", "will not ask again"] {
+                assert!(message.contains(part), "{message}");
+            }
+            call.response
+                .send(Ok(json!({"approved": approve})))
+                .unwrap();
+            if !approve {
+                assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+                assert!(rig.tools.try_recv().is_err());
+                continue;
+            }
+            call = rig.tool().await;
+        }
+        assert!(matches!(
+            &call.request.call,
+            EditorToolCall::RunInTerminal { command, .. } if prompt.ends_with(command)
+        ));
+        let result = json!({"ok": true, "status": "exited", "exit_code": 1});
+        call.response.send(Ok(result)).unwrap();
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    }
+    // Another conversation starts without any of it.
+    let other = rig.open().await;
+    rig.prompt(&other, "terminal cargo test");
+    let call = rig.tool().await;
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::ApproveNative { .. }
+    ));
+    let command = crate::agent_backend::types::TerminalCommand {
+        command: "ls".into(),
+        directory: rig.dir.path().into(),
+        cols: 80,
+        rows: 24,
+    };
+    assert!(matches!(
+        rig.backend.run_in_terminal(&other, command.clone()),
+        Ok(AgentProgram::RunByRed)
+    ));
+    rig.backend.close(&other).unwrap();
+    assert!(rig.backend.run_in_terminal(&other, command).is_err());
 }

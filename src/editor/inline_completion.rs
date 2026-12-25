@@ -30,6 +30,8 @@ pub(super) struct InlineCompletionState {
     prompts: VecDeque<CopilotEvent>,
     pub(super) sign_in: Option<Arc<Mutex<CopilotSignInModel>>>,
     setup_hint_checked: bool,
+    /// When Copilot's program was last looked for, for the hint, and its name.
+    program_checked: Option<(Instant, String)>,
 }
 
 pub(super) struct Suggestion {
@@ -415,6 +417,23 @@ impl Editor {
         crate::utils::find_executable(&self.config.copilot.command).is_some()
     }
 
+    /// Looks for the program at most once a second, or at once when its name has changed.
+    /// This runs after every key, and the search visits every folder of `PATH`.
+    fn copilot_program_appeared(&mut self) -> bool {
+        const INTERVAL: Duration = Duration::from_secs(1);
+        let command = &self.config.copilot.command;
+        if self
+            .inline_completion
+            .program_checked
+            .as_ref()
+            .is_some_and(|(time, name)| name == command && time.elapsed() < INTERVAL)
+        {
+            return false;
+        }
+        self.inline_completion.program_checked = Some((Instant::now(), command.clone()));
+        self.copilot_executable_available()
+    }
+
     fn mark_copilot_setup_hint_seen(&mut self) {
         self.inline_completion.setup_hint_checked = true;
         if let Err(error) = self.preferences.mark_copilot_setup_hint_seen() {
@@ -580,7 +599,7 @@ impl Editor {
         if !self.config.clipboard.enabled || !self.clipboard.is_available() {
             return false;
         }
-        match self.clipboard.copy(code, &mut self.stdout) {
+        match self.copy_to_clipboard(code) {
             Ok(crate::clipboard::CopyOutcome::Written) => true,
             Ok(_) => false,
             Err(error) => {
@@ -715,7 +734,7 @@ impl Editor {
             && self.current_dialog.is_none()
             && self.last_error.is_none()
             && self.copilot_file_allowed()
-            && self.copilot_executable_available()
+            && self.copilot_program_appeared()
         {
             self.mark_copilot_setup_hint_seen();
             self.set_legacy_message(Some(
@@ -1677,6 +1696,32 @@ mod tests {
         assert!(!editor.service_inline_completion());
         assert!(editor.last_error.is_none());
         std::fs::remove_dir_all(preferences_dir).ok();
+    }
+
+    #[test]
+    fn copilots_program_is_looked_for_once_a_second_or_after_a_new_name() {
+        for renamed in [false, true] {
+            let mut editor = editor("foo");
+            let directory = tempfile::tempdir().unwrap();
+            editor.preferences = PreferencesStore::load(directory.path().join("preferences.json"));
+            editor.config.copilot.enabled = false;
+            editor.inline_completion.bridge = None;
+            let missing = directory.path().join("missing");
+            editor.config.copilot.command = missing.to_string_lossy().into_owned();
+            assert!(!editor.service_inline_completion());
+
+            let program = std::env::current_exe().unwrap();
+            if renamed {
+                editor.config.copilot.command = program.to_string_lossy().into_owned();
+                assert!(editor.service_inline_completion());
+                continue;
+            }
+            std::fs::copy(program, &missing).unwrap();
+            assert!(!editor.service_inline_completion());
+            let checked = editor.inline_completion.program_checked.as_mut().unwrap();
+            checked.0 -= Duration::from_secs(1);
+            assert!(editor.service_inline_completion());
+        }
     }
 
     #[test]

@@ -7,7 +7,10 @@ use std::time::Duration;
 #[cfg(any(unix, test))]
 use std::rc::Rc;
 #[cfg(unix)]
-use std::{cell::Cell, path::Path};
+use std::{
+    os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
+    path::Path,
+};
 
 pub use crate::session_ipc::*;
 use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
@@ -16,6 +19,80 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader, ReadHalf, WriteHalf};
 use tokio::io::AsyncBufRead;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+
+/// How long a new client may find the previous one still connected. A process that is
+/// ending can take a moment to close its connection.
+#[cfg(unix)]
+const ATTACHED_CLIENT_GRACE: Duration = Duration::from_millis(500);
+
+/// How long a new client waits while the owner cleans up after the previous one, which
+/// can take as long as the editor is busy. Clients give up after
+/// [`CLIENT_HANDSHAKE_TIMEOUT`].
+#[cfg(unix)]
+const LEAVING_CLIENT_LIMIT: Duration = Duration::from_secs(3);
+
+#[cfg(unix)]
+enum Attachment {
+    Free,
+    /// Holds a second handle to the client's connection, to ask whether it is open.
+    Attached(OwnedFd),
+    /// The client is gone and the owner is about to clean up after it.
+    Leaving,
+}
+
+/// Attaches a new client, waiting for a previous client that has already gone.
+/// Returns `false` if another client is attached.
+#[cfg(unix)]
+async fn claim_attachment(
+    attachment: &tokio::sync::watch::Sender<Attachment>,
+    connection: BorrowedFd<'_>,
+) -> std::io::Result<bool> {
+    let started = tokio::time::Instant::now();
+    let mut changes = attachment.subscribe();
+    loop {
+        // Look at the connection itself. The owner may not have read its end yet.
+        let connected = match &*changes.borrow_and_update() {
+            Attachment::Free => None,
+            Attachment::Attached(client) => Some(!peer_has_closed(client.as_fd())?),
+            Attachment::Leaving => Some(false),
+        };
+        let retry_at = match connected {
+            None => {
+                attachment.send_replace(Attachment::Attached(connection.try_clone_to_owned()?));
+                return Ok(true);
+            }
+            Some(true) if started.elapsed() >= ATTACHED_CLIENT_GRACE => return Ok(false),
+            Some(true) => tokio::time::Instant::now() + Duration::from_millis(10),
+            Some(false) if started.elapsed() >= LEAVING_CLIENT_LIMIT => return Ok(false),
+            Some(false) => started + LEAVING_CLIENT_LIMIT,
+        };
+        _ = tokio::time::timeout_at(retry_at, changes.changed()).await;
+    }
+}
+
+/// Whether the other end of a socket is closed, even if there is still data to read.
+#[cfg(unix)]
+fn peer_has_closed(socket: BorrowedFd<'_>) -> std::io::Result<bool> {
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        // macOS reports a closed peer only to callers that ask for input.
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: `poll` is one valid entry, and `socket` stays open during the call.
+        if unsafe {
+            libc::poll(&mut poll, 1, /*timeout*/ 0)
+        } >= 0
+        {
+            return Ok(poll.revents & libc::POLLHUP != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
 
 #[cfg(unix)]
 /// Runs the detachable editor owner until an authenticated client stops it.
@@ -32,7 +109,7 @@ pub async fn serve_editor_session(
         .run_until(async move {
             let _perf_session = crate::perf::PerfSession::start();
             let core = Rc::new(tokio::sync::Mutex::new(core));
-            let attached = Rc::new(Cell::new(false));
+            let attachment = Rc::new(tokio::sync::watch::Sender::new(Attachment::Free));
             let (stop_sender, mut stop_receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut background_interval = tokio::time::interval(Duration::from_millis(10));
             background_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -45,27 +122,27 @@ pub async fn serve_editor_session(
                     }
                     accepted = session.listener.accept() => {
                         let (stream, _) = accepted?;
-                        if attached.get() {
-                            tokio::task::spawn_local(reject_busy_connection(
-                                stream,
-                                session.token().to_string(),
-                                stop_sender.clone(),
-                            ));
-                            continue;
-                        }
-                        attached.set(true);
                         let core = Rc::clone(&core);
-                        let attached = Rc::clone(&attached);
+                        let attachment = Rc::clone(&attachment);
                         let token = session.token().to_string();
                         let stop_sender = stop_sender.clone();
                         tokio::task::spawn_local(async move {
+                            if !claim_attachment(&attachment, stream.as_fd())
+                                .await
+                                .unwrap_or(false)
+                            {
+                                reject_busy_connection(stream, token, stop_sender).await;
+                                return;
+                            }
                             let stop = serve_editor_connection(stream, &token, Rc::clone(&core))
                                 .await
                                 .unwrap_or(false);
+                            attachment.send_replace(Attachment::Leaving);
                             let mut core = core.lock().await;
                             core.clear_pending_paste();
                             core.client_disconnected();
-                            attached.set(false);
+                            drop(core);
+                            attachment.send_replace(Attachment::Free);
                             if stop {
                                 _ = stop_sender.send(());
                             }
@@ -1279,8 +1356,8 @@ mod tests {
                 .await
                 .unwrap();
             drop(first); // Simulate a terminal or SSH connection disappearing.
-            tokio::time::sleep(Duration::from_millis(20)).await;
 
+            // The owner may not have noticed yet, but the session is not busy.
             let mut second = connect_session(directory.path(), "work", None, (40, 10))
                 .await
                 .unwrap();
@@ -1310,6 +1387,35 @@ mod tests {
         };
         let (server_result, ()) = tokio::join!(server, client);
         server_result.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_client_waits_only_for_a_client_that_has_gone() {
+        let (mut client, owner_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let attachment = tokio::sync::watch::Sender::new(Attachment::Attached(
+            owner_end.try_clone().unwrap().into(),
+        ));
+        let claim = || claim_attachment(&attachment, owner_end.as_fd());
+        assert!(!claim().await.unwrap(), "the first client is still there");
+
+        // The owner still has input to read, so it has not noticed that the client left.
+        std::io::Write::write_all(&mut client, b"input").unwrap();
+        drop(client);
+        let leave = async {
+            for next in [Attachment::Leaving, Attachment::Free] {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                attachment.send_replace(next);
+            }
+        };
+        // The connection of the client that takes over is open.
+        let (_next_client, next_end) = std::os::unix::net::UnixStream::pair().unwrap();
+        let next = || claim_attachment(&attachment, next_end.as_fd());
+        let (first, second, ()) = tokio::join!(next(), next(), leave);
+        assert!(
+            first.unwrap() ^ second.unwrap(),
+            "exactly one waiting client is attached"
+        );
     }
 
     #[cfg(unix)]

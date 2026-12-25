@@ -529,6 +529,12 @@ mod tests {
     }
 
     #[test]
+    fn half_width_voiced_marks_take_a_cell_of_their_own() {
+        assert_eq!(display_width("ｶﾞ"), 2);
+        assert_eq!(display_width("ﾊﾟﾃﾞｰﾀ"), 6);
+    }
+
+    #[test]
     fn test_display_width() {
         assert_eq!(display_width("hello"), 5);
         assert_eq!(display_width("你好"), 4); // CJK characters are 2 columns each

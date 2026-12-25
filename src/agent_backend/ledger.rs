@@ -9,7 +9,7 @@ use super::{
         TurnEventKind,
     },
     ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId, TurnId},
-    types::{ModelSelection, Prompt, SessionQuery},
+    types::{AgentProgram, ModelSelection, Prompt, SessionQuery, TerminalCommand},
 };
 
 /// Enforces the protocol rules at the read boundary, so they hold whichever
@@ -373,6 +373,14 @@ impl<B: AgentBackend> AgentBackend for Ledger<B> {
         self.run(|inner| inner.stop(session, turn))
     }
 
+    fn run_in_terminal(
+        &mut self,
+        session: &SessionId,
+        command: TerminalCommand,
+    ) -> Result<AgentProgram, AgentError> {
+        self.run(|inner| inner.run_in_terminal(session, command))
+    }
+
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
         for open in self
             .turns
@@ -522,6 +530,7 @@ mod tests {
             text: text.to_string(),
             context: None,
             recap: None,
+            images: Vec::new(),
         }
     }
 

@@ -237,6 +237,12 @@ invoke the cancel command without quitting Red. `Save`, `Quit`, and configured k
 bindings follow the same routing. The options were added in host API `0.8.0`; calls
 using the original three required arguments remain compatible.
 
+The callback receives `buffer_index`. `CloseScratchBuffer(buffer_index)` closes the
+active buffer without asking about changes. It does nothing unless that buffer is a
+scratch buffer that the same plugin opened and got this number for. Closing buffers
+frees their numbers, so a plugin that keeps the number should also remember the `id` of
+the active buffer from `GetEditorInfo` and check it before it uses the active buffer.
+
 ## Read-only split preview
 
 Inside a Lua handler, call `red.buffers.readonly_split(preview)`. The

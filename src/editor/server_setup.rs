@@ -22,6 +22,10 @@ impl Hints {
         self.hit = None;
     }
 
+    pub(super) fn forget(&mut self, client_key: &str) {
+        self.routes.remove(client_key);
+    }
+
     pub(super) fn contains(&self, id: NotificationId) -> bool {
         self.routes.values().any(|hint| hint.id == id)
     }

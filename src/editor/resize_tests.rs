@@ -609,3 +609,31 @@ fn resize_experience_batch_has_a_fixed_event_limit() {
     assert_eq!(count, RESIZE_EVENTS_PER_BATCH);
     assert_eq!(latest, Event::Resize(RESIZE_EVENTS_PER_BATCH as u16, 24));
 }
+
+#[test]
+fn a_confirmation_uses_the_whole_screen_from_a_small_split() {
+    let (mut editor, mut buffer) = resize_editor(80, 32);
+    for _ in 0..2 {
+        editor.window_manager.split_horizontal(0).unwrap();
+    }
+    assert!(editor.vheight() < 12);
+    let message: String = (1..=12).map(|line| format!("reason {line}\n")).collect();
+    let dialog = crate::ui::Confirmation::new_actions(
+        &editor,
+        "Continue?",
+        message,
+        "Continue",
+        "Cancel",
+        Action::Refresh,
+        Action::CloseDialog,
+    );
+    editor.current_dialog = Some(Box::new(dialog));
+    for (width, height) in [(80, 32), (80, 30)] {
+        if height != 32 {
+            editor.resize_terminal_surface(width, height, &mut buffer);
+        }
+        editor.render(&mut buffer).unwrap();
+        let text: String = buffer.cells.iter().map(|cell| cell.c).collect();
+        assert!(text.contains("reason 12"), "{height}");
+    }
+}

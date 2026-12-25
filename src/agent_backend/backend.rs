@@ -5,7 +5,7 @@ use std::{future::Future, path::Path, pin::Pin};
 use super::{
     events::Event,
     ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId, TurnId},
-    types::{ModelSelection, Prompt, SessionQuery},
+    types::{AgentProgram, ModelSelection, Prompt, SessionQuery, TerminalCommand},
 };
 
 /// Why a command did not reach the agent. Nothing was sent.
@@ -86,6 +86,19 @@ pub trait AgentBackend: Send {
     fn stop(&mut self, session: &SessionId, turn: TurnId) -> Result<(), AgentError>;
     /// Forgets a conversation, including one running an inline request.
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError>;
+
+    /// Starts a command, whose approval is already settled, under the agent's own
+    /// sandbox. It outlives the turn, but not the conversation or the worker.
+    fn run_in_terminal(
+        &mut self,
+        _session: &SessionId,
+        _command: TerminalCommand,
+    ) -> Result<AgentProgram, AgentError> {
+        Err(AgentError::Unavailable(format!(
+            "{} cannot run commands in Red's terminals",
+            self.kind().name()
+        )))
+    }
 
     // Queries. Each yields exactly one `Event::Reply` carrying the same id.
 

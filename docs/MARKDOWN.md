@@ -177,14 +177,19 @@ answer:
 | Terminal | What you see |
 | --- | --- |
 | Kitty, Ghostty, WezTerm, Konsole | Full-resolution images (Kitty graphics) |
-| iTerm2, VS Code | Full-resolution images (iTerm2 protocol) |
+| iTerm2 | Full-resolution images (Kitty graphics or the iTerm2 protocol, depending on its version) |
 | foot, mlterm, Windows Terminal, other Sixel terminals | Full-resolution images (Sixel) |
+| VS Code | Full-resolution images if `terminal.integrated.enableImages` is on |
 | Other truecolor terminals | A smoothed picture drawn with block characters |
 | Anything else | `[image: alt (path)]` |
 
 Inside Herdr or Zellij 0.45+, images reach a capable outer terminal directly.
-In tmux they need passthrough (`set -g allow-passthrough on`); without it Red
-uses block characters. GNU screen always gets block characters.
+In tmux they need passthrough (`set -g allow-passthrough on`) and an outer
+terminal with Kitty graphics; otherwise Red uses block characters. GNU screen
+always gets block characters.
+A session started with `--detach` never shows full-resolution images. Red uses
+block characters there, or the label if it can't tell that the terminal has
+enough colors.
 
 To choose for yourself, set `markdown_images` to `"kitty"`, `"iterm2"`,
 `"sixel"`, `"halfblocks"`, or `"off"` (the placeholder only).
@@ -247,18 +252,32 @@ flowchart TD
 ```
 ````
 
-Flowcharts, sequence diagrams, class diagrams, and state diagrams use Unicode
-box drawing. Pie charts are rows of bars. Set `window_borders_ascii = true`
-for ASCII frames. A diagram wider than the window is cropped, and a muted
-`→ wider than window` line marks that. If the diagram cannot be parsed, the
-fence stays on screen with one muted `mermaid: could not render:` line.
+Red draws flowcharts, sequence, class, state, entity relationship, block, C4
+and architecture diagrams, Gantt charts, Git graphs, mind maps, timelines,
+user journeys, pie charts and XY charts. Other Mermaid diagrams stay as
+source. Set `window_borders_ascii = true` for ASCII frames.
 
-Red lays out at most 64 Mermaid diagrams per document. Fences above 8 KiB
-or 128 source lines stay as source. Examples inside a larger code fence
-also stay literal.
+A diagram never gets wider than the window. If a left-to-right flowchart
+doesn't fit, Red draws it from top to bottom. If a diagram still doesn't fit,
+Red lists its contents as text, and a muted `→ wider than window, shown as a
+list` line says so. If the diagram cannot be drawn, the fence stays on screen
+with one muted `mermaid: could not render:` line.
+
+Red lays out at most 64 Mermaid diagrams per document. Diagrams above 8 KiB
+or 128 lines, and diagrams with too many crossing connections, stay as
+source. Examples inside a larger code fence also stay literal.
+
+Drawing never holds up the editor for more than about 0.2 seconds at a time.
+If a file or conversation needs longer, the remaining diagrams stay as source
+until the next change to the text or the window.
 
 `:markdown-mermaid` toggles diagrams in the current split. Set
 `markdown_mermaid = false` to keep every fence as source.
+
+The agent's conversation draws Mermaid blocks too, as soon as a block is
+complete. Copying rows of a diagram gives its Mermaid source. A selection
+inside a single row copies the visible text, for example one label.
+`markdown_mermaid = false` also applies here.
 
 ## Frontmatter
 

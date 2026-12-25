@@ -183,6 +183,12 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
+    fn unread(&mut self, bytes: &[u8]) {
+        // The other reader may have stopped inside a sequence, so an Esc at the end waits
+        // a moment for the rest.
+        self.parser.advance(bytes, true);
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.wake_pipe.waker.clone()

@@ -14,6 +14,7 @@ use tokio::{
     time::timeout,
 };
 
+use super::terminal;
 use crate::{
     agent_backend::types::{EffortOption, ModelInfo, ModelOption, ModelSelection},
     agent_tools::{dispatch::tool_definitions, presentation::label},
@@ -23,7 +24,7 @@ use crate::{
 pub(crate) const MINIMUM_VERSION: &str = "2.1.322";
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 const NATIVE_GUIDANCE: &str = "You are working in Red. Prefer Red's editor tools for reading and editing open buffers so the user can follow changes and undo them. Respect unsaved edits. Native commands see saved files on disk.";
-const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
 pub(crate) fn supported(version: &str) -> bool {
     version
@@ -123,7 +124,14 @@ impl Launch {
             version.status.success() && supported(&String::from_utf8_lossy(&version.stdout)),
             "Red requires Claude Code {MINIMUM_VERSION} or newer. Update Claude Code and retry."
         );
-        let tools = tool_definitions();
+        let mut tools = tool_definitions();
+        let mut guidance = NATIVE_GUIDANCE.to_string();
+        if conversation.is_some() && terminal::AVAILABLE {
+            guidance.push_str(terminal::GUIDANCE);
+            if let Value::Array(tools) = &mut tools {
+                tools.extend(crate::agent_tools::terminal::definitions());
+            }
+        }
         let mut command = Command::new(executable);
         command
             .current_dir(cwd)
@@ -144,7 +152,7 @@ impl Launch {
                 "--permission-prompt-tool",
                 "stdio",
                 "--append-system-prompt",
-                NATIVE_GUIDANCE,
+                &guidance,
             ]);
         if conversation.is_none() {
             // Catalog lookup must never execute repository hooks.
@@ -207,14 +215,20 @@ pub(super) struct Process {
     tools: Value,
 }
 
+/// One message to Claude Code as the line that it reads.
+pub(super) fn frame(payload: &Value) -> Result<Vec<u8>> {
+    let mut data = serde_json::to_vec(payload)?;
+    ensure!(
+        data.len() < FRAME_LIMIT,
+        "Claude input exceeds the frame limit"
+    );
+    data.push(b'\n');
+    Ok(data)
+}
+
 impl Process {
     pub async fn write(&mut self, payload: Value) -> Result<()> {
-        let mut data = serde_json::to_vec(&payload)?;
-        ensure!(
-            data.len() < FRAME_LIMIT,
-            "Claude input exceeds the frame limit"
-        );
-        data.push(b'\n');
+        let data = frame(&payload)?;
         timeout(SETUP_TIMEOUT, self.input.write_all(&data))
             .await
             .context("Claude input timed out")??;

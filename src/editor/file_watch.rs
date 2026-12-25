@@ -313,7 +313,7 @@ fn existing_parent(path: &Path) -> Option<PathBuf> {
 }
 
 impl Editor {
-    fn publish_external_file_notification(
+    pub(super) fn publish_external_file_notification(
         &mut self,
         id: BufferId,
         path: &str,
@@ -359,20 +359,19 @@ impl Editor {
             self.set_legacy_message(Some("No file name".to_string()));
             return false;
         };
-        let disk = match std::fs::read_to_string(&file) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                "[file was deleted on disk]\n".to_string()
-            }
+        let on_disk = match crate::file_io::read_text_file(Path::new(&file)) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 self.set_legacy_message(Some(error.to_string()));
                 return false;
             }
         };
+        let disk = on_disk.as_deref().unwrap_or("[file was deleted on disk]\n");
         let local = self.current_buffer().contents();
         let diff = similar::TextDiff::configure()
             .timeout(Duration::from_millis(250))
-            .diff_lines(&disk, &local)
+            .diff_lines(disk, &local)
             .unified_diff()
             .header("file on disk", "editor buffer")
             .to_string();
@@ -397,6 +396,7 @@ impl Editor {
             "{file}\n\n{visible_diff}{truncation}\n\nOverwrite replaces the disk version. Keep edits preserves both versions; use :e! to discard your edits or :w <file> to save elsewhere."
         );
         self.release_current_dialog_callbacks(runtime).await;
+        self.reviewed_disk_version = Some((self.current_buffer().id(), on_disk));
         self.current_dialog = Some(Box::new(
             super::Confirmation::new_actions(
                 self,
@@ -404,7 +404,7 @@ impl Editor {
                 message,
                 "Overwrite",
                 "Keep edits",
-                super::Action::ForceSave,
+                super::Action::OverwriteReviewedFile,
                 super::Action::Print(
                     "Local edits kept; the file on disk was not changed".to_string(),
                 ),
@@ -495,6 +495,7 @@ impl Editor {
 
             if self.reload_changed_file(index, runtime).await? {
                 self.resolve_external_file_notification(id);
+                self.resolve_buffer_issues(id);
                 needs_render = true;
             }
         }
@@ -746,6 +747,79 @@ mod tests {
             Some(ExternalFileChange::Modified)
         );
         assert!(editor.test_statusline_row().contains("[CONFLICT]"));
+    }
+
+    /// Opens the conflict dialog for `reviewed`, then changes the file before the answer.
+    async fn overwrite_after(reviewed: Option<&str>, later: Option<&str>) -> (Editor, String) {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("watched.rs");
+        let put = |text: Option<&str>| match text {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => drop(std::fs::remove_file(&path)),
+        };
+        put(Some("before\n"));
+        let source = Buffer::new(Some(path.to_string_lossy().into_owned()), "before\n".into());
+        let mut editor = editor_with_buffers(vec![source]);
+        editor.buffer_manager[0]
+            .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "local ");
+        put(reviewed);
+        editor
+            .test_execute_production_action(Action::CompareFileOnDisk)
+            .await
+            .unwrap();
+        assert!(editor.current_dialog.take().is_some());
+        put(later);
+        editor
+            .test_execute_production_action(Action::OverwriteReviewedFile)
+            .await
+            .unwrap();
+        let disk = std::fs::read_to_string(&path).unwrap_or_else(|_| "[none]".into());
+        (editor, disk)
+    }
+
+    #[tokio::test]
+    async fn overwrite_replaces_the_version_that_the_dialog_showed() {
+        for reviewed in [Some("outside\n"), None] {
+            let (editor, disk) = overwrite_after(reviewed, reviewed).await;
+            assert_eq!(disk, "local before\n");
+            assert!(!editor.current_buffer().is_dirty());
+            assert!(!editor.current_buffer().has_external_file_conflict());
+            assert!(editor.current_dialog.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn overwrite_shows_a_newer_version_instead_of_replacing_it() {
+        for (reviewed, later, expected) in [
+            (Some("outside\n"), Some("newer\n"), "newer\n"),
+            (Some("outside\n"), None, "[none]"),
+            (None, Some("newer\n"), "newer\n"),
+        ] {
+            let (editor, disk) = overwrite_after(reviewed, later).await;
+            assert_eq!(disk, expected);
+            assert!(editor.current_buffer().is_dirty());
+            assert!(editor.current_buffer().has_external_file_conflict());
+            assert!(editor.current_dialog.is_some(), "{reviewed:?} -> {later:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_name_that_cannot_be_resolved_is_only_an_error() {
+        let mut editor = editor_with_buffers(vec![Buffer::new(None, "text\n".into())]);
+        editor.buffer_manager[0]
+            .replace_range_raw(TextRange::insertion(TextPosition::new(0, 0)), "new ");
+        for action in [
+            Action::SaveAs("~someone/x".into()),
+            Action::ForceSaveAs("~someone/x".into()),
+        ] {
+            editor.test_execute_production_action(action).await.unwrap();
+            assert!(editor.current_buffer().is_dirty());
+            assert!(editor.current_buffer().file.is_none());
+            assert!(editor
+                .last_error
+                .as_deref()
+                .is_some_and(|message| message.contains("unsupported home path")));
+        }
     }
 
     #[tokio::test]

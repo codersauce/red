@@ -5,6 +5,10 @@ Red embeds text-object queries from Helix 25.07.1
 The query sources are in src/queries/felix/ and are distributed under the
 Mozilla Public License 2.0, reproduced below.
 
+Red also contains these unmodified libraries under the same license:
+- cssparser and cssparser-macros, https://github.com/servo/rust-cssparser
+- dtoa-short, https://github.com/upsuper/dtoa-short
+
 Mozilla Public License Version 2.0
 ==================================
 

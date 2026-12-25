@@ -28,11 +28,12 @@ on:
         default: false
 
 concurrency:
-  # Other label events must never replace the PR's active validation.
+  # Label events that change no runner must never replace the PR's active validation.
   group: >-
     ${{ github.workflow }}-${{ github.event_name }}-${{
       github.event.action == 'labeled' && (github.event.label.name != 'ci-fast' ||
-      github.event.pull_request.head.repo.full_name != github.repository)
+      github.event.pull_request.head.repo.full_name != github.repository ||
+      !contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login))
       && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
@@ -50,10 +51,12 @@ jobs:
     name: Plan validation
     if: &validate >-
       github.event.action != 'labeled' ||
-      (github.event.label.name == 'ci-fast' && github.event.pull_request.head.repo.full_name == github.repository)
+      (github.event.label.name == 'ci-fast' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login))
     runs-on: &light >-
-      ${{ github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
+      ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
           contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
           'warp-ubuntu-latest-x64-2x' || 'ubuntu-latest' }}
     outputs:
@@ -76,6 +79,9 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.sha }}
           MANUAL_SCOPE: ${{ inputs.validation_scope || 'full' }}
+          WARP_USERS: ${{ vars.WARP_USERS || '[]' }}
+          PERSON: ${{ github.event.pull_request.user.login || github.actor }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
         run: >-
           python3 scripts/ci_matrix.py
           --event "$GITHUB_EVENT_NAME"
@@ -118,13 +124,7 @@ jobs:
     name: Test Suite (${{ matrix.name }}, stable)
     needs: plan
     if: needs.plan.outputs.mode != 'docs'
-    runs-on: >-
-      ${{
-        (
-          github.event_name != 'pull_request' ||
-          github.event.pull_request.head.repo.full_name == github.repository
-        ) && matrix.warp || matrix.standard
-      }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -138,11 +138,22 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install Zig for the terminal engine
+        # macOS links a prebuilt library instead.
+        if: runner.os != 'macOS'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: validation-${{ runner.os }}
+          # GitHub hashes cache paths. Use relative "target" on Windows, so that PRs on
+          # WarpBuild's C: can use the cache that nightly runs save from GitHub's D:.
+          cache-targets: ${{ runner.os != 'Windows' }}
+          cache-directories: ${{ runner.os == 'Windows' && 'target' || '' }}
 
       - name: Run tests
         run: cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose
@@ -158,13 +169,18 @@ jobs:
         if: runner.os != 'Windows'
         run: python3 scripts/test_keyboard_protocol.py
 
+      - name: Keep only dependencies in the Windows cache
+        # The cache action does this itself for other systems' target folders.
+        if: runner.os == 'Windows' && github.ref == 'refs/heads/main'
+        run: cargo clean --workspace
+
   clippy:
     name: Clippy
     needs: plan
     if: github.event_name != 'push' && needs.plan.outputs.mode != 'docs'
     runs-on: &heavy >-
-      ${{ github.event_name == 'pull_request' &&
-          github.event.pull_request.head.repo.full_name == github.repository &&
+      ${{ github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
           contains(github.event.pull_request.labels.*.name, 'ci-fast') &&
           'warp-ubuntu-latest-x64-8x' || 'ubuntu-latest' }}
     steps:
@@ -175,6 +191,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Install Zig for the terminal engine
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -314,17 +335,17 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
           - os: >-
-              ${{ (inputs.fast_intel ||
-                   (github.event_name == 'pull_request' &&
-                    github.event.pull_request.head.repo.full_name == github.repository &&
-                    contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
+              ${{ (inputs.fast_intel && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
+                   github.event.pull_request.head.repo.full_name == github.repository &&
+                   contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+                   contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
                   'warp-macos-15-arm64-12x' || 'macos-15-intel' }}
             target: x86_64-apple-darwin
           - os: >-
-              ${{ (inputs.fast_windows ||
-                   (github.event_name == 'pull_request' &&
-                    github.event.pull_request.head.repo.full_name == github.repository &&
-                    contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
+              ${{ (inputs.fast_windows && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
+                   github.event.pull_request.head.repo.full_name == github.repository &&
+                   contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+                   contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
                   'warp-windows-latest-x64-32x' || 'windows-latest' }}
             target: x86_64-pc-windows-msvc
     steps:
@@ -335,6 +356,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Install Zig for the terminal engine
+        # macOS links a prebuilt library instead.
+        if: runner.os != 'macOS'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
 
       - name: Cache Rust release build artifacts
         uses: Swatinem/rust-cache@v2
@@ -347,7 +375,7 @@ jobs:
           cache-directories: ${{ runner.os == 'Windows' && 'target' || '' }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --features terminal --target ${{ matrix.target }}
 
       - name: Verify Intel macOS binary
         if: matrix.target == 'x86_64-apple-darwin'
@@ -371,6 +399,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Zig for the terminal engine
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2

@@ -4,7 +4,14 @@ local git_commands = require("commands")
 local M = require("controller")
 
 function M.submit_message()
-    red.buffers.text(M.commit_buffer_text)
+    if util.integer(red.state.commit_buffer, -1) < 0 then
+        return
+    end
+    red.buffers.text(function(event)
+        M.with_commit_message(function()
+            M.finish_commit_scratch(true, util.text(event.text))
+        end)
+    end)
 end
 
 red.command {
@@ -17,7 +24,9 @@ red.command {
 }
 
 function M.cancel_message()
-    M.finish_commit_scratch(false, "")
+    M.with_commit_message(function()
+        M.finish_commit_scratch(false, "")
+    end)
 end
 
 red.command {
@@ -269,20 +278,42 @@ end
 
 function M.commit_scratch_opened(event)
     red.state.commit_buffer = util.integer(event.buffer_index, -1)
+    red.editor.info(function(info)
+        for _, buffer in ipairs(info.buffers) do
+            if buffer.active then
+                red.state.commit_buffer_id = buffer.id
+            end
+        end
+    end)
     M.close_dashboard()
+end
+
+-- The message can be closed or left without a Git command. Its index can then belong to
+-- another buffer, so only the buffer ID tells whether the active buffer is the message.
+function M.with_commit_message(action)
+    if util.integer(red.state.commit_buffer, -1) < 0 then
+        return
+    end
+    red.editor.info(function(info)
+        for _, buffer in ipairs(info.buffers) do
+            if buffer.id == red.state.commit_buffer_id then
+                if buffer.active then
+                    action()
+                else
+                    red.ui.message("Switch to the Git commit message to submit or cancel it")
+                end
+                return
+            end
+        end
+        red.state.commit_buffer = -1
+        red.ui.message("The Git commit message is no longer open")
+    end)
 end
 
 function M.restore_finished(result)
     if not util.boolean(result.restored) then
         red.log("Git scratch restore did not restore editor state", result.warnings)
     end
-end
-
-function M.commit_buffer_text(event)
-    if util.integer(red.state.commit_buffer, -1) < 0 then
-        return
-    end
-    M.finish_commit_scratch(true, util.text(event.text))
 end
 
 function M.finish_commit_scratch(submit, text)

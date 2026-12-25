@@ -65,7 +65,7 @@ impl Editor {
             );
             return Ok(false);
         }
-        self.agent_follow.clear();
+        self.clear_agent_preview();
         let turn = TurnId::mint();
         let turn_id = turn.to_string();
         self.begin_inline_agent_outcome(&session_id, &turn_id, &text)?;
@@ -85,6 +85,13 @@ impl Editor {
             text: text.clone(),
             context: context.map(|(uri, text)| EditorContext { uri, text }),
             recap: None,
+            images: self
+                .panel_manager
+                .images()
+                .in_text(&text)
+                .into_iter()
+                .map(|image| image.file.to_path_buf())
+                .collect(),
         };
         match self.agent_manager.agents_mut().prompt(
             &SessionId::from_raw(session_id.clone()),

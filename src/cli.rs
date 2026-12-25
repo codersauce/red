@@ -169,8 +169,14 @@ impl CompletionShell {
 pub fn write_completions(shell: CompletionShell, out: &mut impl Write) -> std::io::Result<()> {
     let mut command = Args::command();
     let name = command.get_name().to_string();
-    generate(shell.complete_shell(), &mut command, name, out);
-    Ok(())
+    // The generator panics if it can't write, so it gets a buffer.
+    let mut script = Vec::new();
+    generate(shell.complete_shell(), &mut command, name, &mut script);
+    match out.write_all(&script).and_then(|()| out.flush()) {
+        // The reader has seen enough, as in `red completions bash | head`.
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result,
+    }
 }
 
 #[derive(Debug, ClapArgs)]

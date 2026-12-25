@@ -45,7 +45,13 @@ jobs:
 
   unix-fixture:
     name: Unix fixture (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
+    runs-on: >-
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          matrix.os == 'macos-latest' && 'warp-macos-latest-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -56,7 +62,13 @@ jobs:
 
   release-smoke:
     name: Latest release (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
+    runs-on: >-
+      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
+           contains(fromJSON(vars.WARP_USERS || '[]'),
+             github.event_name == 'workflow_dispatch' && github.actor ||
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+          matrix.os == 'macos-15' && 'warp-macos-15-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

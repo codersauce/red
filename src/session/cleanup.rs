@@ -39,7 +39,7 @@ pub(crate) fn start(root: std::path::PathBuf) {
 /// - It holds nothing but the files Red leaves there after a clean end.
 /// - No editor has claimed it.
 /// - Its latest snapshot can be read and has no unsaved work.
-fn delete_old(root: &Path, keep: usize, now: SystemTime) -> io::Result<usize> {
+pub(super) fn delete_old(root: &Path, keep: usize, now: SystemTime) -> io::Result<usize> {
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),

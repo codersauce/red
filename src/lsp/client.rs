@@ -34,7 +34,7 @@ use tokio::{
 
 use super::config::LanguageServerConfig;
 use super::{
-    capabilities::get_client_capabilities_with_options, file_uri,
+    capabilities::get_client_capabilities_with_options, file_uri, stderr_watch::StderrWatch,
     workspace_watch::WorkspaceFileWatcher, InboundMessage, LspClient, OutboundMessage,
     ResponseError, ServerRequest, ServerResponse,
 };
@@ -233,7 +233,9 @@ async fn spawn_lsp_process(
         .envs(&config.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        // Closed input is not enough: a server may ignore it until the handshake ends.
+        .kill_on_drop(true);
 
     Ok(command.spawn()?)
 }
@@ -246,6 +248,7 @@ struct LspProcessMonitor {
     /// Set when the server stops reading, for the next poll to report.
     stalled: Option<LspError>,
     workspace_watcher: Option<WorkspaceFileWatcher>,
+    stderr_watch: Arc<Mutex<StderrWatch>>,
 }
 
 impl LspProcessMonitor {
@@ -413,6 +416,8 @@ impl RealLspClient {
         let rtx = response_tx.clone();
         let stderr_closed_task = Arc::clone(&stderr_closed);
         let stderr_tail_task = Arc::clone(&stderr_tail);
+        let stderr_watch = Arc::new(Mutex::new(StderrWatch::default()));
+        let stderr_watch_task = Arc::clone(&stderr_watch);
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             loop {
@@ -431,6 +436,10 @@ impl RealLspClient {
 
                 if !message.is_empty() {
                     log!("[lsp] incoming stderr: {:?}", message);
+                    stderr_watch_task
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .wrote(&message, Instant::now());
                     let mut tail = stderr_tail_task
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -476,6 +485,7 @@ impl RealLspClient {
                 failure_reported: false,
                 stalled: None,
                 workspace_watcher,
+                stderr_watch,
             }),
             config,
             workspace_root,
@@ -743,6 +753,29 @@ impl RealLspClient {
             );
         self.pending_message_bytes = 0;
         self.pending_diagnostics.clear();
+    }
+
+    pub(super) fn stderr_watch(&self) -> Option<std::sync::MutexGuard<'_, StderrWatch>> {
+        let monitor = self.process_monitor.as_ref()?;
+        Some(
+            monitor
+                .stderr_watch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
+    /// Ends the process, also if it doesn't answer.
+    pub(crate) async fn end(&mut self) {
+        if let Err(error) = self.shutdown().await {
+            log!("[lsp] could not shut down {}: {error}", self.config.command);
+        }
+        // A server that no longer reads can't be asked to shut down.
+        if let Some(mut child) = self.child.take() {
+            if let Err(error) = child.kill().await {
+                log!("[lsp] could not end {}: {error}", self.config.command);
+            }
+        }
     }
 
     /// Gives up on every request without a response, for a client that is about
@@ -1297,6 +1330,14 @@ impl LspClient for RealLspClient {
                 Some(method),
             )));
         }
+        if let Some(problem) = self
+            .stderr_watch()
+            .and_then(|mut watch| watch.poll(Instant::now()))
+        {
+            // Only the manager knows the key.
+            let key = String::new();
+            return Ok(Some((InboundMessage::ServerProblem { key, problem }, None)));
+        }
         self.flush_backlog();
         self.publish_workspace_file_changes().await?;
         // Send the debounced diagnostics request once the document has been
@@ -1620,6 +1661,10 @@ impl LspClient for RealLspClient {
         // document has been quiet for DIAGNOSTICS_DEBOUNCE.
         self.schedule_diagnostics(&uri);
 
+        if let Some(mut watch) = self.stderr_watch() {
+            watch.edited(Instant::now());
+        }
+
         // Get or create version for this file
         let version = self.files_versions.entry(uri.clone()).or_insert(0);
         *version += 1;
@@ -1711,6 +1756,9 @@ impl LspClient for RealLspClient {
             return self.did_change(file, change.after.to_string()).await;
         }
         self.schedule_diagnostics(&uri);
+        if let Some(mut watch) = self.stderr_watch() {
+            watch.edited(Instant::now());
+        }
         let version = self.files_versions.entry(uri.clone()).or_insert(0);
         *version += 1;
         let version = *version;
@@ -3006,6 +3054,47 @@ mod test {
             Some(json!({ "applied": false, "failureReason": "buffer changed" }))
         );
         assert!(response.error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_a_client_during_the_handshake_ends_its_server() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        // Like some servers before the handshake ends, this one ignores closed input.
+        let mut config = default_language_servers().remove("rust").unwrap();
+        config.command = "sh".to_string();
+        config.args = [
+            "-c",
+            "echo $$ > \"$0.new\"; mv \"$0.new\" \"$0\"; exec sleep 60",
+        ]
+        .map(String::from)
+        .to_vec();
+        config.args.push(pid_file.to_string_lossy().into_owned());
+
+        let mut client = RealLspClient::start(config, root.path().to_path_buf())
+            .await
+            .unwrap();
+        client.initialize().await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !pid_file.exists() {
+            assert!(Instant::now() < deadline, "the server did not start");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
+        assert!(nix::sys::signal::kill(pid, None).is_ok());
+
+        drop(client);
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while nix::sys::signal::kill(pid, None).is_ok() {
+            if Instant::now() >= deadline {
+                _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+                panic!("the server is still running");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     #[tokio::test]

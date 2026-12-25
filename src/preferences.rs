@@ -287,6 +287,8 @@ pub struct PreferencesStore {
     /// difference to `preferences` is what the next save adds to the file.
     saved: Preferences,
     plugin_storage_dirty: bool,
+    /// The file existed and could be read when this window started.
+    file_loaded: bool,
     memory_picker_filters: MemoryPickerFilters,
 }
 
@@ -298,6 +300,7 @@ impl PreferencesStore {
             preferences: Preferences::default(),
             saved: Preferences::default(),
             plugin_storage_dirty: false,
+            file_loaded: false,
             memory_picker_filters: MemoryPickerFilters::default(),
         }
     }
@@ -347,7 +350,9 @@ impl PreferencesStore {
     /// imported opportunistically.
     pub fn load(path: impl AsRef<Path>) -> Self {
         let path = path.as_ref().to_path_buf();
-        let preferences = load_preferences(&path).unwrap_or_else(|error| {
+        let loaded = load_preferences(&path);
+        let file_loaded = loaded.is_ok() && path.exists();
+        let preferences = loaded.unwrap_or_else(|error| {
             log_if_configured(&format!(
                 "failed to load preferences from {}: {error}",
                 path.display()
@@ -360,6 +365,7 @@ impl PreferencesStore {
             saved: preferences.clone(),
             preferences,
             plugin_storage_dirty: false,
+            file_loaded,
             memory_picker_filters: MemoryPickerFilters::default(),
         };
         if let Err(error) = store.import_legacy_plugin_storage() {
@@ -745,11 +751,24 @@ impl PreferencesStore {
         self.preferences.plugin_storage.clone()
     }
 
+    /// Whether a plugin's value or deletion still waits for a save that works.
+    pub(crate) fn has_unsaved_plugin_storage(&self) -> bool {
+        self.plugin_storage_dirty
+    }
+
     /// Restores opaque plugin values without deleting keys written after the snapshot.
+    ///
+    /// Plugin values are saved at once, so the file is newer than a snapshot. A value that is
+    /// only in the snapshot was deleted since, unless the file is lost or the snapshot has
+    /// values that could not be saved.
     pub fn merge_plugin_storage_snapshot(
         &mut self,
         snapshot: &HashMap<String, serde_json::Value>,
+        unsaved: bool,
     ) -> anyhow::Result<()> {
+        if self.file_loaded && !unsaved {
+            return Ok(());
+        }
         for (key, value) in snapshot {
             if let std::collections::hash_map::Entry::Vacant(entry) =
                 self.preferences.plugin_storage.entry(key.clone())
@@ -1353,6 +1372,34 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_does_not_bring_back_deleted_plugin_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.json");
+        let mut store = PreferencesStore::load(&path);
+        store
+            .set_plugin_storage("notes", "text", serde_json::json!("secret"))
+            .unwrap();
+        let snapshot = store.plugin_storage_snapshot();
+        store.remove_plugin_storage("notes", "text").unwrap();
+
+        let restore = |unsaved| {
+            let mut store = PreferencesStore::load(&path);
+            store
+                .merge_plugin_storage_snapshot(&snapshot, unsaved)
+                .unwrap();
+            store.plugin_storage("notes", "text").is_some()
+        };
+        assert!(!restore(false));
+        // A value that never reached the file is only in the snapshot.
+        assert!(restore(true));
+        // So is every value when the file itself is lost or damaged.
+        fs::remove_file(&path).unwrap();
+        assert!(restore(false));
+        fs::write(&path, "{").unwrap();
+        assert!(restore(false));
+    }
+
+    #[test]
     fn unchanged_plugin_storage_does_not_rewrite_persisted_preferences() {
         let dir = unique_temp_dir("unchanged-plugin-storage");
         let path = dir.join("preferences.json");
@@ -1451,7 +1498,9 @@ mod tests {
         let value = serde_json::json!("private response");
         let snapshot = HashMap::from([("agent:conversation".to_string(), value.clone())]);
 
-        assert!(store.merge_plugin_storage_snapshot(&snapshot).is_err());
+        assert!(store
+            .merge_plugin_storage_snapshot(&snapshot, false)
+            .is_err());
         assert!(store.plugin_storage_dirty);
         assert_eq!(fs::read_to_string(&outside).unwrap(), "outside secret");
 

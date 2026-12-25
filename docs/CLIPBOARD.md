@@ -25,6 +25,7 @@ To override detection:
 enabled = true
 backend = "osc52" # auto, native, osc52, none
 sync_on_yank = true
+copy_on_select = true
 sync_on_paste = true
 max_bytes = 65536
 ```
@@ -40,6 +41,19 @@ attached using `herdr --remote` for its remote-client forwarding path. For tmux,
 application OSC 52 relay requires `set-clipboard on` and the outer terminal's
 clipboard capability. Red does not change terminal or multiplexer permissions,
 select a tmux client, or launch clipboard helper commands.
+
+## Copy on select
+
+Releasing the left mouse button after dragging over text in a text panel, such as the
+Agent pane's transcript, copies the selection. It takes the same route as `y`, so
+`enabled`, `sync_on_yank`, the backend and the size limit apply, and it replaces the
+text that `p` pastes. A plain click copies nothing. Selections made with `v` or `V`
+wait for `y` or Enter.
+
+Set `copy_on_select = false` to copy only on request. Documents are not affected:
+selecting text there never replaces what you are about to paste over it.
+
+A short notice in the panel confirms each copy, or gives the reason if it failed.
 
 ## Paste
 

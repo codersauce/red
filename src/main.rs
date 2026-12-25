@@ -12,6 +12,11 @@ use std::{
     io::{stdout, Write as _},
     panic,
     process::ExitCode,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
 };
 
 #[cfg(unix)]
@@ -297,6 +302,82 @@ fn run_editor(args: Args) -> impl std::future::Future<Output = anyhow::Result<()
     Box::pin(run_editor_inner(args))
 }
 
+/// Gives the terminal back to the shell when a panic ends the editor.
+///
+/// Only a panic that unwinds the editor's thread ends it. Worker threads and tasks
+/// report their panics to the code that started them, and the editor keeps drawing.
+struct EditorPanicGuard {
+    state: Arc<EditorPanicState>,
+}
+
+#[derive(Default)]
+struct EditorPanicState {
+    /// The hook has already given back the terminal.
+    reported: AtomicBool,
+    /// The last panic on another thread, in case it is passed on to the editor's thread.
+    background: Mutex<Option<String>>,
+}
+
+impl EditorPanicGuard {
+    fn install() -> Self {
+        let state = Arc::new(EditorPanicState::default());
+        let hook_state = Arc::clone(&state);
+        let editor_thread = thread::current().id();
+        panic::set_hook(Box::new(move |info| {
+            if panic_ends_editor(editor_thread) {
+                hook_state.reported.store(true, Ordering::Relaxed);
+                restore_terminal_after_panic();
+                eprintln!("{info}");
+            } else {
+                log!("the editor continues after a panic: {info}");
+                *hook_state
+                    .background
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner()) = Some(info.to_string());
+            }
+        }));
+        Self { state }
+    }
+}
+
+impl Drop for EditorPanicGuard {
+    fn drop(&mut self) {
+        // Passing a worker's panic on to this thread does not run the hook again.
+        if !thread::panicking() || self.state.reported.load(Ordering::Relaxed) {
+            return;
+        }
+        restore_terminal_after_panic();
+        let background = self
+            .state
+            .background
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(message) = background {
+            eprintln!("{message}");
+        }
+    }
+}
+
+fn panic_ends_editor(editor_thread: thread::ThreadId) -> bool {
+    thread::current().id() == editor_thread && !red::recovered_panic::is_expected()
+}
+
+fn restore_terminal_after_panic() {
+    // This writes nothing, so it works even if the terminal takes no more output.
+    _ = terminal::disable_raw_mode();
+    let mut stdout = stdout();
+    _ = stdout.execute(terminal::EndSynchronizedUpdate);
+    _ = stdout.execute(terminal::EnableLineWrap);
+    red::keyboard::restore_after_panic(&mut stdout);
+    _ = write!(stdout, "\x1b]112\x1b\\");
+    _ = stdout.execute(event::DisableBracketedPaste);
+    _ = stdout.execute(event::DisableFocusChange);
+    _ = stdout.execute(event::DisableMouseCapture);
+    _ = stdout.execute(terminal::LeaveAlternateScreen);
+    _ = stdout.execute(cursor::Show);
+}
+
 async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     let mut editor = red::startup::prepare_editor(&args, None).await?;
     if let Some(session) = &args.core_session {
@@ -316,20 +397,13 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
         }
     }
 
-    panic::set_hook(Box::new(|info| {
-        let mut stdout = stdout();
-        _ = stdout.execute(terminal::EndSynchronizedUpdate);
-        _ = stdout.execute(terminal::EnableLineWrap);
-        red::keyboard::restore_after_panic(&mut stdout);
-        _ = write!(stdout, "\x1b]112\x1b\\");
-        _ = stdout.execute(event::DisableBracketedPaste);
-        _ = stdout.execute(event::DisableFocusChange);
-        _ = stdout.execute(terminal::LeaveAlternateScreen);
-        _ = stdout.execute(cursor::Show);
-        _ = terminal::disable_raw_mode();
+    // Running the editor ends with a session snapshot. Without a terminal, stop before there
+    // is an empty one that the next `--resume` would open.
+    terminal::enable_raw_mode().context("Red needs a terminal")?;
+    terminal::disable_raw_mode()?;
 
-        eprintln!("{}", info);
-    }));
+    let _panic_guard = EditorPanicGuard::install();
+    red::termination::watch(restore_terminal_after_panic)?;
 
     let result = editor.run().await;
 
@@ -339,6 +413,8 @@ async fn run_editor_inner(args: Args) -> anyhow::Result<()> {
     if let Err(e) = editor.lsp_mut().shutdown().await {
         log!("Error shutting down LSP: {}", e);
     }
+    drop(editor);
+    red::termination::finish();
 
     cleanup_result?;
     result?;
@@ -454,10 +530,11 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
         }
         PluginCommand::List => {
             let plugins = manager.list()?;
-            if plugins.is_empty() {
+            let damaged = manager.damaged()?;
+            if plugins.is_empty() && damaged.is_empty() {
                 cli_style::print_line("No external plugins installed.");
             }
-            let rows: Vec<[String; 5]> = plugins
+            let mut rows: Vec<[String; 5]> = plugins
                 .into_iter()
                 .map(|plugin| {
                     let state = if plugin.enabled {
@@ -479,6 +556,11 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
                     ]
                 })
                 .collect();
+            rows.extend(
+                damaged.iter().map(|package| {
+                    [package.name.as_str(), "-", "-", "damaged", "-"].map(Into::into)
+                }),
+            );
             if !rows.is_empty() {
                 cli_style::print_table(
                     ["NAME", "VERSION", "STATE", "STATUS", "MODALITY"],
@@ -491,6 +573,9 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
                         cli_style::style_dim,
                     ],
                 );
+            }
+            for package in damaged {
+                eprintln!("{}: {:#}", package.name, package.error);
             }
         }
         PluginCommand::Update(arguments) if arguments.all => {
@@ -594,7 +679,7 @@ fn style_tier(cell: &str) -> Option<&'static str> {
 fn style_status(cell: &str) -> Option<&'static str> {
     match cell {
         "compatible" | "enabled" => Some(cli_style::GREEN),
-        "incompatible" => Some(cli_style::RED),
+        "incompatible" | "damaged" => Some(cli_style::RED),
         "disabled" => Some(cli_style::DIM),
         _ => None,
     }
@@ -848,6 +933,7 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
         let mut rows = Vec::new();
         terminal::enable_raw_mode()?;
         let mut terminal_guard = DetachedTerminalGuard::default();
+        red::termination::watch(restore_detached_terminal)?;
         let mut output = std::io::BufWriter::with_capacity(1 << 20, stdout());
         let mut clipboard = SessionClipboard::new(&client.clipboard_config);
         output
@@ -869,6 +955,10 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
             let mut last_heartbeat = Instant::now();
             let mut pending_events = std::collections::VecDeque::new();
             loop {
+                if red::termination::requested() {
+                    client.detach().await?;
+                    return Ok(());
+                }
                 if pending_events.is_empty() {
                     event::poll(DETACHED_POLL_INTERVAL)?;
                 }
@@ -983,6 +1073,7 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
         // restores the real terminal. BufWriter::drop must not replay them.
         let _ = output.into_parts();
         drop(terminal_guard);
+        red::termination::finish();
         result?;
         flush?;
         Ok(())
@@ -1047,20 +1138,35 @@ struct DetachedTerminalGuard {
     keyboard_protocol: red::keyboard::KeyboardProtocol,
 }
 
+/// Gives the terminal back for a client that hangs, whose own guard isn't within reach.
+#[cfg(unix)]
+fn restore_detached_terminal() {
+    // This writes nothing, so it works even if the terminal takes no more output.
+    _ = terminal::disable_raw_mode();
+    leave_detached_terminal(&mut stdout(), red::keyboard::restore_after_panic);
+}
+
+#[cfg(unix)]
+fn leave_detached_terminal<W: std::io::Write>(output: &mut W, stop_keyboard: impl FnOnce(&mut W)) {
+    _ = output.execute(terminal::EndSynchronizedUpdate);
+    _ = output.execute(event::DisableBracketedPaste);
+    _ = output.execute(event::DisableFocusChange);
+    _ = output.execute(event::DisableMouseCapture);
+    _ = output.execute(terminal::EnableLineWrap);
+    _ = red::terminal_input::stop_appearance_reports(output);
+    // The protocol belongs to the screen that it was started on.
+    stop_keyboard(output);
+    _ = output.execute(terminal::LeaveAlternateScreen);
+    _ = output.execute(cursor::Show);
+    _ = terminal::disable_raw_mode();
+}
+
 #[cfg(unix)]
 impl Drop for DetachedTerminalGuard {
     fn drop(&mut self) {
-        let mut output = stdout();
-        _ = output.execute(terminal::EndSynchronizedUpdate);
-        _ = output.execute(event::DisableBracketedPaste);
-        _ = output.execute(event::DisableFocusChange);
-        _ = output.execute(event::DisableMouseCapture);
-        _ = output.execute(terminal::EnableLineWrap);
-        _ = red::terminal_input::stop_appearance_reports(&mut output);
-        _ = self.keyboard_protocol.stop(&mut output);
-        _ = output.execute(terminal::LeaveAlternateScreen);
-        _ = output.execute(cursor::Show);
-        _ = terminal::disable_raw_mode();
+        leave_detached_terminal(&mut stdout(), |output| {
+            _ = self.keyboard_protocol.stop(output);
+        });
     }
 }
 
@@ -1343,6 +1449,27 @@ fn format_error(error: &anyhow::Error, color: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hanging_client_resets_the_keyboard_on_the_screen_that_it_used() {
+        use red::keyboard::{KeyboardPreference, KeyboardProtocol};
+        let mut output = Vec::new();
+        KeyboardProtocol::start(&mut output, KeyboardPreference::Xterm).unwrap();
+        leave_detached_terminal(&mut output, red::keyboard::restore_after_panic);
+        let output = String::from_utf8(output).unwrap();
+        let reset = output.find("\x1b[>4m").expect("the protocol is reset");
+        assert!(reset < output.find("\x1b[?1049l").unwrap(), "{output:?}");
+    }
+
+    #[test]
+    fn a_panic_on_another_thread_does_not_end_the_editor() {
+        let editor_thread = thread::current().id();
+        assert!(panic_ends_editor(editor_thread));
+        assert!(!thread::spawn(move || panic_ends_editor(editor_thread))
+            .join()
+            .unwrap());
+    }
 
     #[test]
     fn startup_dispatch_future_stays_small() {

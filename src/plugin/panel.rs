@@ -11,7 +11,7 @@
 
 pub use crate::plugin_contract::{PanelSide, TextPanelDraftRevision, TextPanelTurnPart};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{hash_map::DefaultHasher, HashMap},
     hash::{Hash, Hasher},
     ops::Range,
@@ -26,16 +26,19 @@ use serde::{
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::TreePanelModel;
+use crate::agent_images::AttachedImages;
+use crate::ui::draft_images::{remove_leftovers, remove_whole_reference};
 use crate::ui::markdown::{
-    render_code_lines, render_markdown_lines, wrap_plain_text, RenderedTextLine,
-    RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection, TextPanelSpanSelection,
-    TextPanelSpanStyle,
+    render_code_lines, render_conversation_markdown_lines, render_markdown_lines, wrap_plain_text,
+    RenderedTextLine, RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection,
+    TextPanelSpanSelection, TextPanelSpanStyle,
 };
 use crate::ui::text_link::{TextPanelLink, TextPanelLinkTarget};
 use crate::{
     buffer::BufferId,
     color::{blend_color, Color},
     highlighter::{Highlighter, StyleInfo},
+    mermaid::{Budget, MermaidDrawing},
     text_layout::{LayoutOptions, TextLayout},
     theme::{
         SelectionForegroundPriority, Style, SurfaceCardColors, SurfaceCardPalette, SurfacePalette,
@@ -52,6 +55,12 @@ use crate::{
     },
     window::Point,
 };
+
+pub(crate) mod draft_images;
+mod notice;
+mod transcript_navigation;
+pub(crate) use notice::TextPanelNotice;
+pub(crate) use transcript_navigation::{TranscriptJump, TranscriptJumpKeys};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -115,6 +124,9 @@ pub struct PanelManagerSnapshot {
     pub panels: Vec<PanelSessionSnapshot>,
     #[serde(default)]
     pub focused: Option<String>,
+    /// The files behind image references in a saved draft.
+    #[serde(default, skip_serializing_if = "AttachedImages::is_empty")]
+    pub(crate) images: AttachedImages,
 }
 
 #[derive(Debug, Clone)]
@@ -610,6 +622,8 @@ pub struct TextPanel {
     pub scroll: usize,
     pub follow_tail: bool,
     viewport: FollowTailViewport,
+    /// How much the agent had written when the live end was last on the screen.
+    seen_answer_size: Cell<usize>,
     composer: Option<TextPanelComposer>,
     status: Option<TextPanelStatus>,
     header_detail: Option<TextPanelHeaderDetail>,
@@ -620,6 +634,7 @@ pub struct TextPanel {
     last_focused_region: TextPanelFocusRegion,
     temporary_context: Option<TextPanelContext>,
     picker_memory: HashMap<String, TextPanelPickerMemory>,
+    mermaid: MermaidDrawing,
     layout_cache: RefCell<Option<(usize, Arc<TextPanelLayout>)>>,
     search_cache: RefCell<Option<TextPanelSearchCache>>,
 }
@@ -832,6 +847,7 @@ struct TextPanelLayoutLine {
     break_after: RenderedTextLineBreak,
     selectable: bool,
     chrome_only: bool,
+    copy_source: Option<Arc<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1069,6 +1085,8 @@ struct TextPanelComposer {
     validation: Option<&'static str>,
     temporary_context: Option<TextPanelComposerContext>,
     layout_cache: RefCell<Option<ComposerLayoutCache>>,
+    /// Rows above the draft for the images in it.
+    image_rows: usize,
 }
 
 struct TextPanelComposerContext {
@@ -1127,6 +1145,7 @@ impl TextPanelComposer {
             validation: None,
             temporary_context: None,
             layout_cache: RefCell::new(None),
+            image_rows: 0,
         }
     }
 
@@ -1191,6 +1210,7 @@ impl TextPanel {
             scroll: 0,
             follow_tail: true,
             viewport: FollowTailViewport::default(),
+            seen_answer_size: Cell::new(0),
             composer,
             status: None,
             header_detail: None,
@@ -1203,6 +1223,7 @@ impl TextPanel {
             picker_memory: HashMap::new(),
             layout_cache: RefCell::new(None),
             search_cache: RefCell::new(None),
+            mermaid: MermaidDrawing::Off,
         }
     }
 
@@ -1563,7 +1584,10 @@ impl TextPanel {
     }
 
     fn page_scroll(&mut self, delta: isize, panel_height: usize, panel_width: usize) {
-        let page = self.visible_rows(panel_height, panel_width).max(1) as isize;
+        let layout = self.layout(panel_width);
+        let page = self
+            .transcript_window(&layout, panel_height, panel_width)
+            .page_rows() as isize;
         self.move_scroll(delta.saturating_mul(page), panel_height, panel_width);
     }
 
@@ -1674,6 +1698,29 @@ impl TextPanel {
             && self.scrollback.pending_jump.is_none()
     }
 
+    /// Retain one transcript row. If even one input row and its chrome do
+    /// not fit, hide the composer rather than drawing outside the pane.
+    fn rows_for_composer(&self, panel_height: usize) -> usize {
+        panel_height
+            .saturating_sub(text_panel_header_rows(&self.config))
+            .saturating_sub(self.status_height())
+            .saturating_sub(1)
+    }
+
+    /// Rows for the images above the draft. The draft itself comes first when
+    /// the panel is short.
+    fn composer_image_rows(&self, panel_height: usize) -> usize {
+        let Some(composer) = &self.composer else {
+            return 0;
+        };
+        let draft = composer.config.rows.max(1) + self.composer_chrome_rows();
+        if draft + composer.image_rows <= self.rows_for_composer(panel_height) {
+            composer.image_rows
+        } else {
+            0
+        }
+    }
+
     fn composer_height(&self, panel_height: usize, panel_width: usize) -> usize {
         if self.temporary_context.is_some() {
             return 0;
@@ -1681,13 +1728,8 @@ impl TextPanel {
         let Some(composer) = &self.composer else {
             return 0;
         };
-        let available = panel_height
-            .saturating_sub(text_panel_header_rows(&self.config))
-            .saturating_sub(self.status_height());
-        // Retain one transcript row. If even one input row and its chrome do
-        // not fit, hide the composer rather than drawing outside the pane.
-        let available = available.saturating_sub(1);
-        let chrome = self.composer_chrome_rows();
+        let available = self.rows_for_composer(panel_height);
+        let chrome = self.composer_chrome_rows() + self.composer_image_rows(panel_height);
         if available <= chrome {
             return 0;
         }
@@ -1806,6 +1848,7 @@ impl TextPanel {
         let mut lines: Vec<RenderedTextLine> = Vec::new();
         let mut prompt_cards = Vec::new();
         let mut searchable_rows = Vec::new();
+        let budget = Budget::default();
         for (block_index, block) in self.blocks.iter().enumerate() {
             let block_start = lines.len();
             if matches!(
@@ -1840,7 +1883,7 @@ impl TextPanel {
                         wrap_plain_text(&block.text, content_width, text_style)
                     }
                     TextPanelBlockFormat::Markdown => {
-                        render_markdown_lines(&block.text, content_width)
+                        self.markdown_lines(&block.text, content_width, &budget)
                     }
                     TextPanelBlockFormat::Code(_) => render_code_lines(
                         &block.text,
@@ -1913,7 +1956,9 @@ impl TextPanel {
                 } else {
                     match &block.format {
                         TextPanelBlockFormat::Plain => wrap_plain_text(&block.text, width, style),
-                        TextPanelBlockFormat::Markdown => render_markdown_lines(&block.text, width),
+                        TextPanelBlockFormat::Markdown => {
+                            self.markdown_lines(&block.text, width, &budget)
+                        }
                         TextPanelBlockFormat::Code(_) => render_code_lines(
                             &block.text,
                             width,
@@ -2037,6 +2082,7 @@ impl TextPanelLayout {
                     break_after: line.break_after,
                     selectable,
                     chrome_only,
+                    copy_source: line.copy_source.clone(),
                 }
             })
             .collect();
@@ -2231,14 +2277,27 @@ impl TextPanelLayout {
         let Some((end_row, _, _)) = self.position(end) else {
             return String::new();
         };
+        // Part of a single row is its visible text, such as one label of a diagram.
+        let sources = linewise || start_row != end_row;
+        let source_of = |row: usize| self.lines[row].copy_source.as_ref().filter(|_| sources);
         let mut output = String::new();
         for row in start_row..=end_row {
+            let source = source_of(row);
+            if let (true, Some(source)) = (row > start_row, source) {
+                if source_of(row - 1).is_some_and(|previous| Arc::ptr_eq(previous, source)) {
+                    continue;
+                }
+            }
             if row > start_row && !self.lines[row - 1].chrome_only {
                 match self.lines[row - 1].break_after {
                     RenderedTextLineBreak::Soft => {}
                     RenderedTextLineBreak::SoftSpace => {}
                     RenderedTextLineBreak::Hard => output.push('\n'),
                 }
+            }
+            if let Some(source) = source {
+                output.push_str(source);
+                continue;
             }
             let line = &self.lines[row];
             let mut wrote_selected_cell = false;
@@ -2261,6 +2320,18 @@ impl TextPanelLayout {
 }
 
 impl TextPanel {
+    fn markdown_lines(&self, text: &str, width: usize, budget: &Budget) -> Vec<RenderedTextLine> {
+        render_conversation_markdown_lines(text, width, self.mermaid, budget)
+    }
+
+    fn set_mermaid(&mut self, mermaid: MermaidDrawing) {
+        if self.mermaid != mermaid {
+            self.mermaid = mermaid;
+            self.layout_cache.replace(None);
+            self.search_cache.replace(None);
+        }
+    }
+
     fn refresh_block_styles(&mut self, mut highlighter: Option<&mut Highlighter>) {
         self.block_styles = self
             .blocks
@@ -2417,9 +2488,7 @@ impl TextPanel {
         let visible_rows = self.visible_rows(panel_height, width);
         let max_scroll = layout.lines.len().saturating_sub(visible_rows);
         self.viewport.restore(card_start.min(max_scroll), false);
-        self.viewport.reveal(row, visible_rows);
-        self.scroll = self.viewport.offset();
-        self.follow_tail = self.viewport.is_following();
+        self.reveal_transcript_row(&layout, row, panel_height, width);
     }
 
     fn begin_transcript_search(
@@ -2613,7 +2682,7 @@ impl TextPanel {
         self.scrollback.pending_jump = None;
         let layout = self.layout(width);
         if !self.scrollback.initialized {
-            self.scrollback.cursor = (self.scroll..layout.lines.len())
+            self.scrollback.cursor = (self.first_clear_row(&layout)..layout.lines.len())
                 .find_map(|row| layout.offset_at(row, 0))
                 .unwrap_or_else(|| layout.clamp(self.scrollback.cursor));
             self.scrollback.initialized = layout.len > 0;
@@ -2687,10 +2756,7 @@ impl TextPanel {
             return;
         };
         self.viewport.restore(self.scroll, self.follow_tail);
-        self.viewport
-            .reveal(row, self.visible_rows(panel_height, width));
-        self.scroll = self.viewport.offset();
-        self.follow_tail = self.viewport.is_following();
+        self.reveal_transcript_row(layout, row, panel_height, width);
     }
 
     fn move_scrollback(
@@ -2708,7 +2774,9 @@ impl TextPanel {
         self.scrollback.cursor = layout.clamp(self.scrollback.cursor);
         let count = count.max(1);
         let (row, _, column) = layout.position(self.scrollback.cursor).unwrap_or_default();
-        let visible_rows = self.visible_rows(panel_height, width).max(1);
+        let window = self.transcript_window(&layout, panel_height, width);
+        let clear_rows = window.clear_rows();
+        let page_rows = window.page_rows();
         let target = match motion {
             TextPanelMotion::Left => self.scrollback.cursor.saturating_sub(count),
             TextPanelMotion::Right => self
@@ -2777,9 +2845,9 @@ impl TextPanel {
             }
             TextPanelMotion::PageUp | TextPanelMotion::HalfPageUp => {
                 let amount = if matches!(motion, TextPanelMotion::PageUp) {
-                    visible_rows
+                    page_rows
                 } else {
-                    visible_rows.div_ceil(2)
+                    page_rows.div_ceil(2)
                 };
                 let target_row = row.saturating_sub(amount.saturating_mul(count));
                 layout
@@ -2789,9 +2857,9 @@ impl TextPanel {
             }
             TextPanelMotion::PageDown | TextPanelMotion::HalfPageDown => {
                 let amount = if matches!(motion, TextPanelMotion::PageDown) {
-                    visible_rows
+                    page_rows
                 } else {
-                    visible_rows.div_ceil(2)
+                    page_rows.div_ceil(2)
                 };
                 let target_row = row
                     .saturating_add(amount.saturating_mul(count))
@@ -2802,20 +2870,21 @@ impl TextPanel {
                     .unwrap_or(self.scrollback.cursor)
             }
             TextPanelMotion::ViewportTop => layout
-                .offset_at_or_after(self.scroll, column)
-                .or_else(|| layout.offset_at_or_before(self.scroll, column))
+                .offset_at_or_after(clear_rows.start, column)
+                .or_else(|| layout.offset_at_or_before(clear_rows.start, column))
                 .unwrap_or(self.scrollback.cursor),
             TextPanelMotion::ViewportMiddle => layout
-                .nearest_offset_on_row(self.scroll.saturating_add(visible_rows / 2), column)
+                .nearest_offset_on_row(clear_rows.start + clear_rows.len() / 2, column)
                 .unwrap_or(self.scrollback.cursor),
             TextPanelMotion::ViewportBottom => layout
                 .offset_at_or_before(
-                    self.scroll
-                        .saturating_add(visible_rows.saturating_sub(1))
+                    clear_rows
+                        .end
+                        .saturating_sub(1)
                         .min(layout.lines.len().saturating_sub(1)),
                     column,
                 )
-                .or_else(|| layout.offset_at_or_after(self.scroll, column))
+                .or_else(|| layout.offset_at_or_after(clear_rows.start, column))
                 .unwrap_or(self.scrollback.cursor),
             TextPanelMotion::Top => 0,
             TextPanelMotion::Bottom => layout.len - 1,
@@ -2833,18 +2902,21 @@ impl TextPanel {
         self.selected_link = None;
     }
 
-    fn yank_scrollback(&mut self, width: usize) -> Option<TextPanelYank> {
+    /// The selected transcript text. Reading it leaves the selection as it is.
+    fn selected_scrollback(&self, width: usize) -> Option<TextPanelYank> {
         let layout = self.layout(width);
         let (start, end) = self.selection_bounds(&layout)?;
         let linewise = self.scrollback.mode == TextPanelScrollbackMode::VisualLine;
         let text = layout.selected_text(start, end, linewise);
-        if text.is_empty() {
-            return None;
-        }
-        self.scrollback.cursor = start;
+        (!text.is_empty()).then_some(TextPanelYank { text, linewise })
+    }
+
+    fn yank_scrollback(&mut self, width: usize) -> Option<TextPanelYank> {
+        let yank = self.selected_scrollback(width)?;
+        self.scrollback.cursor = self.selection_bounds(&self.layout(width))?.0;
         self.scrollback.mode = TextPanelScrollbackMode::Normal;
         self.scrollback.selection_anchor = None;
-        Some(TextPanelYank { text, linewise })
+        Some(yank)
     }
 
     fn find_in_scrollback(
@@ -3296,13 +3368,30 @@ pub struct PanelManager {
     z_order: Vec<String>,
     focused: Option<String>,
     animation_state: Vec<(String, u8, u64)>,
+    notice: Option<notice::ShownNotice>,
+    transcript_jump_keys: TranscriptJumpKeys,
+    mermaid: MermaidDrawing,
+    /// The mouse button went down on an overlay and has not been released.
+    transcript_overlay_pressed: bool,
     pending_restore: HashMap<String, PendingPanelRestore>,
     pending_focused: Option<String>,
     last_row_click: Option<RowClick>,
     last_text_link_click: Option<TextLinkClick>,
+    /// The files behind references such as `[Image #1]` in messages to agents.
+    images: AttachedImages,
 }
 
 impl PanelManager {
+    /// Sets how conversations show Mermaid blocks.
+    pub(crate) fn set_mermaid(&mut self, mermaid: MermaidDrawing) {
+        if self.mermaid != mermaid {
+            self.mermaid = mermaid;
+            for panel in self.text_panels.values_mut() {
+                panel.set_mermaid(mermaid);
+            }
+        }
+    }
+
     pub(crate) fn set_presentation(&mut self, presentation: PanelPresentation) {
         if self.presentation == presentation {
             return;
@@ -3450,11 +3539,13 @@ impl PanelManager {
         PanelManagerSnapshot {
             panels,
             focused: self.focused.clone(),
+            images: self.images.clone(),
         }
     }
 
     /// Stages pane state until the owning plugins recreate their resources.
     pub fn stage_restore(&mut self, snapshot: PanelManagerSnapshot) {
+        self.images = snapshot.images;
         self.pending_restore = snapshot
             .panels
             .into_iter()
@@ -3483,6 +3574,8 @@ impl PanelManager {
         PanelManagerSnapshot {
             panels,
             focused: self.pending_focused.clone(),
+            // Plugins only learn which panels come back.
+            images: AttachedImages::default(),
         }
     }
 
@@ -3605,7 +3698,7 @@ impl PanelManager {
             self.pending_restore.remove(id);
             if should_focus {
                 self.pending_focused = None;
-                self.restore_panel_focus(id);
+                self.restore_panel_focus(id, terminal_width);
             }
         }
         applied
@@ -3636,8 +3729,9 @@ impl PanelManager {
             .insert(id.clone(), (config.side, config.width));
         self.remember_panel_size(&id, config.side, config.width);
         self.panels.remove(&id);
-        self.text_panels
-            .insert(id.clone(), TextPanel::new(id.clone(), config));
+        let mut panel = TextPanel::new(id.clone(), config);
+        panel.mermaid = self.mermaid;
+        self.text_panels.insert(id.clone(), panel);
         if !self.z_order.contains(&id) {
             self.z_order.push(id);
         }
@@ -4071,12 +4165,12 @@ impl PanelManager {
         std::mem::take(&mut self.z_order)
     }
 
-    pub fn focus_panel(&mut self, id: &str) -> bool {
+    pub fn focus_panel(&mut self, id: &str, terminal_width: usize) -> bool {
         if self.z_order.iter().any(|panel_id| panel_id == id)
             && (self.panels.contains_key(id) || self.text_panels.contains_key(id))
         {
             self.focused = Some(id.to_string());
-            let width = self.text_panel_width(id, usize::MAX);
+            let width = self.text_panel_width(id, terminal_width);
             if let Some(panel) = self.text_panels.get_mut(id) {
                 panel.focus_scrollback(width);
             }
@@ -4086,7 +4180,7 @@ impl PanelManager {
         }
     }
 
-    pub fn restore_panel_focus(&mut self, id: &str) -> bool {
+    pub fn restore_panel_focus(&mut self, id: &str, terminal_width: usize) -> bool {
         if !self.z_order.iter().any(|panel_id| panel_id == id)
             || (!self.panels.contains_key(id) && !self.text_panels.contains_key(id))
         {
@@ -4094,7 +4188,7 @@ impl PanelManager {
         }
 
         self.focused = Some(id.to_string());
-        let width = self.text_panel_width(id, usize::MAX);
+        let width = self.text_panel_width(id, terminal_width);
         if let Some(panel) = self.text_panels.get_mut(id) {
             panel.restore_focused_region(width);
         }
@@ -4246,11 +4340,11 @@ impl PanelManager {
                 panel
                     .composer
                     .as_ref()
-                    .map(|composer| {
-                        text_panel_actions(composer, &panel.scrollback, TextPanelOverflow::None).1
-                    })
+                    .map(|composer| text_panel_actions(composer, &panel.scrollback, false).1)
                     .unwrap_or_else(|| crate::ui::surface_reference_actions("SCROLLBACK NORMAL")),
             );
+            actions.extend(self.transcript_jump_keys.actions());
+            actions.extend(self.draft_image_action(&panel.id));
             actions
         };
         if let Some(detail) = &panel.header_detail {
@@ -4908,12 +5002,14 @@ impl PanelManager {
             if panel.scrollback.focused {
                 let layout = panel.layout(width);
                 if let Some((row, _, column)) = layout.position(panel.scrollback.cursor) {
-                    let visible = panel.visible_rows(panel_height, width);
-                    let first = panel.scroll;
-                    let last = first
-                        .saturating_add(visible.saturating_sub(1))
+                    let clear = panel
+                        .transcript_window(&layout, panel_height, width)
+                        .clear_rows();
+                    let last = clear
+                        .end
+                        .saturating_sub(1)
                         .min(layout.lines.len().saturating_sub(1));
-                    let target_row = row.clamp(first, last);
+                    let target_row = row.clamp(clear.start.min(last), last);
                     if target_row != row {
                         if let Some(offset) = layout.nearest_offset_on_row(target_row, column) {
                             panel.scrollback.cursor = offset;
@@ -5486,7 +5582,18 @@ impl PanelManager {
             return None;
         }
 
-        let previous_bytes = composer.prompt.text().len();
+        if !temporary_context && remove_whole_reference(&self.images, &mut composer.prompt, event) {
+            composer.validation = None;
+            return Some(PanelEvent {
+                panel_id: panel.id.clone(),
+                action: "composer_input".to_string(),
+                selected_index: panel.scroll,
+                row: None,
+                text: None,
+            });
+        }
+        let previous_text = composer.prompt.text();
+        let previous_bytes = previous_text.len();
         let inserted_bytes = match event {
             Event::Paste(text) => normalize_prompt_newlines(text).len(),
             Event::Key(key) => match key.code {
@@ -5505,6 +5612,9 @@ impl PanelManager {
             match composer.handle_event(event, TextPanelContentMetrics::new(panel_width).width) {
                 PromptInput::Changed => {
                     composer.validation = None;
+                    if !temporary_context {
+                        remove_leftovers(&self.images, &mut composer.prompt, &previous_text);
+                    }
                     let action = if temporary_context {
                         "filter_input"
                     } else {
@@ -5667,7 +5777,8 @@ impl PanelManager {
         let row = position.row;
         let column = position.column;
         let composer_height = panel.composer_height(placement.height, placement.width);
-        let rows = composer_height.checked_sub(panel.composer_chrome_rows())?;
+        let image_rows = panel.composer_image_rows(placement.height);
+        let rows = composer_height.checked_sub(panel.composer_chrome_rows() + image_rows)?;
         if rows == 0 {
             return None;
         }
@@ -5681,7 +5792,7 @@ impl PanelManager {
             placement
                 .y
                 .saturating_add(top)
-                .saturating_add(1)
+                .saturating_add(1 + image_rows)
                 .saturating_add(row.saturating_sub(first)),
         ))
     }
@@ -5777,6 +5888,7 @@ impl PanelManager {
                 .y
                 .saturating_add(placement.height.saturating_sub(composer_height));
             let chrome = panel.composer_chrome_rows();
+            let image_rows = panel.composer_image_rows(placement.height);
             if composer_height > chrome
                 && chrome > COMPOSER_CHROME_ROWS
                 && y + 1 == composer_top + composer_height
@@ -5808,9 +5920,9 @@ impl PanelManager {
                     let cursor_row = wrapped
                         .position(composer.prompt.display_cursor())
                         .map_or(0, |position| position.row);
-                    let rows = composer_height.saturating_sub(chrome);
+                    let rows = composer_height.saturating_sub(chrome + image_rows);
                     let first = cursor_row.saturating_sub(rows.saturating_sub(1));
-                    let row = first.saturating_add(y.saturating_sub(composer_top + 1));
+                    let row = first.saturating_add(y.saturating_sub(composer_top + 1 + image_rows));
                     let column = x.saturating_sub(metrics.x(placement.x).saturating_add(2));
                     if let Some(index) = wrapped.nearest_offset_on_row(row, column) {
                         composer.prompt.set_display_cursor(index);
@@ -5945,11 +6057,7 @@ impl PanelManager {
             panel.move_scroll(1, placement.height, placement.width);
         }
         let layout = panel.layout(placement.width);
-        let visible_rows = content_height.saturating_sub(title_rows);
-        let max_scroll = layout.lines.len().saturating_sub(visible_rows);
-        let scroll = panel.viewport.visible_offset(max_scroll);
         let screen_row = y.clamp(top, bottom).saturating_sub(top);
-        let row = scroll.saturating_add(screen_row);
         let column = x
             .clamp(
                 metrics.x(placement.x),
@@ -5958,6 +6066,9 @@ impl PanelManager {
                     .saturating_add(metrics.width.saturating_sub(1)),
             )
             .saturating_sub(metrics.x(placement.x));
+        let row = panel
+            .transcript_window(&layout, placement.height, placement.width)
+            .row_at(screen_row, column, &self.transcript_jump_keys);
         let Some(offset) = layout.nearest_offset_on_row(row, column) else {
             return false;
         };
@@ -5982,6 +6093,12 @@ impl PanelManager {
         panel.scrollback.mouse_dragging = false;
         panel.scrollback.mouse_anchor = None;
         dragging
+    }
+
+    /// The text selected in the focused panel's transcript, for example by a drag.
+    pub(crate) fn focused_text_selection(&self, terminal_width: usize) -> Option<TextPanelYank> {
+        let panel = self.text_panels.get(self.focused.as_deref()?)?;
+        panel.selected_scrollback(self.text_panel_width(&panel.id, terminal_width))
     }
 
     pub fn panel_at_position(
@@ -6240,6 +6357,8 @@ impl PanelManager {
                     placement.height,
                     theme,
                 );
+                self.render_transcript_overlays(buffer, panel, &placement, theme);
+                self.render_notice(buffer, panel, &placement, theme);
             }
         }
     }
@@ -6666,11 +6785,10 @@ fn render_text_panel(
         );
     }
 
-    if let Some(status) = &panel.status {
+    if let Some(status) = text_panel_status_text(panel) {
         render_text_panel_status(
             buffer,
-            panel,
-            status,
+            &status,
             content_position,
             metrics.width,
             content_height + status_height.saturating_sub(1),
@@ -6704,12 +6822,6 @@ fn render_text_panel(
     }
 
     if let Some(composer) = panel.composer.as_ref().filter(|_| composer_height > 0) {
-        let overflow = match (scroll > 0, scroll < max_scroll) {
-            (true, true) => TextPanelOverflow::Both,
-            (true, false) => TextPanelOverflow::Above,
-            (false, true) => TextPanelOverflow::Below,
-            (false, false) => TextPanelOverflow::None,
-        };
         let composer_top = position
             .y
             .saturating_add(content_height)
@@ -6726,15 +6838,16 @@ fn render_text_panel(
             },
         );
         let help_start = buffer.shortcut_help_regions.len();
+        let image_rows = panel.composer_image_rows(height);
         render_text_panel_composer(
             buffer,
             composer,
             &panel.scrollback,
             content_position,
             metrics.width,
-            content_height + status_height,
-            composer_height.saturating_sub(panel.composer_chrome_rows()),
-            overflow,
+            content_height + status_height + image_rows,
+            composer_height.saturating_sub(panel.composer_chrome_rows() + image_rows),
+            scroll > 0,
             &palette,
             theme,
         );
@@ -7300,14 +7413,6 @@ fn render_text_panel_search_bar(
 }
 
 #[derive(Clone, Copy)]
-enum TextPanelOverflow {
-    None,
-    Above,
-    Below,
-    Both,
-}
-
-#[derive(Clone, Copy)]
 struct TextPanelShortcutHint {
     keys: &'static str,
     action: &'static str,
@@ -7620,7 +7725,7 @@ pub(crate) fn all_text_panel_shortcuts() -> Vec<crate::ui::ShortcutEntry> {
 fn text_panel_actions(
     composer: &TextPanelComposer,
     scrollback: &TextPanelScrollback,
-    overflow: TextPanelOverflow,
+    history_above: bool,
 ) -> (&'static str, Vec<UiAction>) {
     let (mode, hints) = text_panel_composer_hints(composer, scrollback);
     let mut actions = hints
@@ -7628,19 +7733,12 @@ fn text_panel_actions(
         .enumerate()
         .map(|(index, hint)| text_panel_hint_action(mode, hint, index))
         .collect::<Vec<_>>();
-    if !scrollback.focused {
-        let hint = match overflow {
-            TextPanelOverflow::Both => Some(("↑↓", "more")),
-            TextPanelOverflow::Below => Some(("↓", "more")),
-            TextPanelOverflow::Above => Some(("↑", "history")),
-            TextPanelOverflow::None => None,
-        };
-        if let Some((key, label)) = hint {
-            actions.push(
-                UiAction::new("history-overflow", key, label)
-                    .with_priority(ActionPriority::Secondary),
-            );
-        }
+    // Text below is announced by the banner over the transcript.
+    if history_above && !scrollback.focused {
+        actions.push(
+            UiAction::new("history-overflow", "↑", "history")
+                .with_priority(ActionPriority::Secondary),
+        );
     }
     if composer.focused && !scrollback.focused {
         actions.extend(crate::ui::prompt_reference_actions(composer.prompt.mode()));
@@ -7658,11 +7756,11 @@ fn render_text_panel_composer_footer(
     position: Point,
     y: usize,
     width: usize,
-    overflow: TextPanelOverflow,
+    history_above: bool,
     palette: &TextPanelPalette,
     theme: &Theme,
 ) {
-    let (mode, actions) = text_panel_actions(composer, scrollback, overflow);
+    let (mode, actions) = text_panel_actions(composer, scrollback, history_above);
     let history_search_status = composer.prompt.history_search_query().map(|query| {
         if let Some((position, total)) = composer.prompt.history_search_match_position() {
             format!("{position}/{total} matches")
@@ -7692,7 +7790,7 @@ fn render_text_panel_composer(
     width: usize,
     top: usize,
     rows: usize,
-    overflow: TextPanelOverflow,
+    history_above: bool,
     palette: &TextPanelPalette,
     theme: &Theme,
 ) {
@@ -7748,77 +7846,66 @@ fn render_text_panel_composer(
         position,
         top + rows + 1,
         width,
-        overflow,
+        history_above,
         palette,
         theme,
     );
 }
 
+/// The status row's text, shared by its renderer and by a notice on the same row.
+fn text_panel_status_text(panel: &TextPanel) -> Option<TextPanelStatusText<'_>> {
+    let status = panel.status.as_ref()?;
+    let elapsed_ms = panel
+        .busy_since
+        .map_or(0, |since| since.elapsed().as_millis() as u64);
+    Some(TextPanelStatusText {
+        label: &status.label,
+        progress: status
+            .busy
+            .then(|| (spinner_frame(elapsed_ms), format_elapsed(elapsed_ms / 1000))),
+    })
+}
+
+struct TextPanelStatusText<'a> {
+    label: &'a str,
+    /// The spinner frame and the elapsed time of a busy panel.
+    progress: Option<(&'static str, String)>,
+}
+
+impl TextPanelStatusText<'_> {
+    fn pieces<'a>(&'a self, palette: &'a TextPanelPalette) -> Vec<(&'a str, &'a Style)> {
+        match &self.progress {
+            Some((spinner, elapsed)) => vec![
+                (spinner, &palette.accent),
+                (" ", &palette.surface),
+                (self.label, &palette.primary),
+                (" · ", &palette.divider),
+                (elapsed, &palette.muted),
+            ],
+            None => vec![(self.label, &palette.secondary)],
+        }
+    }
+
+    fn width(&self, palette: &TextPanelPalette) -> usize {
+        self.pieces(palette)
+            .iter()
+            .map(|(text, _)| display_width(text))
+            .sum()
+    }
+}
+
 fn render_text_panel_status(
     buffer: &mut RenderBuffer,
-    panel: &TextPanel,
-    status: &TextPanelStatus,
+    status: &TextPanelStatusText,
     position: Point,
     width: usize,
     y: usize,
     palette: &TextPanelPalette,
 ) {
-    if width == 0 {
-        return;
-    }
     let y = position.y.saturating_add(y);
     let mut used = 0usize;
-    if status.busy {
-        let elapsed_ms = panel
-            .busy_since
-            .map_or(0, |since| since.elapsed().as_millis() as u64);
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            spinner_frame(elapsed_ms),
-            &palette.accent,
-        );
-        append_text_panel_piece(buffer, position, y, width, &mut used, " ", &palette.surface);
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            &status.label,
-            &palette.primary,
-        );
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            " · ",
-            &palette.divider,
-        );
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            &format_elapsed(elapsed_ms / 1000),
-            &palette.muted,
-        );
-    } else {
-        append_text_panel_piece(
-            buffer,
-            position,
-            y,
-            width,
-            &mut used,
-            &status.label,
-            &palette.secondary,
-        );
+    for (text, style) in status.pieces(palette) {
+        append_text_panel_piece(buffer, position, y, width, &mut used, text, style);
     }
 }
 
@@ -8163,6 +8250,7 @@ fn render_prompt_rails(
 fn user_padded(line: RenderedTextLine) -> RenderedTextLine {
     let break_after = line.break_after;
     let selection = line.selection;
+    let copy_source = line.copy_source;
     let mut spans = vec![RenderedTextSpan {
         text: "  ".to_string(),
         style: TextPanelSpanStyle::User,
@@ -8175,6 +8263,7 @@ fn user_padded(line: RenderedTextLine) -> RenderedTextLine {
         spans,
         break_after,
         selection,
+        copy_source,
     }
 }
 
@@ -8440,7 +8529,7 @@ mod tests {
             22,
             100,
         );
-        assert!(manager.focus_panel("text"));
+        assert!(manager.focus_panel("text", 80));
         let panel = manager.text_panels.get_mut("text").unwrap();
         let cursor = panel.layout(18).offset_at(15, 0).unwrap();
         panel.scrollback.cursor = cursor;
@@ -8492,7 +8581,7 @@ mod tests {
                 } else {
                     manager.create_panel("target".to_string(), config);
                 }
-                assert!(manager.focus_panel("target"));
+                assert!(manager.focus_panel("target", 80));
                 let before = manager.snapshot(80);
                 let placements = manager.panel_placements(80, 24);
                 manager.set_presentation(PanelPresentation::Zoomed {
@@ -9876,6 +9965,7 @@ mod tests {
             ],
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
+            copy_source: None,
         };
         let mut buffer = RenderBuffer::new(2, 1, &theme.style);
         let palette = text_panel_palette(&theme, &PanelConfig::default());
@@ -9938,6 +10028,7 @@ mod tests {
             ],
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
+            copy_source: None,
         };
         let mut normal = RenderBuffer::new(3, 1, &theme.style);
         let mut selected = RenderBuffer::new(3, 1, &theme.style);
@@ -10235,7 +10326,7 @@ mod tests {
             20,
             120,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert!(manager.focus_focused_text_scrollback(120));
         // The transcript cursor sits on the queued card at the bottom.
         manager.handle_focused_scrollback_input(
@@ -10268,7 +10359,7 @@ mod tests {
         );
         let escape = Event::Key(KeyEvent::from(KeyCode::Esc));
         // Docked: Esc in the transcript goes back to the composer, as before.
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert!(manager.focus_focused_text_scrollback(120));
         assert!(matches!(
             manager.handle_focused_scrollback_input(&escape, 20, 120, 1),
@@ -11267,7 +11358,7 @@ mod tests {
             },
         );
         assert_eq!(manager.text_panels["preview"].action_footer_height(), 0);
-        assert!(manager.focus_panel("preview"));
+        assert!(manager.focus_panel("preview", 80));
         let panel = &manager.text_panels["preview"];
         assert_eq!(panel.action_footer_height(), 1);
         assert_eq!(
@@ -11411,7 +11502,7 @@ mod tests {
             18,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
 
         let press = |manager: &mut PanelManager, character| {
             assert!(matches!(
@@ -11774,7 +11865,7 @@ mod tests {
             manager.reserved_right_width(200),
             MIN_READABLE_PANE_WIDTH + 1
         );
-        assert!(manager.restore_panel_focus("agent"));
+        assert!(manager.restore_panel_focus("agent", 80));
         assert!(manager.focused_text_input_active());
         let composer = manager.text_panels["agent"].composer.as_ref().unwrap();
         assert_eq!(composer.prompt.text(), "keep this draft");
@@ -11791,7 +11882,7 @@ mod tests {
             20,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager
             .text_panels
             .get_mut("agent")
@@ -11800,7 +11891,7 @@ mod tests {
             .cursor = 3;
         assert!(manager.set_panel_visible("agent", false));
         assert!(manager.set_panel_visible("agent", true));
-        assert!(manager.restore_panel_focus("agent"));
+        assert!(manager.restore_panel_focus("agent", 80));
         let panel = &manager.text_panels["agent"];
         assert!(panel.scrollback.focused);
         assert!(!panel.composer.as_ref().unwrap().focused);
@@ -11953,7 +12044,7 @@ mod tests {
             manager.text_action_at_position(placement.x + 1, 2, 80, 20),
             expected
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert_eq!(manager.focused_text_link_target(80), expected);
     }
 
@@ -12544,7 +12635,7 @@ mod tests {
             4,
             16,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         assert_eq!(manager.reserved_right_width(200), 17);
 
         let top = manager.handle_focused_key("top", 4, 16, 0).unwrap();
@@ -12559,6 +12650,44 @@ mod tests {
         let bottom = manager.handle_focused_key("bottom", 4, 16, 0).unwrap();
         assert!(bottom.selected_index >= page.selected_index);
         assert!(manager.text_panels["agent"].follow_tail);
+    }
+
+    #[test]
+    fn a_conversation_docked_above_or_below_the_editor_can_be_shown_again() {
+        for side in [PanelSide::Top, PanelSide::Bottom] {
+            let mut manager = PanelManager::default();
+            manager.create_text_panel(
+                "agent".to_string(),
+                PanelConfig {
+                    side,
+                    width: 10,
+                    ..PanelConfig::default()
+                },
+            );
+            manager.update_text_panel(
+                "agent",
+                vec![TextPanelBlock {
+                    id: "question".to_string(),
+                    kind: TextPanelBlockKind::User,
+                    format: TextPanelBlockFormat::Plain,
+                    text: "word ".repeat(40),
+                }],
+                10,
+                80,
+            );
+            assert!(manager.set_panel_visible("agent", false));
+            assert!(manager.set_panel_visible("agent", true));
+
+            assert!(manager.restore_panel_focus("agent", 80));
+            assert!(manager.focus_panel("agent", 80));
+
+            assert_eq!(manager.focused_panel_id(), Some("agent"));
+            let panel = &manager.text_panels["agent"];
+            assert!(panel.scrollback.focused);
+            let (laid_out_width, layout) = panel.layout_cache.borrow().clone().unwrap();
+            assert_eq!(laid_out_width, 80);
+            assert!(layout.position(panel.scrollback.cursor).is_some());
+        }
     }
 
     #[test]
@@ -12591,7 +12720,7 @@ mod tests {
             15,
             140,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager.handle_focused_key("top", 15, 140, 0).unwrap();
 
         let theme = Theme::default();
@@ -12692,7 +12821,7 @@ mod tests {
         let mut manager = PanelManager::default();
         manager.create_panel("tree".to_string(), PanelConfig::default());
         manager.update_panel("tree", vec![row("a"), row("b")]);
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         let event = manager.handle_focused_key("down", 10, 80, 0).unwrap();
         assert_eq!(event.selected_index, 1);
@@ -12852,7 +12981,7 @@ mod tests {
         let mut manager = PanelManager::default();
         manager.create_panel("tree".to_string(), PanelConfig::default());
         manager.update_panel("tree", vec![row("a"), row("b"), row("c"), row("d")]);
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         manager.handle_focused_key("down", 3, 80, 0).unwrap();
         manager.handle_focused_key("down", 3, 80, 0).unwrap();
@@ -12887,7 +13016,7 @@ mod tests {
         let mut manager = PanelManager::default();
         manager.create_panel("outline".into(), PanelConfig::default());
         manager.update_tree_panel("outline", TreePanelModel::new(spec.clone()).unwrap());
-        manager.focus_panel("outline");
+        manager.focus_panel("outline", 80);
         manager.handle_focused_key("bottom", 5, 40, 0).unwrap();
         spec.children[0].rows.reverse();
         manager.update_tree_panel("outline", TreePanelModel::new(spec).unwrap());
@@ -12931,7 +13060,7 @@ mod tests {
             },
         );
         manager.update_tree_panel("tree", model);
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         let event = manager.handle_focused_key("bottom", 5, 40, 0).unwrap();
         assert_eq!(event.selected_index, 1_024);
@@ -12958,7 +13087,7 @@ mod tests {
             "tree",
             (0..20).map(|index| row(&index.to_string())).collect(),
         );
-        assert!(manager.focus_panel("tree"));
+        assert!(manager.focus_panel("tree", 80));
 
         let first = manager.handle_focused_key("page_down", 7, 80, 2).unwrap();
         assert_eq!(manager.panels["tree"].scroll, 4);
@@ -12997,7 +13126,7 @@ mod tests {
             (0..20).map(|index| row(&index.to_string())).collect(),
         );
         manager.update_panel("other", vec![row("other")]);
-        assert!(manager.focus_panel("other"));
+        assert!(manager.focus_panel("other", 80));
 
         let down = manager.handle_mouse_scroll("tree", 3, 6, 80, 1).unwrap();
         assert_eq!(manager.focused_panel_id(), Some("other"));
@@ -13335,6 +13464,51 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_mermaid_diagram_gives_its_source_once() {
+        let mut manager = PanelManager::default();
+        manager.set_mermaid(MermaidDrawing::Unicode);
+        manager.create_text_panel("agent".to_string(), PanelConfig::default());
+        let panel = manager.text_panels.get_mut("agent").unwrap();
+        let source = "flowchart TD\n  A[Start] --> B[End]";
+        panel.blocks = vec![TextPanelBlock {
+            id: "answer".to_string(),
+            kind: TextPanelBlockKind::Agent,
+            format: TextPanelBlockFormat::Markdown,
+            text: format!("Before.\n\n```mermaid\n{source}\n```\n\nAfter."),
+        }];
+        let layout = panel.layout(60);
+        let row = |text: &str| {
+            let row = layout.lines.iter().position(|line| {
+                line.cells
+                    .iter()
+                    .map(|cell| cell.text.as_str())
+                    .collect::<String>()
+                    .contains(text)
+            });
+            layout.lines[row.unwrap()].first
+        };
+        let (start, end, after) = (row("Start"), row("End"), row("After"));
+
+        assert_eq!(
+            layout.selected_text(start, start, true),
+            format!("{source}\n")
+        );
+        assert_eq!(layout.selected_text(start, end, false), source);
+        assert_eq!(layout.selected_text(start + 2, start + 6, false), "Start");
+        let from_inside = layout.selected_text(end, after + 5, false);
+        assert!(from_inside.starts_with(source), "{from_inside}");
+        assert!(from_inside.ends_with("\nAfter."), "{from_inside}");
+        let all = layout.selected_text(0, layout.len, false);
+        assert!(all.contains("Before."), "{all}");
+        assert_eq!(all.matches(source).count(), 1, "{all}");
+        assert!(!all.contains('┌'), "{all}");
+
+        manager.set_mermaid(MermaidDrawing::Off);
+        let layout = manager.text_panels["agent"].layout(60);
+        assert!(layout.lines.iter().all(|line| line.copy_source.is_none()));
+    }
+
+    #[test]
     fn scrollback_selection_copy_ignores_soft_wraps_and_preserves_hard_breaks() {
         let mut panel = TextPanel::new("agent".to_string(), PanelConfig::default());
         panel.blocks = vec![TextPanelBlock {
@@ -13635,7 +13809,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager
             .handle_focused_scrollback_input(
                 &Event::Key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE)),
@@ -13763,7 +13937,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         manager
             .handle_focused_scrollback_input(
                 &Event::Key(crossterm::event::KeyEvent::new(
@@ -13854,7 +14028,7 @@ mod tests {
                     12,
                     80,
                 );
-                assert!(manager.focus_panel("agent"));
+                assert!(manager.focus_panel("agent", 80));
                 assert!(manager.focus_focused_text_scrollback(80));
                 let press = |manager: &mut PanelManager, key| {
                     manager.handle_focused_scrollback_input(
@@ -13918,7 +14092,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         let mut outcome = None;
         for key in ['g', 'v', 'f', 'b', 'y'] {
             outcome = manager.handle_focused_scrollback_input(
@@ -13966,7 +14140,7 @@ mod tests {
             10,
             80,
         );
-        assert!(manager.focus_panel("agent"));
+        assert!(manager.focus_panel("agent", 80));
         for key in ['g', 'v', 'e'] {
             manager
                 .handle_focused_scrollback_input(

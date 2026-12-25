@@ -137,6 +137,9 @@ pub struct SessionSnapshot {
     /// never destroys its recovery payload.
     #[serde(default)]
     pub plugin_extensions: HashMap<String, serde_json::Value>,
+    /// Whether the last write of these values to the preferences had failed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub plugin_extensions_unsaved: bool,
     /// Unknown top-level fields retained for manifest-declared plugin migrations.
     #[serde(default, flatten)]
     pub legacy_extensions: std::collections::BTreeMap<String, serde_json::Value>,
@@ -177,6 +180,7 @@ impl SessionSnapshot {
             legacy_agent_workspace: None,
             agent_session_resumable: false,
             plugin_extensions: HashMap::new(),
+            plugin_extensions_unsaved: false,
             legacy_extensions: Default::default(),
         }
     }
@@ -375,6 +379,44 @@ impl SessionStore {
     pub fn for_editor(mut self) -> Self {
         self.editor_claim = Some(Arc::default());
         self
+    }
+
+    /// Claims the store for the owner of the detached session `session`.
+    ///
+    /// Every start of a session uses the same store, so an owner that crashed
+    /// leaves its unsaved work where the next one writes. That work stays, and
+    /// the new owner gets a store of its own. Returns true if there is such
+    /// work and it can be resumed.
+    pub fn for_detached_owner(
+        directory: impl AsRef<Path>,
+        session: &str,
+    ) -> anyhow::Result<(Self, bool)> {
+        let directory = directory.as_ref();
+        let store = Self::for_owner(directory, &format!("detached-{session}"))?.for_editor();
+        // The claim comes first, so nobody can write or resume after the check.
+        let claimed = SnapshotWriteDirectory::open(&store)
+            .and_then(|directory| store.claim_for_editor(&directory))
+            .unwrap_or_else(|error| {
+                crate::log!("Could not use the last recovery folder of {session}: {error}");
+                false
+            });
+        let left_unsaved_work = match store.load_optional() {
+            _ if !claimed => false,
+            Ok(Some(snapshot)) if has_unsaved_work(&snapshot) => true,
+            Ok(_) => return Ok((store, false)),
+            // It may hold unsaved work, but Red can't open it.
+            Err(error) => {
+                crate::log!("Kept the last recovery folder of {session}: {error}");
+                false
+            }
+        };
+        Ok((Self::for_new_editor(directory)?, left_unsaved_work))
+    }
+
+    /// Creates a store that no other editor uses. The cleanup knows its name.
+    pub(crate) fn for_new_editor(directory: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let owner = format!("editor-{}", uuid::Uuid::new_v4());
+        Ok(Self::for_owner(directory, &owner)?.for_editor())
     }
 
     /// Claims and loads the preferred snapshot that no running editor owns.
@@ -1967,7 +2009,7 @@ fn normalized_session_disk_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn read_current_session_disk_contents(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_current_session_disk_contents(path: &Path) -> io::Result<Option<String>> {
     let Some(fingerprint) = capture_session_disk_fingerprint(path)? else {
         return Ok(None);
     };
@@ -2168,6 +2210,7 @@ mod tests {
             legacy_agent_workspace: None,
             agent_session_resumable: false,
             plugin_extensions: HashMap::new(),
+            plugin_extensions_unsaved: false,
             legacy_extensions: std::collections::BTreeMap::new(),
         }
     }
@@ -3414,6 +3457,70 @@ mod tests {
         store("editor-old").write(&mut old).unwrap();
         let (_, work) = SessionStore::resume_for_editor(root.path()).unwrap();
         assert_eq!(work.buffers[0].contents, "crashed");
+    }
+
+    #[test]
+    fn a_detached_owner_leaves_unsaved_work_to_resume() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let start = || SessionStore::for_detached_owner(&root, "work").unwrap();
+        let shared = root.join("detached-work");
+        let write = |store: &SessionStore, contents: &str, dirty: bool| {
+            let mut value = snapshot(contents);
+            value.buffers[0].dirty = dirty;
+            store.write(&mut value).unwrap();
+        };
+
+        // A clean end lets the next owner continue in the same folder.
+        let (first, left) = start();
+        assert_eq!((&first.directory, left), (&shared, false));
+        write(&first, "saved", false);
+        drop(first);
+        let (crashed, left) = start();
+        assert_eq!((&crashed.directory, left), (&shared, false));
+        write(&crashed, "crashed", true);
+        drop(crashed);
+
+        let (next, left) = start();
+        assert!(left);
+        assert_ne!(next.directory, shared);
+        for contents in ["one", "two", "three"] {
+            write(&next, contents, true);
+        }
+        assert_eq!(
+            cleanup::delete_old(&root, 0, std::time::SystemTime::now()).unwrap(),
+            0
+        );
+
+        // The new owner still runs, so resuming offers the old work.
+        let (resumed, work) = SessionStore::resume_for_editor(&root).unwrap();
+        assert_eq!(resumed.directory, shared);
+        assert_eq!(work.buffers[0].contents, "crashed");
+
+        // While that editor has it open, there is nothing to resume.
+        let (other, left) = start();
+        assert!(!left);
+        assert_ne!(other.directory, shared);
+
+        write(&resumed, "crashed", false);
+        drop((resumed, other));
+        assert_eq!(start().0.directory, shared);
+    }
+
+    #[test]
+    fn a_detached_owner_keeps_a_snapshot_it_cannot_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let shared = root.join("detached-work");
+        fs::create_dir(&shared).unwrap();
+        fs::write(shared.join(LATEST), "{").unwrap();
+
+        let (store, left) = SessionStore::for_detached_owner(&root, "work").unwrap();
+        assert!(!left);
+        for contents in ["one", "two"] {
+            store.write(&mut snapshot(contents)).unwrap();
+        }
+        assert_eq!(fs::read_to_string(shared.join(LATEST)).unwrap(), "{");
     }
 
     #[test]

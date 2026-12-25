@@ -514,6 +514,7 @@ pub(super) fn activity(item: &Value, completed: bool, cwd: &Path) -> Option<Acti
     } else {
         String::new()
     };
+    let is_terminal = crate::agent_tools::terminal::is_tool(tool);
     let is_edit = matches!(
         tool,
         "write_file" | "apply_edits" | "create_directory" | "lsp_apply_edit"
@@ -521,10 +522,14 @@ pub(super) fn activity(item: &Value, completed: bool, cwd: &Path) -> Option<Acti
     let mut tool = crate::agent_tools::presentation::started(id, tool, arguments, cwd);
     tool.status = status;
     tool.detail = detail;
-    if completed && is_edit {
+    if completed && (is_edit || is_terminal) {
         if let Some(result) = content_text.and_then(|text| serde_json::from_str::<Value>(text).ok())
         {
-            crate::agent_tools::presentation::edit_outcome(&mut tool, &result);
+            if is_terminal {
+                crate::agent_tools::presentation::terminal_outcome(&mut tool, &result);
+            } else {
+                crate::agent_tools::presentation::edit_outcome(&mut tool, &result);
+            }
         }
     }
     Some(if completed {

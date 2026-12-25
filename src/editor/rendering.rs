@@ -1423,7 +1423,8 @@ impl Editor {
             self.request_motion_render(super::MotionRender::Full);
             return Ok(());
         }
-        self.begin_markdown_image_frame();
+        self.begin_image_frame(super::image_frame::Repaint::Everything);
+        self.reserve_draft_images();
 
         buffer.shortcut_help_regions.clear();
         buffer.overlay_rects.clear();
@@ -1470,6 +1471,8 @@ impl Editor {
         self.render_splash(buffer);
         self.paint_agent_preview(buffer)?;
 
+        self.refresh_transcript_jump_keys();
+        self.panel_manager.set_mermaid(self.conversation_mermaid());
         let mut active_panel_dividers = Vec::with_capacity(3);
         if let Some(super::DividerDrag {
             target: super::DividerResizeTarget::Panel { id, .. },
@@ -1495,6 +1498,7 @@ impl Editor {
             &active_panel_dividers,
             self.config.window_borders_ascii,
         );
+        self.paint_panel_draft_images(buffer);
         drop(panels_span);
 
         // Render global UI elements
@@ -1544,7 +1548,7 @@ impl Editor {
         // Graphics are emitted after cells. Drop any image a popup has covered
         // so the placement cannot hide that popup, and rewrite the frame when
         // the set of visible images changes.
-        self.commit_markdown_image_visibility(buffer);
+        self.commit_images(buffer);
         // Flush changes to terminal
         let diff_span = crate::perf::PerfSpan::start("render:diff+flush");
         let changes = self.render_buffer_changes(buffer);
@@ -1570,6 +1574,7 @@ impl Editor {
             .unwrap_or(true);
 
         self.is_focused
+            && self.focused_terminal().is_none()
             && dialog_allows_editor_cursor
             && !self.has_term()
             && !self.panel_manager.has_focused_panel()
@@ -1678,7 +1683,11 @@ impl Editor {
         buffer: &mut RenderBuffer,
         all_windows: bool,
     ) -> anyhow::Result<()> {
-        self.begin_markdown_image_frame();
+        self.begin_image_frame(if all_windows {
+            super::image_frame::Repaint::Windows
+        } else {
+            super::image_frame::Repaint::Window(self.window().id)
+        });
         buffer.overlay_rects.clear();
         self.update_gutter_width();
         self.fix_cursor_pos();
@@ -1701,7 +1710,7 @@ impl Editor {
         self.render_cursor_cell(buffer, cursor_position);
         self.last_rendered_cursor_position = cursor_position;
 
-        self.commit_markdown_image_visibility(buffer);
+        self.commit_images(buffer);
         let changes = self.render_buffer_changes(buffer);
         self.render_diff(&changes)?;
         self.commit_render_buffer_changes(&changes);
@@ -2182,7 +2191,7 @@ impl Editor {
                 content_width,
             );
         }
-        self.seal_markdown_image_fingerprints(buffer);
+        self.seal_images(buffer);
 
         if local_rows.is_none() {
             for comment in &layout.inline_comments {
@@ -2197,13 +2206,24 @@ impl Editor {
         Ok(())
     }
 
+    /// A list of suggestions or a preview leaves the cursor in the text, so the line keeps its
+    /// background there.
+    fn highlights_cursor_line(&self, window: &crate::window::Window) -> bool {
+        window.active
+            && !self.is_visual()
+            && self
+                .current_dialog
+                .as_ref()
+                .is_none_or(|dialog| dialog.allows_event_passthrough())
+    }
+
     fn render_line_highlight_rows_in_window(
         &mut self,
         buffer: &mut RenderBuffer,
         window: &crate::window::Window,
         local_rows: &[usize],
     ) {
-        if self.is_visual() || self.current_dialog.is_some() || !window.active {
+        if !self.highlights_cursor_line(window) {
             return;
         }
         let Some(ref style) = self.theme.line_highlight_style else {
@@ -2300,6 +2320,9 @@ impl Editor {
     /// Draw a separate viewport from the actual edited buffer. Reuse Red's syntax
     /// and layout engine without activating this window or changing the user's view.
     fn paint_agent_preview(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        if self.paint_agent_watch(buffer) {
+            return Ok(());
+        }
         let Some((mut window, target)) = self.agent_preview() else {
             return Ok(());
         };
@@ -2385,6 +2408,7 @@ impl Editor {
                 buffer.set_text(x, at - 1, "·", &accent);
             }
             buffer.set_text(x, at, "◆", &accent);
+            self.agent_watch.set_marker(at - y);
         }
         let icon = if target.created && target.saved {
             match frame {
@@ -2404,7 +2428,10 @@ impl Editor {
         } else {
             "Saved"
         };
-        let summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        let chip = self.agent_watch.chip(Instant::now());
+        let mut summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        summary.push_str(chip.as_deref().unwrap_or_default());
+        self.agent_watch.painted_chip(chip);
         let mut title = format!(
             " {icon} {}{}",
             truncate_display_width_from_end(
@@ -2428,7 +2455,15 @@ impl Editor {
             if !self.window_manager.is_presented(window.id) {
                 return Ok(());
             }
-            self.render_window_bar(buffer, &window);
+            // Who has control replaces what a plugin says about the window.
+            if self.agent_title_height(&window) > 0 {
+                self.render_agent_title(buffer, &window);
+            } else {
+                self.render_window_bar(buffer, &window);
+            }
+            if self.render_terminal_window(buffer, &window) {
+                return Ok(());
+            }
 
             // Render the gutter for this window
             self.render_gutter_in_window(buffer, &window, window_id)?;
@@ -3276,7 +3311,7 @@ impl Editor {
         self.render_diagnostics_in_window(buffer, window)?;
 
         // Render current line highlight
-        if !self.is_visual() && self.current_dialog.is_none() && window.active {
+        if self.highlights_cursor_line(window) {
             if let Some(ref style) = self.theme.line_highlight_style {
                 let Some(bg) = style.bg else {
                     return Ok(());
@@ -3893,6 +3928,8 @@ impl Editor {
                     || segment.visual_offset + segment.visible_columns_before(line_width),
                     |projection| projection.width.saturating_sub(segment.projection_left),
                 );
+            let content_end = content_end
+                .max(gutter_width + 1 + self.markdown_alert_label_end(window, segment, &line));
             let indicator_x = content_end + 5; // Add some padding
 
             // Skip if diagnostic would be outside window
@@ -4025,6 +4062,7 @@ impl Editor {
                 help.context = current_dialog.shortcut_context().to_owned();
             }
         }
+        self.paint_dialog_draft_images(buffer);
 
         if self.keymap_hints_visible {
             if let Some(KeyAction::Nested(mappings)) = &self.waiting_key_action {
@@ -4048,7 +4086,7 @@ impl Editor {
         }
 
         if change_set.is_empty() {
-            self.write_markdown_graphics(false)?;
+            self.write_images(false)?;
             self.draw_cursor_preserving_cursor_goal()?;
             self.flush_terminal_output()?;
             return Ok(());
@@ -4068,7 +4106,7 @@ impl Editor {
                 &self.theme.style,
                 usize::from(self.size.0),
             )?;
-            self.write_markdown_graphics(resend_images)?;
+            self.write_images(resend_images)?;
             self.draw_cursor_preserving_cursor_goal()?;
             Ok(())
         })();
@@ -4286,6 +4324,8 @@ impl Editor {
         let context = StatuslineContext {
             mode: if self.pane_resize_mode.is_some() {
                 "RESIZE".to_string()
+            } else if self.focused_terminal().is_some() {
+                "TERMINAL".to_string()
             } else if let Some(multi_cursor) = self.multi_cursor_status_label() {
                 multi_cursor
             } else {
@@ -4853,6 +4893,8 @@ impl Editor {
                 self.prompt_view().2,
                 (self.size.1 as usize).saturating_sub(1),
             ))
+        } else if let Some(cursor) = self.terminal_window_cursor() {
+            cursor
         } else {
             let window = self.window();
             #[cfg(feature = "helix")]
@@ -4930,6 +4972,9 @@ impl Editor {
 
         if self.is_waiting_for_key_sequence() {
             return self.config.cursor.waiting;
+        }
+        if let Some(shape) = self.terminal_window_cursor_shape() {
+            return shape.into();
         }
 
         let mode = if let Some(dialog) = self.current_dialog.as_ref() {
@@ -5013,6 +5058,27 @@ mod tests {
         editor.render_line_highlight_rows_in_window(&mut frame, &window, &[0]);
         assert_eq!(frame.cells[start + 7].style.bg, code_background);
         assert_eq!(frame.cells[start + 1].style.bg, line_background);
+    }
+
+    #[test]
+    fn a_list_of_suggestions_keeps_the_background_of_the_cursor_line() {
+        let mut editor =
+            rendering_test_editor(Buffer::new(Some("a.txt".to_string()), "co\n".to_string()));
+        editor.apply_theme("red.json").unwrap();
+        editor.mode = Mode::Insert;
+        let item = serde_json::from_value(serde_json::json!({ "label": "count" })).unwrap();
+        assert!(editor.show_completion_items(vec![item], editor.completion_snapshot()));
+        let window = editor.window_manager.active_window().unwrap().clone();
+        let end = window.inner_width() - 2;
+        let line_background = editor.theme.line_highlight_style.as_ref().unwrap().bg;
+
+        let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
+        editor.render(&mut frame).unwrap();
+        assert_eq!(frame.cells[end].style.bg, line_background);
+
+        let mut frame = RenderBuffer::new(60, 12, &editor.theme.style);
+        editor.render_line_highlight_rows_in_window(&mut frame, &window, &[0]);
+        assert_eq!(frame.cells[end].style.bg, line_background);
     }
 
     #[test]

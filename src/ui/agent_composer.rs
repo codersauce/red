@@ -16,6 +16,7 @@ use crate::{
 
 use super::{
     dialog::{Dialog, SurfaceRole},
+    draft_images::{DraftImageArea, PASTE_IMAGE},
     normalize_prompt_newlines, ActionBar, ActionMode, ActionPriority, Component, PromptBuffer,
     PromptInput, PromptKeyPolicy, UiAction, PROMPT_MAX_BYTES,
 };
@@ -27,6 +28,8 @@ const EMPTY_TIPS: [&str; 3] = [
     "One u undoes an agent edit · :AgentHistory lists them",
 ];
 const MAX_PROMPT_BYTES: usize = PROMPT_MAX_BYTES;
+/// Rows of text that stay visible next to images.
+const MIN_TEXT_ROWS: usize = 2;
 const EMPTY_STATUS: &str = "Prompt is empty";
 const OVERSIZED_STATUS: &str = "Prompt exceeds 128 KiB";
 
@@ -41,6 +44,8 @@ pub struct AgentComposer {
     dialog: Dialog,
     prompt: PromptBuffer,
     validation_status: Option<&'static str>,
+    /// Rows above the draft for the images in it.
+    image_rows: usize,
     viewport_width: usize,
     viewport_height: usize,
     theme: Theme,
@@ -121,10 +126,53 @@ impl AgentComposer {
             dialog: Dialog::new(title, x, y, width, height, SurfaceRole::Popup),
             prompt,
             validation_status: (initial_too_large || history_too_large).then_some(OVERSIZED_STATUS),
+            image_rows: 0,
             viewport_width,
             viewport_height,
             theme,
         }
+    }
+
+    pub(crate) fn draft(&self) -> &PromptBuffer {
+        &self.prompt
+    }
+
+    /// Changes the draft from outside. `edit` returns whether it did.
+    pub(crate) fn edit_draft(&mut self, edit: impl FnOnce(&mut PromptBuffer) -> bool) -> bool {
+        let changed = edit(&mut self.prompt);
+        if changed {
+            self.validation_status = None;
+        }
+        changed
+    }
+
+    /// Reserves rows above the draft. Takes effect with the next frame.
+    pub(crate) fn set_image_rows(&mut self, rows: usize) {
+        self.image_rows = rows;
+    }
+
+    /// Where the images go, if there is room for them.
+    pub(crate) fn image_area(&self) -> Option<DraftImageArea> {
+        let rows = self.visible_image_rows();
+        (rows > 0).then_some(DraftImageArea {
+            x: self.dialog.x + 1,
+            y: self.dialog.y + 1,
+            width: self.dialog.width,
+            rows,
+        })
+    }
+
+    /// The draft comes first when the prompt is short.
+    fn visible_image_rows(&self) -> usize {
+        if self.image_rows + MIN_TEXT_ROWS <= self.body_height() {
+            self.image_rows
+        } else {
+            0
+        }
+    }
+
+    fn text_height(&self) -> usize {
+        self.body_height() - self.visible_image_rows()
     }
 
     fn cancel_action(&self) -> KeyAction {
@@ -218,6 +266,11 @@ impl Component for AgentComposer {
         if self.validation_status.is_none() {
             if !normal {
                 actions.push(UiAction::new("newline", "Ctrl+J", "new line"));
+                actions.push(
+                    UiAction::new(PASTE_IMAGE, "Ctrl+V", "paste image")
+                        .with_description("Attach the picture on the clipboard")
+                        .with_priority(ActionPriority::Secondary),
+                );
             }
             actions.push(
                 UiAction::new("history", "Ctrl+P/N", "history")
@@ -234,6 +287,14 @@ impl Component for AgentComposer {
             ComposerTarget::Legacy { .. } => None,
             ComposerTarget::Callback(handle) => Some(*handle),
         }
+    }
+
+    fn agent_composer(&self) -> Option<&AgentComposer> {
+        Some(self)
+    }
+
+    fn agent_composer_mut(&mut self) -> Option<&mut AgentComposer> {
+        Some(self)
     }
 
     fn draw(&self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
@@ -266,17 +327,19 @@ impl Component for AgentComposer {
             let cursor_row = wrapped
                 .position(self.prompt.cursor())
                 .map_or(0, |position| position.row);
-            let scroll = cursor_row.saturating_sub(body_height - 1);
+            let text_height = self.text_height();
+            let text_y = content_y + self.visible_image_rows();
+            let scroll = cursor_row.saturating_sub(text_height - 1);
             for (offset, row) in wrapped
                 .rows()
                 .iter()
                 .skip(scroll)
-                .take(body_height)
+                .take(text_height)
                 .enumerate()
             {
                 buffer.set_text(
                     content_x,
-                    content_y + offset,
+                    text_y + offset,
                     &row.text,
                     &self.theme.ui_style.popup,
                 );
@@ -378,8 +441,7 @@ impl Component for AgentComposer {
         let position = wrapped.position(self.prompt.cursor()).unwrap_or_default();
         let row = position.row;
         let column = position.column;
-        let body_height = self.body_height();
-        let scroll = row.saturating_sub(body_height.saturating_sub(1));
+        let scroll = row.saturating_sub(self.text_height().saturating_sub(1));
         let x = self
             .dialog
             .x
@@ -389,7 +451,7 @@ impl Component for AgentComposer {
         let y = self
             .dialog
             .y
-            .saturating_add(1)
+            .saturating_add(1 + self.visible_image_rows())
             .saturating_add(row.saturating_sub(scroll))
             .min(self.viewport_height.saturating_sub(1));
         Some((x, y))

@@ -31,8 +31,9 @@ impl Editor {
                 if let Some(number) = arguments.strip_prefix("essentials ") {
                     return self.learn_lesson_command(number);
                 }
-                self.last_error = Some("usage: learn [essentials [1-4]|next|restart|quit]".into());
-                Vec::new()
+                vec![Action::PrintWarning(
+                    "usage: learn [essentials [1-4]|next|restart|quit]".into(),
+                )]
             }
         }
     }
@@ -40,10 +41,9 @@ impl Editor {
     pub(super) fn learn_lesson_command(&mut self, number: &str) -> Vec<Action> {
         match number.parse().ok().and_then(Lesson::from_number) {
             Some(lesson) => vec![Action::StartLearnLessonAt(lesson.id().into())],
-            None => {
-                self.last_error = Some("choose an Essentials lesson from 1 to 4".into());
-                Vec::new()
-            }
+            None => vec![Action::PrintWarning(
+                "choose an Essentials lesson from 1 to 4".into(),
+            )],
         }
     }
 
@@ -258,7 +258,8 @@ impl Editor {
         self.waiting_key_action = None;
         self.command = Default::default();
         if let Some(panel) = session.original_panel_focus {
-            self.panel_manager.restore_panel_focus(&panel);
+            self.panel_manager
+                .restore_panel_focus(&panel, usize::from(self.size.0));
         }
         self.highlight_cache.clear();
         self.layout_cache.borrow_mut().clear();
@@ -278,7 +279,7 @@ impl Editor {
         let Some(session) = self.learn_session.as_ref() else {
             return Ok(false);
         };
-        if matches!(action, Action::Quit(_)) {
+        if matches!(action, Action::Quit(_) | Action::QuitAll(_)) {
             self.finish_learn_lesson(buffer, runtime).await?;
             return Ok(true);
         }

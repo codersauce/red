@@ -141,7 +141,11 @@ impl Editor {
                     self.keyboard_shortcuts = None;
                     return Some(match target {
                         ShortcutTarget::Editor(action) => action,
-                        ShortcutTarget::Surface(id) => if let Some(dialog) = self
+                        ShortcutTarget::Surface(id) => if let Some(event) =
+                            self.agent_composer_key(&id)
+                        {
+                            self.handle_agent_composer_event(&event)
+                        } else if let Some(dialog) = self
                             .current_dialog
                             .as_mut()
                             .filter(|dialog| dialog.has_shortcut_context())

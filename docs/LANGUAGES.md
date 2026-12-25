@@ -337,6 +337,32 @@ overrides, are not imported.
 To use Rust Glancer as an alternative Rust language server, see the
 [setup guide](RUST_GLANCER.md) and [configuration example](../examples/rust-glancer.toml).
 
+## Restart a language server
+
+If a server is stuck, gives outdated answers or has crashed, restart it without
+leaving Red:
+
+```vim
+:LspRestart
+:LspRestart rust
+```
+
+Without a name, the command restarts every server of the current file. With
+the name of a server from your configuration, it restarts that server in every
+workspace with an open file. Press Tab to complete the name. The command is also
+available as **Restart language server** in the command palette.
+
+The new process gets all open files with their current text, including unsaved
+changes, and your buffers don't change. Diagnostics from the old process
+disappear, and its late answers are ignored.
+
+Red shows a notice if a server writes the same problem to stderr after every
+edit, because its answers may then be out of date. Numbers in the line may
+differ. The notice appears after at least ten edits over 20 seconds, and it goes
+away once the server recovers or restarts. Open `:messages` for the full
+text. Servers that write a log to stderr, with a time or a level at the start of
+its lines, never cause this notice. The Red log has everything that servers write.
+
 ## Load a native Tree-sitter grammar
 
 Reuse an installed Neovim parser and its queries:

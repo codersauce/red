@@ -29,6 +29,8 @@ contents:
     dst: /usr/share/doc/red-editor/neovim.txt
   - src: ./tree-sitter-blood-MIT.txt
     dst: /usr/share/doc/red-editor/tree-sitter-blood-MIT.txt
+  - src: ./ghostty-MIT.txt
+    dst: /usr/share/doc/red-editor/ghostty-MIT.txt
 overrides:
   deb:
     depends:

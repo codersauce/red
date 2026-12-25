@@ -34,6 +34,7 @@ env:
 jobs:
   perf:
     name: Deterministic performance gate
+    # The callback budget is a time, so this always runs on the same kind of machine.
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -53,7 +54,14 @@ jobs:
 
   navigation:
     name: Native navigation replay (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' && github.event_name == 'schedule' && fromJSON(vars.WARP_USERS || '[]')[0] && 'warp-macos-latest-arm64-6x' ||
+          contains(fromJSON(vars.WARP_USERS || '[]'),
+            github.event_name == 'workflow_dispatch' && github.actor ||
+            github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login) &&
+          (matrix.os == 'macos-latest' && 'warp-macos-latest-arm64-6x' ||
+           matrix.os == 'ubuntu-latest' && 'warp-ubuntu-latest-x64-8x') || matrix.os }}
     strategy:
       fail-fast: false
       matrix:

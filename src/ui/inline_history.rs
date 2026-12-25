@@ -376,7 +376,7 @@ impl Component for InlineHistoryPanel {
         if self.confirm_forget {
             let layout = self.forget_layout();
             layout.draw(buffer, &self.theme, &self.surface_actions(), None, None);
-            layout.draw_body(buffer, &self.theme, Self::FORGET_MESSAGE, &[], 0);
+            layout.draw_body(buffer, &self.theme, Self::FORGET_MESSAGE, None, &[], 0);
         } else if height > 0 {
             ActionBar::new(&self.surface_actions())
                 .with_context(if self.searching { "SEARCH" } else { "HISTORY" })

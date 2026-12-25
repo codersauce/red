@@ -312,7 +312,7 @@ impl Editor {
                     self.close_completion_popup();
                     self.completion_snapshot = None;
                 } else {
-                    self.apply_completion(item, None, runtime).await?;
+                    self.apply_completion(item, None, buffer, runtime).await?;
                     if self.is_insert()
                         && self
                             .felix_owner()
@@ -1067,6 +1067,7 @@ impl Editor {
         if !self.config.clipboard.enabled {
             return Err("Clipboard is disabled".into());
         }
+        self.clipboard_source_panel = None;
         if name == '*' {
             self.clipboard
                 .copy_primary(&values.join(CLIPBOARD_SEPARATOR), &mut self.stdout)

@@ -3284,12 +3284,15 @@ async fn format_on_save_restores_save_as_identity_and_insert_transaction_after_s
         .undo_history
         .is_transaction_active());
 
-    let error = editor
+    // An error here would end the editor, and the unsaved text with it.
+    editor
         .test_execute_production_action(Action::SaveAs(target_file.clone()))
         .await
-        .unwrap_err();
+        .unwrap();
 
-    assert!(error.to_string().contains("injected didOpen failure"));
+    assert!(editor
+        .test_last_error()
+        .is_some_and(|message| message.contains("injected didOpen failure")));
     assert!(editor.test_is_insert());
     assert!(editor
         .test_current_buffer()
@@ -10778,7 +10781,10 @@ fn agent_scrollback_tab_focuses_a_cursor_and_visual_yank_uses_the_clipboard() {
     }
 
     assert_eq!(clipboard_text.lock().unwrap().as_deref(), Some("beta"));
-    assert_eq!(harness.last_error(), Some("4 characters yanked"));
+    assert!((0..22).any(|row| harness
+        .render_row(row)
+        .unwrap()
+        .contains("Copied 4 characters")));
     assert!(harness.render_cursor_position().is_some());
 }
 

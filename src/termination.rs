@@ -1,0 +1,116 @@
+//! Ends the editor in order when the system or another program tells it to stop.
+//!
+//! Without a handler, SIGTERM, SIGHUP and SIGINT end the process at once and leave the
+//! terminal in raw mode on the editor's screen. The handlers only leave a note. The event
+//! loop reads it, gives the terminal back and writes the recovery snapshot. If that takes
+//! too long, for example because the terminal takes no more output, a thread ends the process.
+//! It waits for nothing that can block: not for the event loop, the terminal or a lock.
+
+#[cfg(unix)]
+mod unix {
+    use std::{
+        io,
+        sync::{
+            atomic::{AtomicI32, Ordering},
+            mpsc,
+        },
+        thread,
+        time::Duration,
+    };
+
+    use nix::sys::signal::{raise, signal as set_handler, SigHandler, Signal};
+    use tokio::{
+        runtime::Builder,
+        signal::unix::{signal, SignalKind},
+        time::timeout,
+    };
+
+    /// How long the editor may take to end by itself.
+    const GRACE: Duration = Duration::from_secs(5);
+
+    /// How long it may then take to give the terminal back.
+    const RESTORE_GRACE: Duration = Duration::from_secs(1);
+
+    static REQUESTED: AtomicI32 = AtomicI32::new(0);
+
+    /// Starts to listen. `restore` gives the terminal back if the editor hangs.
+    pub fn watch(restore: fn()) -> io::Result<()> {
+        // The editor's own threads may all be busy or blocked.
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let context = runtime.enter();
+        let mut terminate = signal(SignalKind::terminate())?;
+        let mut hangup = signal(SignalKind::hangup())?;
+        let mut interrupt = signal(SignalKind::interrupt())?;
+        let mut next = async move || {
+            tokio::select! {
+                _ = terminate.recv() => Signal::SIGTERM,
+                _ = hangup.recv() => Signal::SIGHUP,
+                _ = interrupt.recv() => Signal::SIGINT,
+            }
+        };
+        drop(context);
+        thread::Builder::new()
+            .name("termination".into())
+            .spawn(move || {
+                let number = runtime.block_on(async {
+                    let first = next().await;
+                    REQUESTED.store(first as i32, Ordering::Relaxed);
+                    // A second request doesn't wait any longer.
+                    timeout(GRACE, next()).await.unwrap_or(first)
+                });
+                restore_briefly(restore);
+                end_now(number);
+            })?;
+        Ok(())
+    }
+
+    /// `restore` writes to the terminal, which can block forever, as can its lock.
+    fn restore_briefly(restore: fn()) {
+        let (done, wait) = mpsc::channel();
+        let started = thread::Builder::new().spawn(move || {
+            restore();
+            let _ = done.send(());
+        });
+        if started.is_ok() {
+            let _ = wait.recv_timeout(RESTORE_GRACE);
+        }
+    }
+
+    /// Whether the editor was told to end.
+    pub fn requested() -> bool {
+        REQUESTED.load(Ordering::Relaxed) != 0
+    }
+
+    /// After the editor has cleaned up, ends the process with the signal that it got, so
+    /// that its parent sees the real reason.
+    pub fn finish() {
+        if let Ok(number) = Signal::try_from(REQUESTED.load(Ordering::Relaxed)) {
+            end_now(number);
+        }
+    }
+
+    fn end_now(number: Signal) -> ! {
+        // SAFETY: this restores the default action and installs no Rust handler.
+        let _ = unsafe { set_handler(number, SigHandler::SigDfl) };
+        let _ = raise(number);
+        // `std::process::exit` would write what is left in the buffer of stdout.
+        // SAFETY: this ends the process without running any code of ours.
+        unsafe { nix::libc::_exit(128 + number as i32) }
+    }
+}
+
+#[cfg(unix)]
+pub use unix::{finish, requested, watch};
+
+#[cfg(not(unix))]
+pub fn watch(_restore: fn()) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn requested() -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub fn finish() {}

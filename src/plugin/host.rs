@@ -293,6 +293,7 @@ named_requests! {
         },
         OpenScratchBuffer {
             request_id: RequestId,
+            plugin: String,
             name: String,
             text: String,
             syntax: Option<String>,
@@ -309,6 +310,7 @@ named_requests! {
             side: Option<String>,
         },
         CloseScratchBuffer {
+            plugin: String,
             buffer_index: usize,
         },
         GetViewportLayout {

@@ -1124,17 +1124,9 @@ impl super::Editor {
                 cell.style.fg = Some(alert_color(&self.theme, gutter.kind));
             }
         }
-        let Some(label) = alert.label else {
+        let Some((label, local)) = self.markdown_alert_label(window, segment, line, alert) else {
             return;
         };
-        if !segment.first_segment || label.byte > line.len() {
-            return;
-        }
-        let column = display_width_with_tabs(&line[..label.byte], tab_width);
-        if !segment.hides_source_column(column) || column < segment.start_col {
-            return;
-        }
-        let local = segment.visual_offset + segment.visible_columns_before(column);
         if local >= width {
             return;
         }
@@ -1145,6 +1137,46 @@ impl super::Editor {
             ..Style::default()
         };
         buffer.set_text(x + local, y, label.kind.label(), &style);
+    }
+
+    /// The label that replaces this row's marker, and the column where it starts.
+    fn markdown_alert_label(
+        &self,
+        window: &crate::window::Window,
+        segment: &LineSegment,
+        line: &str,
+        alert: &AlertLine,
+    ) -> Option<(AlertLabel, usize)> {
+        let label = alert.label?;
+        if !segment.first_segment || label.byte > line.len() {
+            return None;
+        }
+        let tab_width = self.tab_stops_for_buffer_index(window.buffer_index);
+        let column = display_width_with_tabs(&line[..label.byte], tab_width);
+        (segment.hides_source_column(column) && column >= segment.start_col).then(|| {
+            (
+                label,
+                segment.visual_offset + segment.visible_columns_before(column),
+            )
+        })
+    }
+
+    /// Column after the label, which is wider than what is left of its source text. Zero
+    /// without a label.
+    pub(super) fn markdown_alert_label_end(
+        &self,
+        window: &crate::window::Window,
+        segment: &LineSegment,
+        line: &str,
+    ) -> usize {
+        self.markdown_alert_map(window)
+            .and_then(|alerts| {
+                let alert = alerts.line(segment.line)?;
+                self.markdown_alert_label(window, segment, line, alert)
+            })
+            .map_or(0, |(label, start)| {
+                start + crate::unicode_utils::display_width(label.kind.label())
+            })
     }
 
     fn markdown_html_map(&self, window: &crate::window::Window) -> Option<Arc<HtmlMap>> {
@@ -1724,6 +1756,24 @@ mod tests {
             .lines()
             .position(|line| line == text)
             .unwrap_or_else(|| panic!("missing line {text}"))
+    }
+
+    #[test]
+    fn a_problem_is_shown_after_the_label_of_an_alert() {
+        let mut editor = markdown_editor("notes.md", "intro\n> [!IMPORTANT]\n> text\n", 80, 10);
+        let uri = editor.current_uri().unwrap().unwrap();
+        let problem = serde_json::from_value(serde_json::json!({
+            "range": {
+                "start": { "line": 1, "character": 0 },
+                "end": { "line": 1, "character": 4 },
+            },
+            "message": "later",
+        }))
+        .unwrap();
+        editor.diagnostics.insert(uri, vec![problem]);
+        let row = content_rows(&mut editor)[1].clone();
+        assert!(row.starts_with("◆ Important "), "{row}");
+        assert!(row.contains("later"), "{row}");
     }
 
     #[tokio::test]

@@ -134,6 +134,7 @@ enum Source {
     Choices(Vec<String>),
     Files,
     Syntax,
+    Servers,
 }
 
 fn choices(values: &[&str]) -> Source {
@@ -164,6 +165,7 @@ fn builtin_source(name: &str, argument_index: usize) -> Option<Source> {
         | "InlineHistoryExport" => Some(Source::Files),
         _ if argument_index != 0 => None,
         "syntax" | "syn" | "ft" => Some(Source::Syntax),
+        "LspRestart" => Some(Source::Servers),
         "set" => Some(choices(command::SET_OPTIONS)),
         "languages" => Some(choices(command::LANGUAGE_COMMANDS)),
         "Copilot" => Some(Source::Choices(
@@ -206,6 +208,7 @@ pub(crate) fn complete(
     plugins: &[RegisteredPluginCommand],
     model: EditingModel,
     language_matches: impl FnOnce(&str) -> Vec<String>,
+    server_names: impl FnOnce() -> Vec<String>,
 ) {
     if let Some(mut current) = state.take() {
         if current.candidates.len() > 1 {
@@ -246,7 +249,10 @@ pub(crate) fn complete(
     let Some(context) = ArgumentContext::parse_at(completion_line, offset) else {
         return;
     };
-    let argument_source = source(&context, plugins, model);
+    let argument_source = match source(&context, plugins, model) {
+        Some(Source::Servers) => Some(Source::Choices(server_names())),
+        source => source,
+    };
     let command_name = context.command.trim_end_matches('!');
     let accepts_bare_arguments = command_name.len() == 1
         || command_palette::BUILTIN_COLON_COMMANDS
@@ -322,7 +328,7 @@ pub(crate) fn complete(
                 candidates.dedup();
                 candidates
             }
-            None => return,
+            Some(Source::Servers) | None => return,
         };
         (replacement, needs_leading_space, candidates)
     };
@@ -401,6 +407,7 @@ mod tests {
                     .map(str::to_string)
                     .collect()
             },
+            || vec!["eslint".into(), "rust".into()],
         );
     }
 
@@ -435,6 +442,10 @@ mod tests {
             ("Copilot Enable", "Copilot Enable"),
             ("copilot en", "copilot en"),
             ("languages re", "languages reload"),
+            ("LspRe", "LspRestart"),
+            ("LspRestart ", "LspRestart eslint"),
+            ("LspRestart ru", "LspRestart rust"),
+            ("LspRestart rust ", "LspRestart rust "),
             ("set norn", "set nornu"),
             ("se norn", "se nornu"),
             ("set rnu ", "set rnu "),
@@ -562,6 +573,7 @@ mod tests {
             &[],
             EditingModel::Helix,
             |_| Vec::new(),
+            Vec::new,
         );
         let paths: Vec<_> = command::helix_split::paths(&line[3..])
             .map(|argument| argument.value)
