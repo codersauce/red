@@ -722,14 +722,18 @@ impl super::Editor {
             return;
         }
         let mut images = self.images.borrow_mut();
-        if images.terminal.probe() {
-            images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
-        }
+        images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
+        images.terminal.probe();
     }
 
     /// Takes in images that finished loading. Returns whether to draw again.
     pub(super) fn poll_images(&self) -> bool {
-        self.images.borrow_mut().store.poll()
+        let mut images = self.images.borrow_mut();
+        let news = images.terminal.poll_viewers();
+        if news {
+            images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
+        }
+        images.store.poll() || news
     }
 
     pub(super) fn begin_image_frame(&self, repaint: Repaint) {

@@ -160,7 +160,9 @@ fn read_supports_keyboard_enhancement_raw() -> io::Result<bool> {
 
     loop {
         match poll_internal(
-            Some(Duration::from_millis(2000)),
+            // Red has usually waited 500 ms for the answers about images before this,
+            // so a terminal that never answers costs two seconds in all.
+            Some(Duration::from_millis(1500)),
             &KeyboardEnhancementFlagsFilter,
         ) {
             Ok(true) => {

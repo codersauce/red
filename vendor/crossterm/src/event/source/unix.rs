@@ -145,6 +145,31 @@ mod tests {
     }
 
     #[test]
+    fn red_reads_a_paste_split_at_any_byte_as_one_event() {
+        let input = b"\x1b[200~dd\r\x1b[?0u\x1b[201~";
+        for split in 1..input.len() {
+            let mut parser = Parser::default();
+            parser.advance(&input[..split], true);
+            assert_eq!(parser.next(), None, "split {}", split);
+            parser.advance(&input[split..], false);
+            let paste = InternalEvent::Event(Event::Paste("dd\r\x1b[?0u".into()));
+            assert_eq!(parser.next(), Some(paste), "split {}", split);
+            assert_eq!(parser.next(), None);
+        }
+    }
+
+    #[test]
+    fn red_reads_a_lone_escape_before_a_later_key() {
+        let mut parser = Parser::default();
+        parser.advance(b"\x1b", true);
+        assert!(parser.prefix_deadline.is_some());
+        parser.prefix_deadline = Some(Instant::now());
+        assert_eq!(parser.next_after_timeout(), Some(key(KeyCode::Esc)));
+        parser.advance(b":", false);
+        assert_eq!(parser.next(), Some(key(KeyCode::Char(':'))));
+    }
+
+    #[test]
     fn red_replays_ambiguous_prefixes_as_keys() {
         let alt_bracket = InternalEvent::Event(Event::Key(KeyEvent::new(
             KeyCode::Char(']'),
