@@ -8293,22 +8293,20 @@ impl Editor {
             "inline target exceeds the 64 KiB limit"
         );
         anyhow::ensure!(!target.contains('\0'), "inline target contains binary data");
-        // Around a selection in a terminal is output the user did not choose to send.
-        let around = if self.current_buffer().terminal {
-            0
-        } else {
-            CONTEXT_LINES
-        };
-        let first_line = range.start.line.saturating_sub(around);
+        let first_line = range.start.line.saturating_sub(CONTEXT_LINES);
         let target_last_line = range.end.line.saturating_sub(usize::from(
             range.end.character == 0 && range.end.line > range.start.line,
         ));
         let last_line = target_last_line
-            .saturating_add(around)
+            .saturating_add(CONTEXT_LINES)
             .min(self.current_buffer().len());
-        let surrounding_source = self
-            .current_buffer()
-            .line_range_contents(first_line, last_line.saturating_add(1));
+        let surrounding_source = if self.current_buffer().terminal {
+            // The user did not choose to send the rest, not even of the same line.
+            "(not shared: terminal output)\n".to_string()
+        } else {
+            self.current_buffer()
+                .line_range_contents(first_line, last_line.saturating_add(1))
+        };
         let surrounding = truncate_chars(&surrounding_source, MAX_CONTEXT_CHARS);
         let file = safe_context["file"].as_str().unwrap_or("[No Name]");
         let workspace = get_workspace_path();
@@ -33132,6 +33130,22 @@ mod test {
             inline.contains("ok") && !inline.contains("secret"),
             "{inline}"
         );
+
+        // Nor the rest of the line, when only a part of it is selected.
+        let part = TextRange {
+            start: TextPosition::new(0, 0),
+            end: TextPosition::new(0, 5),
+        };
+        let inline = editor.inline_assist_context(part).unwrap();
+        assert!(
+            inline.contains("TOKEN") && !inline.contains("secret"),
+            "{inline}"
+        );
+        editor.mode = Mode::Visual;
+        editor.selection = Some(Rect::new(0, 0, 4, 0));
+        let context = editor.agent_context_payload();
+        assert!(context["text"].as_str().unwrap().contains("TOKEN"));
+        assert!(!context.to_string().contains("secret"), "{context}");
 
         // The agent asks by itself while the user copies a line.
         editor.selection = Some(Rect::new(0, 0, 1, 0));

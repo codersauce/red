@@ -290,9 +290,12 @@ async fn a_shell_handed_over_runs_whole_lines_until_it_is_taken_back() {
 async fn nothing_runs_if_the_prompt_does_not_show_the_line() {
     let mut s = Shell::new().await;
     s.type_text("stty -echo\n");
-    s.until(|s| s.pane().is_idle() && s.text().contains("stty"))
-        .await;
-    std::thread::sleep(Duration::from_millis(100));
+    let first = s.pane().session.position().cursor.0;
+    s.until(|s| {
+        let is_next = s.pane().session.position().cursor.0 > first;
+        is_next && s.pane().is_idle() && s.pane().session.prompt().is_some()
+    })
+    .await;
     s.hand_over();
     let reply = s.run("echo unseen > /dev/null; echo ran");
     let error = s.reply(reply).await.unwrap_err();
@@ -382,7 +385,8 @@ async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
         assert!(error.contains("before the command ran"), "{error}");
         // The user gets a clean prompt, and longer than the typing takes nothing runs.
         s.type_text("echo mi''ne\n");
-        s.until(|s| s.text().contains("\nmine")).await;
+        // A late prompt can end up in front of it.
+        s.until(|s| s.text().contains("mine")).await;
         std::thread::sleep(TYPING + Duration::from_millis(100));
         s.until(|_| true).await;
         assert!(!s.text().contains("misplaced"), "{}", s.text());
@@ -392,6 +396,86 @@ async fn a_command_that_did_not_start_never_runs_after_the_user_takes_over() {
         s.until(|s| s.pane().is_idle() && !s.text().contains("mine"))
             .await;
     }
+}
+
+/// The reply closes when the user stops the turn.
+#[tokio::test]
+async fn a_command_that_did_not_start_never_runs_after_the_turn_is_stopped() {
+    let mut s = Shell::new().await;
+    for typed in [false, true] {
+        s.type_text("draft");
+        s.until(|s| s.text().ends_with("draft")).await;
+        s.hand_over();
+        let reply = s.run("echo mis''placed");
+        if typed {
+            s.until(|s| s.text().contains("mis''placed")).await;
+        }
+        drop(reply);
+        let stopped = Instant::now();
+        let enough = CLEARING + TYPING + Duration::from_millis(200);
+        s.until(|_| stopped.elapsed() > enough).await;
+        assert!(!s.text().contains("misplaced"), "{}", s.text());
+        assert!(s.pane().job.is_none());
+
+        // The terminal is still the agent's, with a clean prompt.
+        let reply = s.run("echo fi''ne");
+        let report = s.reply(reply).await.unwrap();
+        assert!(
+            report["output"].as_str().unwrap().contains("\nfine"),
+            "{report}"
+        );
+        s.take_back().await;
+        s.type_text("clear\n");
+        s.until(|s| s.pane().is_idle() && !s.text().contains("fine"))
+            .await;
+    }
+}
+
+#[tokio::test]
+async fn a_command_stopped_by_the_agent_before_it_started_never_runs() {
+    let mut s = Shell::new().await;
+    s.type_text("draft");
+    s.until(|s| s.text().ends_with("draft")).await;
+    s.hand_over();
+    let reply = s.run("echo mis''placed");
+    let stop = s.h.call("stop_terminal", json!({"terminal": "@shell"}));
+    let error = s.reply(reply).await.unwrap_err();
+    assert!(error.contains("stopped before it ran"), "{error}");
+    assert!(s.reply(stop).await.is_ok());
+    let stopped = Instant::now();
+    s.until(|_| stopped.elapsed() > CLEARING + TYPING * 2).await;
+    assert!(!s.text().contains("misplaced"), "{}", s.text());
+}
+
+/// Such as one that asks Git first, or any on a busy computer.
+#[tokio::test]
+async fn a_command_waits_for_a_prompt_that_is_slow_to_return() {
+    let mut s = Shell::new().await;
+    s.type_text("PS1='$(sleep 0.3)slow $ '\n");
+    s.until(|s| s.pane().is_idle() && s.text().contains("\nslow"))
+        .await;
+    s.type_text("draft");
+    s.until(|s| s.text().ends_with("draft")).await;
+    s.hand_over();
+    let reply = s.run("echo fi''ne");
+    let report = s.reply(reply).await.unwrap();
+    assert!(
+        report["output"].as_str().unwrap().contains("fine"),
+        "{report}"
+    );
+}
+
+/// Otherwise stopping the turn could no longer reach a command that has yet to start.
+#[tokio::test]
+async fn the_agent_hears_that_a_command_runs_only_once_it_does() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let call = json!({"command": "sleep 5", "terminal": "@shell", "wait_seconds": 0});
+    let reply = s.h.call("run_in_terminal", call);
+    let report = s.reply(reply).await.unwrap();
+    assert_eq!(report["status"], "running", "{report}");
+    let step = s.pane().job.as_ref().map(|job| job.step);
+    assert!(matches!(step, Some(Step::Running(..))), "{step:?}");
 }
 
 /// Without marks, only what looks like the prompt says that the shell is back.

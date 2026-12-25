@@ -21,12 +21,15 @@ use crate::{
     ui::{Confirmation, ConfirmationChoice},
 };
 
+const TAKEN_BACK: &str = "the user took the terminal back before the command ran";
 /// Time for a line to appear at the prompt letter by letter, before Enter.
 const TYPING: Duration = Duration::from_millis(400);
 /// Time a shell gets to show the line that was put at its prompt.
 const ECHO_WAIT: Duration = Duration::from_secs(2);
 /// A prompt redraws after Ctrl-C.
 const CLEARING: Duration = Duration::from_millis(150);
+/// Further time for a slow one. Some shells show nothing new, if their line was empty.
+const SLOW_PROMPT: Duration = Duration::from_secs(1);
 /// Quiet time after which a shell that does not report the end of a command is done.
 const SETTLED: Duration = Duration::from_millis(500);
 
@@ -42,6 +45,8 @@ pub(super) struct Job {
     line: String,
     /// What the prompt said before the line.
     prompt: Option<String>,
+    /// Row and text of the prompt when Ctrl-C cleared it.
+    cleared: Option<(usize, String)>,
     step: Step,
     started: Instant,
     waiters: Vec<Waiter>,
@@ -76,6 +81,10 @@ impl Drop for Job {
 impl Job {
     fn is_running(&self) -> bool {
         !matches!(self.step, Step::Ended { .. })
+    }
+
+    fn has_started(&self) -> bool {
+        !matches!(self.step, Step::Clearing(_) | Step::Typed(..))
     }
 }
 
@@ -192,13 +201,13 @@ impl TerminalPane {
     }
 
     /// Drops a command that is not running yet, and its text at the prompt.
-    fn drop_waiting_job(&mut self) {
+    fn drop_waiting_job(&mut self, reason: &str) {
         match self.job.as_ref().map(|job| job.step) {
             Some(Step::Typed(..)) => self.session.interrupt(),
             Some(Step::Clearing(_)) => {}
             _ => return,
         }
-        self.fail_job("the user took the terminal back before the command ran");
+        self.fail_job(reason);
     }
 
     /// Moves the agent's command along.
@@ -211,8 +220,12 @@ impl TerminalPane {
         let since = |at| now.saturating_duration_since(at);
         match job.step {
             Step::Clearing(until) => {
-                if now >= until {
-                    let from = self.session.position().cursor;
+                let from = self.session.position().cursor;
+                let is_clear = job.cleared.as_ref().is_none_or(|(row, text)| {
+                    let prompt = self.session.prompt();
+                    prompt.is_some_and(|prompt| from.0 != *row || !prompt.starts_with(text))
+                });
+                if now >= until && (is_clear || now >= until + SLOW_PROMPT) {
                     job.prompt = self.session.prompt();
                     self.session.enter_command(&job.line);
                     job.step = Step::Typed(now, from);
@@ -399,15 +412,19 @@ impl Editor {
             "{name} is busy; wait for it with read_terminal"
         );
         let mut ready = now;
+        let mut cleared = None;
         // A `read` of the shell's own would take the command as its answer.
         if pane.session.was_typed_in() || !pane.session.edits_line() {
             // What was typed stays in sight, above the new prompt.
+            let row = pane.session.position().cursor.0;
+            cleared = Some((row, pane.session.prompt().unwrap_or_default()));
             pane.session.interrupt();
             ready += CLEARING;
         }
         pane.job = Some(Job {
             line: command,
             prompt: None,
+            cleared,
             step: Step::Clearing(ready),
             started: now,
             waiters: Vec::new(),
@@ -423,7 +440,11 @@ impl Editor {
                 pane.job.as_ref().is_some_and(Job::is_running),
                 "you have no command running in {name}"
             );
-            pane.session.interrupt();
+            if pane.job.as_ref().is_some_and(Job::has_started) {
+                pane.session.interrupt();
+            } else {
+                pane.drop_waiting_job("the command was stopped before it ran");
+            }
         }
         Ok(id)
     }
@@ -538,6 +559,13 @@ impl Editor {
                 self.end_share(id);
                 continue;
             }
+            let is_stopped = pane
+                .job
+                .as_ref()
+                .is_some_and(|job| job.waiters.iter().any(|waiter| waiter.reply.is_expired()));
+            if is_stopped {
+                pane.drop_waiting_job("the user stopped the turn before the command ran");
+            }
             if let Err(error) = pane.step_job(now, still) {
                 pane.fail_job(&format!("{error:#}"));
             }
@@ -558,10 +586,12 @@ impl Editor {
             let is_settled = !job.is_running()
                 || job.asking.is_some()
                 || has_control != Some(TerminalAccess::Run);
+            // Until the command starts, stopping the turn has to reach it.
+            let has_started = job.has_started();
             let asks_now = job.asking == Some(now);
             let mut due = Vec::new();
             for waiter in std::mem::take(&mut job.waiters) {
-                if is_settled || now >= waiter.until {
+                if is_settled || has_started && now >= waiter.until {
                     due.push(waiter);
                 } else {
                     job.waiters.push(waiter);
@@ -682,7 +712,7 @@ impl Editor {
         let Some(pane) = self.terminals.pane_mut(id) else {
             return;
         };
-        pane.drop_waiting_job();
+        pane.drop_waiting_job(TAKEN_BACK);
         pane.share = None;
         pane.handoff = None;
         pane.session.set_read_only(false);
@@ -703,7 +733,7 @@ impl Editor {
         };
         let message = if share.access == TerminalAccess::Run {
             share.access = TerminalAccess::Read;
-            pane.drop_waiting_job();
+            pane.drop_waiting_job(TAKEN_BACK);
             pane.session.set_read_only(false);
             pane.handoff = Some(Instant::now());
             self.name_terminal(id);

@@ -128,6 +128,20 @@ impl Harness {
         self.until_row("ready").await;
     }
 
+    /// Opens the user's shell. Keys sent before its prompt shows are echoed twice.
+    async fn open_shell(&mut self) {
+        self.run(Action::OpenTerminal).await;
+        self.until_prompt().await;
+    }
+
+    async fn until_prompt(&mut self) {
+        self.until("an idle prompt", |red| {
+            let has_prompt = |row: &String| row.ends_with(['$', '#']);
+            red.editor.busy_terminals().is_empty() && red.rows().iter().any(has_prompt)
+        })
+        .await;
+    }
+
     fn windows(&self) -> usize {
         self.editor.window_manager.window_count()
     }
@@ -191,11 +205,7 @@ async fn helix_keys_drive_terminals_too() {
     red.ctrl('w').await;
     red.press(KeyCode::Char('T'), KeyModifiers::SHIFT).await;
     assert!(red.in_terminal());
-    red.until("an idle prompt", |red| {
-        let has_prompt = |row: &String| row.ends_with(['$', '#']);
-        red.editor.busy_terminals().is_empty() && red.rows().iter().any(has_prompt)
-    })
-    .await;
+    red.until_prompt().await;
     red.line("echo a$((1+1))b").await;
     red.until_row("a2b").await;
     red.ctrl('w').await;
@@ -385,11 +395,7 @@ async fn running_programs_guard_quit_and_delete() {
 #[tokio::test]
 async fn an_idle_shell_does_not_block_quitting() {
     let mut red = Harness::new();
-    red.run(Action::OpenTerminal).await;
-    red.until("an idle prompt", |red| {
-        red.editor.busy_terminals().is_empty()
-    })
-    .await;
+    red.open_shell().await;
     red.run(Action::ToggleTerminal).await;
     let quits = red
         .editor
@@ -403,7 +409,7 @@ async fn an_idle_shell_does_not_block_quitting() {
 async fn exiting_the_shell_closes_its_window_and_returns() {
     let mut red = Harness::new();
     let source = red.editor.window().id;
-    red.run(Action::OpenTerminal).await;
+    red.open_shell().await;
     red.line("exit").await;
     red.until("the window to close", |red| red.windows() == 1)
         .await;
@@ -415,7 +421,7 @@ async fn exiting_the_shell_closes_its_window_and_returns() {
 #[tokio::test]
 async fn a_shell_that_exits_in_the_only_window_leaves_a_buffer() {
     let mut red = Harness::new();
-    red.run(Action::OpenTerminal).await;
+    red.open_shell().await;
     red.run(Action::OnlyWindow).await;
     red.line("exit").await;
     red.until("the terminal to go", |red| !red.in_terminal())
@@ -537,7 +543,7 @@ async fn a_program_that_tracks_the_mouse_receives_it() {
 #[tokio::test]
 async fn the_terminal_follows_its_window_size() {
     let mut red = Harness::new();
-    red.run(Action::OpenTerminal).await;
+    red.open_shell().await;
     red.run(Action::OnlyWindow).await;
     let (_, _, cols, rows) = red.editor.terminal_area(red.editor.window());
     red.line("stty size").await;
