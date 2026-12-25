@@ -163,12 +163,30 @@ fn a_reply_names_no_file_on_another_computer() {
 fn a_workspace_on_another_computer_shows_its_own_pictures() {
     let base = Path::new(r"\\host.example\share\work");
     let files = markdown_files(
-        "![a](a.png) ![b](/b.png) ![c](//host.example/share/c.png)",
+        "![a](a.png) ![b](/b.png) ![c](//host.example/share/c.png) ![d](//host.example/other/d.png)",
         base,
     );
-    let own = [base.join("a.png"), r"\\host.example\share\b.png".into()];
+    let own = [
+        base.join("a.png"),
+        r"\\host.example\share\b.png".into(),
+        r"\\host.example\share\c.png".into(),
+    ];
     assert_eq!(files, own.map(ImageSource::File));
-    let verbatim = Path::new(r"\\?\C:\work");
-    let files = markdown_files("![a](a.png)", verbatim);
-    assert_eq!(files, [ImageSource::File(verbatim.join("a.png"))]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_drive_can_be_written_as_windows_does() {
+    for base in [r"C:\work", r"\\?\C:\work"] {
+        for picture in [
+            "a.png",
+            "C:/work/a.png",
+            "<//?/C:/work/a.png>",
+            r"<%5C%5C?%5CC:%5Cwork%5Ca.png>",
+        ] {
+            let files = markdown_files(&format!("![a]({picture})"), Path::new(base));
+            let own = ImageSource::File(r"C:\work\a.png".into());
+            assert_eq!(files, [own], "{picture} from {base}");
+        }
+    }
 }

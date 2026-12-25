@@ -61,6 +61,7 @@ pub mod keyboard;
 pub mod language;
 pub mod language_tools;
 mod learn;
+mod local_paths;
 pub mod logger;
 pub mod lsp;
 pub mod markdown_fence;

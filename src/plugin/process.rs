@@ -13,7 +13,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ffi::OsString,
     io::{BufRead, BufReader, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender, SyncSender},
     thread,
@@ -25,6 +25,8 @@ use uuid::Uuid;
 
 use crate::config::PluginPermissions;
 
+/// A Git directory that never is one.
+const NO_REPOSITORY: &str = if cfg!(windows) { "NUL" } else { "/dev/null" };
 const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub const MAX_PROCESSES_PER_PLUGIN: usize = 16;
 const MAX_PENDING_PROCESS_EVENTS: usize = 16;
@@ -213,6 +215,11 @@ impl ProcessManager {
             );
             command.env(key, value);
         }
+        let cwd = options.cwd.as_deref().unwrap_or(Path::new("."));
+        if is_git(&options.command) && !crate::utils::git_stays_local(cwd) {
+            // As in a folder without a repository, Git then says that there is none.
+            command.env("GIT_DIR", NO_REPOSITORY);
+        }
         if let Some(cwd) = options.cwd {
             command.current_dir(cwd);
         }
@@ -381,6 +388,12 @@ impl ProcessManager {
             self.pending_events.push_back(event);
         }
     }
+}
+
+fn is_git(command: &str) -> bool {
+    Path::new(command)
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("git"))
 }
 
 fn is_allowed_environment_key(key: &str) -> bool {
@@ -612,6 +625,35 @@ mod tests {
                 ..PluginPermissions::default()
             },
         )]))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_runs_with_a_local_repository() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (repo, checkout) = (folder.join("repo"), folder.join("checkout"));
+        let made = Command::new("git").args(["init", "-q"]).arg(&repo).status();
+        assert!(made.unwrap().success());
+        std::fs::create_dir(&checkout).unwrap();
+        let git = repo.join(".git").display().to_string();
+        // `//tmp/x` is the same place here, written like a share.
+        for (pointer, code) in [(git.clone(), 0), (format!("/{git}"), 128)] {
+            std::fs::write(checkout.join(".git"), format!("gitdir: {pointer}\n")).unwrap();
+            let mut manager = manager_with_commands(&["git"]);
+            let options = ProcessSpawnOptions {
+                command: "git".to_string(),
+                args: vec!["rev-parse".to_string(), "--git-dir".to_string()],
+                cwd: Some(checkout.clone()),
+                ..ProcessSpawnOptions::default()
+            };
+            manager.spawn("test", options).unwrap();
+            let events = collect_until_exit(&mut manager);
+            let exited = events.iter().any(
+                |event| matches!(event, ProcessEvent::Exit { code: got, .. } if *got == Some(code)),
+            );
+            assert!(exited, "{pointer}: {events:?}");
+        }
     }
 
     fn collect_until_exit(manager: &mut ProcessManager) -> Vec<ProcessEvent> {

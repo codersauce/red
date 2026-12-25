@@ -303,6 +303,32 @@ async fn a_link_asks_first_from_every_mode_and_window() {
 }
 
 #[tokio::test]
+async fn a_link_to_another_computer_asks_first() {
+    for (link, asks) in [
+        ("//host.example/share/a.md", true),
+        (r"\\\\host.example\share\a.md", true),
+        ("/%5Chost.example/share/a.md#top", true),
+        ("missing.md", false),
+        ("../missing.md", false),
+    ] {
+        let mut h = Harness::new();
+        let text = format!("[notes]({link})\n\ntext\n");
+        h.show("/private/place/a.md", &text).await;
+        h.run(Action::MoveTo(2, 1)).await;
+        h.ask("open the link").await;
+        h.answer(">do editor.follow_link\nOpened.").await;
+        let rows = h.rows();
+        let asking = h.editor.guide.consent.asking.is_some();
+        assert_eq!(asking, asks, "{link}: {rows:#?}");
+        assert_eq!(
+            h.shows("leads to another computer"),
+            asks,
+            "{link}: {rows:#?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_long_question_starts_with_the_worst_and_hides_nothing() {
     let mut h = Harness::new();
     h.screen = RenderBuffer::new(WIDTH, 20, &Style::default());
@@ -373,6 +399,22 @@ async fn the_menu_is_not_opened_on_a_command_that_has_to_ask() {
         .await;
     assert!(h.shows("Balance"), "{:#?}", h.rows());
     assert!(!h.shows("Force quit"), "{:#?}", h.rows());
+
+    // Enter would follow the link under the cursor.
+    for (link, stays) in [("//host.example/share/a.md", false), ("a.md", true)] {
+        let mut h = Harness::new();
+        h.show("/private/place/b.md", &format!("[notes]({link})\n"))
+            .await;
+        h.ask("which commands are there").await;
+        h.answer(">do editor.command_palette | follow link\nHere.")
+            .await;
+        assert!(h.editor.current_dialog.is_some());
+        let rows = h.rows();
+        let chosen = rows
+            .iter()
+            .any(|row| row.contains('›') && row.contains("Follow link"));
+        assert_eq!(chosen, stays, "{link}: {rows:#?}");
+    }
 }
 
 #[tokio::test]

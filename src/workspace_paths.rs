@@ -213,7 +213,7 @@ fn workspace_walker(root: &Path, options: WorkspacePathOptions) -> WalkBuilder {
         .ignore(honor_ignores)
         .git_ignore(honor_ignores)
         .git_global(honor_ignores)
-        .git_exclude(honor_ignores)
+        .git_exclude(honor_ignores && crate::utils::git_stays_local(root))
         .follow_links(false)
         .filter_entry(not_vcs_metadata);
     builder

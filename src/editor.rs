@@ -98,6 +98,7 @@ mod pack_tools;
 mod package_actions;
 mod rust_analyzer_recovery;
 mod server_setup;
+use crate::local_paths::local_path;
 use crate::perf;
 use crate::workspace_access::{
     agent_context_path_is_ignored, agent_context_path_is_sensitive, ensure_agent_writable_path,
@@ -266,8 +267,8 @@ use crate::{
         TextPosition, TextRange,
     },
     utils::{
-        expand_user_path, get_workspace_path, git_checkout_root, normalized_file_path,
-        same_file_path, FileIdentities,
+        expand_user_path, get_workspace_path, git_checkout_root, git_common_directory,
+        git_directory, git_stays_local, normalized_file_path, same_file_path, FileIdentities,
     },
     whats_new::ReleaseNotes,
     window::{
@@ -30821,7 +30822,9 @@ async fn git_status_output(
 fn git_status_root(path: &str) -> Option<String> {
     let search_dir = git_search_dir(path);
     let directory = Path::new(&search_dir).canonicalize().ok()?;
-    git_checkout_root(&directory).map(|root| root.to_string_lossy().into_owned())
+    git_checkout_root(&directory)
+        .filter(|root| git_stays_local(root))
+        .map(|root| root.to_string_lossy().into_owned())
 }
 
 fn git_status_payload(root: &str, output: std::process::Output) -> Value {
@@ -30927,18 +30930,8 @@ fn git_status_fingerprint(root: &Path) -> Option<u64> {
         }
     }
 
-    let marker = root.join(".git");
-    let git_directory = if marker.is_dir() {
-        marker
-    } else {
-        let pointer = fs::read_to_string(&marker).ok()?;
-        let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-        root.join(target).canonicalize().ok()?
-    };
-    let common_directory = fs::read_to_string(git_directory.join("commondir"))
-        .ok()
-        .map(|target| git_directory.join(target.trim()))
-        .unwrap_or_else(|| git_directory.clone());
+    let git_directory = git_directory(root)?.canonicalize().ok()?;
+    let common_directory = git_common_directory(&git_directory)?;
     for path in [
         git_directory.join("index"),
         git_directory.join("HEAD"),
@@ -30956,7 +30949,7 @@ fn git_status_fingerprint(root: &Path) -> Option<u64> {
     if let Ok(head) = fs::read_to_string(git_directory.join("HEAD")) {
         head.hash(&mut hasher);
         if let Some(reference) = head.trim().strip_prefix("ref: ") {
-            let reference = common_directory.join(reference);
+            let reference = local_path(Path::new(reference), &common_directory)?;
             if let Ok(metadata) = fs::symlink_metadata(reference) {
                 hash_git_status_metadata(&metadata, &mut hasher);
             }

@@ -49,7 +49,7 @@ pub(crate) fn scan(
         .ignore(filtered)
         .git_ignore(filtered)
         .git_global(filtered)
-        .git_exclude(filtered)
+        .git_exclude(filtered && crate::utils::git_stays_local(scan_path))
         .follow_links(false)
         .filter_entry(move |entry| {
             !filtered
@@ -126,5 +126,25 @@ mod tests {
                 "kind": "file"
             }])
         );
+    }
+
+    #[test]
+    fn a_listing_uses_the_excludes_of_a_local_repository() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (checkout, git) = (folder.join("checkout"), folder.join("git"));
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir_all(git.join("info")).unwrap();
+        std::fs::write(git.join("commondir"), ".\n").unwrap();
+        std::fs::write(git.join("info/exclude"), "excluded\n").unwrap();
+        std::fs::write(checkout.join("excluded"), "").unwrap();
+        // `//tmp/x` is the same place here, written like a share.
+        for (slash, listed) in [("", 0), ("/", 1)] {
+            let pointer = format!("gitdir: {slash}{}\n", git.display());
+            std::fs::write(checkout.join(".git"), pointer).unwrap();
+            let (entries, error) = scan(&checkout, &checkout, true);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(entries.len(), listed, "{entries:?}");
+        }
     }
 }

@@ -233,6 +233,7 @@ fn list_file_paths(
     let started = Instant::now();
     let mut truncated = false;
     for entry in WalkBuilder::new(root)
+        .git_exclude(crate::utils::git_stays_local(root))
         .follow_links(false)
         .hidden(false)
         .filter_entry(|entry| {

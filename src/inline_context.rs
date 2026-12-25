@@ -262,6 +262,7 @@ impl InlineContextSnapshot {
         let mut files = BTreeSet::new();
         let mut truncated = false;
         for (index, entry) in ignore::WalkBuilder::new(&self.root)
+            .git_exclude(crate::utils::git_stays_local(&self.root))
             .follow_links(false)
             .hidden(false)
             .filter_entry(|entry| {
@@ -468,6 +469,10 @@ fn bounded_text(text: &str, limit: usize) -> &str {
 
 /// Only fixed read-only Git plumbing is used: no shell, diff driver, hook, or fetch.
 async fn git_output(root: &Path, args: &[&str], limit: usize) -> Result<Vec<u8>> {
+    ensure!(
+        crate::utils::git_stays_local(root),
+        "the Git repository is on another computer"
+    );
     timeout(Duration::from_secs(5), async {
         let mut child = Command::new("git")
             .arg("--no-optional-locks")

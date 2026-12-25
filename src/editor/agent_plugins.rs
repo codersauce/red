@@ -5,6 +5,7 @@ use super::{
 use crate::{
     agent_tools::{EditorToolCall, EditorToolRequest, PendingEditorTool},
     plugin::author::{self, Job},
+    workspace_access::resolve_agent_file_or_directory,
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -110,8 +111,7 @@ impl Editor {
                 }))
             }
             EditorToolCall::PluginCheck { path, tests } => {
-                let resolved =
-                    resolve_agent_tool_path_kind(&root, path, root.join(path).is_dir(), sensitive)?;
+                let resolved = resolve_agent_file_or_directory(&root, path, sensitive)?;
                 ensure!(
                     resolved.is_dir() || is_source(&resolved),
                     "expected a Lua file or package directory"

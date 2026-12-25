@@ -438,6 +438,7 @@ fn workspace_files(root: &Path, registry: &LanguageRegistry, stop: &AtomicBool) 
     let mut files = Vec::new();
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(true)
+        .git_exclude(crate::utils::git_stays_local(root))
         .hidden(true)
         .max_depth(Some(16))
         .build();
@@ -548,6 +549,9 @@ fn diff_summary(root: &Path, base: &str) -> String {
 }
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
+    if !crate::utils::git_stays_local(root) {
+        return None;
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(root)

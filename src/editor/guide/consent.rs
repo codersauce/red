@@ -279,10 +279,8 @@ impl Editor {
             notes.push("The side panes close too, and u can't reopen those.".into());
         }
         if LINKS.contains(&command.id.as_str()) {
-            notes.push(match self.link_can_leave(command) {
-                Some(true) => "This link opens outside of red.".into(),
-                _ => "This link may open outside of red.".into(),
-            });
+            let leads = self.link_leads(command).flatten();
+            notes.push(leads.unwrap_or("This link may open outside of red.").into());
         }
         let weight = match entry.effect {
             Some(Effect::Discards) => {
@@ -568,18 +566,18 @@ impl Editor {
     /// What depends on the moment: a window that closes with something the user could
     /// miss, or a link to somewhere else.
     fn needs_consent(&self, command: &Command) -> bool {
-        (LINKS.contains(&command.id.as_str()) && self.link_can_leave(command) != Some(false))
+        (LINKS.contains(&command.id.as_str()) && self.link_leads(command) != Some(None))
             || !self.busy_terminals_closed_by(command).is_empty()
             || (command.id == CLOSE_OTHERS && self.panel_manager.any_visible())
     }
 
-    /// Whether the link that a command would follow leads out of the editor. `None` if
-    /// that shows only once red has gone to its window and to Normal mode.
-    fn link_can_leave(&self, command: &Command) -> Option<bool> {
+    /// Where the link that a command would follow leads, if it leads away. `None` if that
+    /// shows only once red has gone to its window and to Normal mode.
+    fn link_leads(&self, command: &Command) -> Option<Option<&'static str>> {
         let here = self.window_manager.active_stable_window_id();
         let named = command.window.map(WindowId);
         let target = named.or_else(|| self.guide_file_windows(None).first().map(|(id, _)| *id));
-        (self.mode == Mode::Normal && target == here).then(|| self.link_leaves_editor())
+        (self.mode == Mode::Normal && target == here).then(|| self.link_leads_away())
     }
 }
 
