@@ -28,6 +28,20 @@ impl Editor {
         }
     }
 
+    /// Puts the cursor and the view of a text panel back to where an earlier
+    /// session left them, once the panel has its text.
+    pub(super) fn restore_text_panel_content(&mut self, id: &str) {
+        if id == AGENT_PANEL {
+            // The rows of the pictures above count as well.
+            self.reserve_conversation_images();
+        }
+        self.panel_manager.apply_pending_content_restore(
+            id,
+            usize::from(self.size.1.saturating_sub(2)),
+            usize::from(self.size.0),
+        );
+    }
+
     /// Tells the panel how much room its pictures need. Call before it is drawn.
     pub(super) fn reserve_conversation_images(&mut self) {
         let base = match self.agent_manager.root() {

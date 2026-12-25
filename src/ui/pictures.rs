@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf, Prefix},
 };
 
 use pulldown_cmark::{Event, Parser, Tag};
@@ -164,13 +164,33 @@ fn local_file(destination: &str, base: &Path) -> Option<ImageSource> {
     } else {
         crate::utils::expand_user_path(&crate::utils::percent_decode(destination)).ok()?
     };
-    // On Windows, `\\server\share` would open a connection.
-    let on_network = |text: &str| text.starts_with("//") || text.starts_with(r"\\");
-    if on_network(&path.to_string_lossy()) {
+    local_path(&path, base).map(ImageSource::File)
+}
+
+/// `path` as an absolute path, unless it leads to another computer. Windows
+/// connects to one as soon as Red looks at such a file.
+fn local_path(path: &Path, base: &Path) -> Option<PathBuf> {
+    // `//server/share`, where Windows takes both slashes in any mix.
+    let text = path.to_string_lossy();
+    let mut start = text.chars();
+    let mut slash = || matches!(start.next(), Some('/' | '\\'));
+    if slash() && slash() {
         return None;
     }
     let path = base.join(path);
-    path.is_absolute().then_some(ImageSource::File(path))
+    // Of anything but a drive, only the one that the workspace itself is on.
+    let local = other_than_drive(&path).is_none_or(|prefix| Some(prefix) == other_than_drive(base));
+    (local && path.is_absolute()).then_some(path)
+}
+
+/// The share or device that a Windows path starts with.
+fn other_than_drive(path: &Path) -> Option<Prefix<'_>> {
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            Some(prefix.kind()).filter(|kind| !matches!(kind, Prefix::Disk(_)))
+        }
+        _ => None,
+    }
 }
 
 /// What stands for a picture that has no description.

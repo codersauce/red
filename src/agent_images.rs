@@ -32,7 +32,7 @@ fn reference(number: usize) -> String {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub(crate) struct AttachedImages {
-    /// Image 1 comes first. A restored conversation can leave gaps.
+    /// Image 1 comes first. A number without a file stays without one.
     files: Vec<Option<PathBuf>>,
 }
 
@@ -124,23 +124,36 @@ impl AttachedImages {
                 numbers.push(reference.number);
             }
         }
-        let renamed: HashMap<usize, String> = numbers
+        // With fewer files than names, nobody can tell which names had one.
+        let clear = files.len() >= numbers.len();
+        let (named, others) = files.split_at(if clear { numbers.len() } else { 0 });
+        let mut named: Vec<_> = numbers
             .into_iter()
-            .zip(files)
-            .map(|(number, file)| (number, self.adopt_as(number, file)))
+            .enumerate()
+            .map(|(index, number)| (number, named.get(index)))
+            .collect();
+        // From low to high, so that each finds its own number free.
+        named.sort_unstable();
+        let renamed: HashMap<usize, String> = named
+            .into_iter()
+            .map(|(number, file)| {
+                let name = match file {
+                    Some(file) => self.adopt_as(number, file),
+                    None => self.adopt_without_file(number),
+                };
+                (number, name)
+            })
             .collect();
         let mut adopted = String::with_capacity(text.len());
         let mut copied = 0;
         for reference in references(text) {
-            if let Some(name) = renamed.get(&reference.number) {
-                adopted.push_str(&text[copied..reference.range.start]);
-                adopted.push_str(name);
-                copied = reference.range.end;
-            }
+            adopted.push_str(&text[copied..reference.range.start]);
+            adopted.push_str(&renamed[&reference.number]);
+            copied = reference.range.end;
         }
         adopted.push_str(&text[copied..]);
         // Other programs send images that the text doesn't name.
-        for file in files.iter().skip(renamed.len()) {
+        for file in others {
             if !adopted.is_empty() {
                 adopted.push(' ');
             }
@@ -149,24 +162,43 @@ impl AttachedImages {
         adopted
     }
 
+    /// Keeps the numbers that a sent message names without a file away from later
+    /// images.
+    pub(crate) fn settle(&mut self, text: &str) {
+        for reference in references(text) {
+            if self.is_unused(reference.number) {
+                self.files.resize(reference.number, None);
+            }
+        }
+    }
+
     fn adopt_as(&mut self, number: usize, file: &Path) -> String {
-        // A number that someone typed can be far beyond any real one.
-        let free = (1..=self.files.len() + MAX_GAP).contains(&number)
-            && self.file(number).is_none()
-            && !self.files().any(|known| known == file);
-        if !free {
-            let same = self.file(number) == Some(file);
-            return if same {
-                reference(number)
-            } else {
-                self.attach(file.to_path_buf())
-            };
+        if self.file(number) == Some(file) {
+            return reference(number);
         }
-        if self.files.len() < number {
+        if self.is_unused(number) && !self.files().any(|known| known == file) {
             self.files.resize(number, None);
+            self.files[number - 1] = Some(file.to_path_buf());
+            return reference(number);
         }
-        self.files[number - 1] = Some(file.to_path_buf());
+        self.attach(file.to_path_buf())
+    }
+
+    /// A name that finds no picture, now or later.
+    fn adopt_without_file(&mut self, number: usize) -> String {
+        if self.is_unused(number) {
+            self.files.resize(number, None);
+        } else if self.file(number).is_some() {
+            self.files.push(None);
+            return reference(self.files.len());
+        }
         reference(number)
+    }
+
+    /// Whether `number` is beyond the others, which may belong to a name without
+    /// a file. One that someone typed can be far beyond any real one.
+    fn is_unused(&self, number: usize) -> bool {
+        (1..=MAX_GAP).contains(&number.saturating_sub(self.files.len()))
     }
 }
 
@@ -221,24 +253,34 @@ fn references(text: &str) -> impl Iterator<Item = Reference> + '_ {
 
 /// Markdown that shows an image file in a conversation.
 pub(crate) fn markdown(path: &Path) -> String {
-    let encoded = |text: &str, special: &[char]| {
-        let mut encoded = String::with_capacity(text.len());
-        for character in text.chars() {
-            if special.contains(&character) || character.is_control() {
-                let mut bytes = [0; 4];
-                for byte in character.encode_utf8(&mut bytes).bytes() {
-                    encoded.push_str(&format!("%{byte:02X}"));
-                }
-            } else {
-                encoded.push(character);
-            }
+    let mut words = String::new();
+    for character in path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .chars()
+    {
+        if "\\`*_~[]<&!".contains(character) {
+            words.push('\\');
         }
-        encoded
-    };
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let name = encoded(&name, &['[', ']', '\\', '`', '*', '_', '<', '&', '!']);
-    let path = encoded(&path.to_string_lossy(), &['%', '<', '>', '\\', '&']);
-    format!("![{name}](<{path}>)")
+        words.push(if character.is_control() {
+            ' '
+        } else {
+            character
+        });
+    }
+    let mut target = String::new();
+    for character in path.to_string_lossy().chars() {
+        if "%<>\\&".contains(character) || character.is_control() {
+            let mut bytes = [0; 4];
+            for byte in character.encode_utf8(&mut bytes).bytes() {
+                target.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            target.push(character);
+        }
+    }
+    format!("![{words}](<{target}>)")
 }
 
 /// `/a/b` as an absolute path of this system, which is `C:\a\b` on Windows.
@@ -520,6 +562,56 @@ mod tests {
                 [ImageSource::File(path)]
             );
         }
+    }
+
+    #[test]
+    fn a_picture_is_described_by_the_name_of_its_file() {
+        use pulldown_cmark::{Event, Parser};
+        for name in [
+            "login_page.png",
+            "_a_ *b* ~~c~~ `d` [e](f) ![g] <h> &amp; i\\_j 100%5F.png",
+        ] {
+            let markdown = markdown(&Path::new("/a").join(name));
+            let options = crate::ui::markdown::markdown_options();
+            let words: String = Parser::new_ext(&markdown, options)
+                .filter_map(|event| match event {
+                    Event::Text(text) => Some(text.into_string()),
+                    Event::Code(code) => Some(format!("code {code}")),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(words, name, "{markdown}");
+        }
+    }
+
+    #[test]
+    fn a_restored_name_without_a_file_never_finds_one() {
+        let file = |name: &str| PathBuf::from(name);
+        let mut images = AttachedImages::default();
+        images.attach(file("/mine"));
+        // The number is taken, is the next one, or is one that a later message uses.
+        let old = images.adopt("see [Image #1], [Image #2] and [Image #4]", &[]);
+        let later = images.adopt("[Image #4]", &[file("/later")]);
+        for number in 0..5 {
+            images.attach(file(&format!("/new {number}")));
+        }
+        assert!(images.in_text(&old).is_empty(), "{old}");
+        assert_eq!(images.in_text(&later)[0].file, Path::new("/later"));
+
+        // The same for a message that was sent just now.
+        let next = images.files.len() + 2;
+        let sent = format!("see {}", reference(next));
+        images.settle(&sent);
+        images.attach(file("/next"));
+        images.attach(file("/after"));
+        assert!(images.in_text(&sent).is_empty());
+
+        // Nobody can tell which of the two names had the file.
+        let unclear = images.adopt("like [Image #7]: [Image #1]", &[file("/one")]);
+        let shown = images.in_text(&unclear);
+        assert_eq!(shown.len(), 1, "{unclear}");
+        assert_eq!(shown[0].file, Path::new("/one"));
+        assert!(unclear.ends_with(&format!(" {}", reference(shown[0].number))));
     }
 
     #[test]

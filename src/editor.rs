@@ -11459,11 +11459,7 @@ impl Editor {
                         usize::from(self.size.1.saturating_sub(2)),
                         usize::from(self.size.0),
                     );
-                    self.panel_manager.apply_pending_content_restore(
-                        &id,
-                        usize::from(self.size.1.saturating_sub(2)),
-                        usize::from(self.size.0),
-                    );
+                    self.restore_text_panel_content(&id);
                     needs_render = true;
                 }
                 PluginRequest::SetTextPanelActions { id, actions } => {

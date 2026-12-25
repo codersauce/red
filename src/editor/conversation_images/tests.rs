@@ -101,6 +101,35 @@ fn scrolling_clips_a_picture_at_the_edge_of_the_panel() {
 }
 
 #[test]
+fn a_restart_keeps_the_place_below_a_picture() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = agent_images::save_pasted(dir.path(), 100, 200, &[9; 80000]).unwrap();
+    let words: String = (0..60).map(|line| format!("line {line}\n\n")).collect();
+    let reply = format!("{}\n\n{words}", link("tall", &file));
+    let blocks = || vec![block(TextPanelBlockKind::Agent, reply.clone())];
+    let mut before = editor(MarkdownImagesMode::Kitty);
+    show(&mut before, blocks());
+    render(&mut before);
+    before.panel_manager.scroll_text_panel_to(AGENT_PANEL, 30);
+    // The rows above the button that jumps to the end.
+    let rows = |editor: &mut Editor| -> Vec<_> {
+        let text = render(editor);
+        text.lines().take(20).map(str::to_string).collect()
+    };
+    let seen = rows(&mut before);
+    assert!(seen[0].contains("line 9"), "{seen:#?}");
+
+    let mut after = editor(MarkdownImagesMode::Kitty);
+    after
+        .panel_manager
+        .stage_restore(before.panel_manager.snapshot(100));
+    after.panel_manager.apply_pending_shell_restore(AGENT_PANEL);
+    show(&mut after, blocks());
+    after.restore_text_panel_content(AGENT_PANEL);
+    assert_eq!(rows(&mut after), seen);
+}
+
+#[test]
 fn a_restored_conversation_shows_its_pictures_again() {
     use crate::agent_backend::types::RestoredTurn;
 

@@ -133,3 +133,42 @@ fn only_local_files_are_named() {
         files.map(|file| ImageSource::File(absolute(file)))
     );
 }
+
+#[test]
+fn a_reply_names_no_file_on_another_computer() {
+    for destination in [
+        r"//host.example/share/a.png",
+        r"/\host.example/share/a.png",
+        r"</%5Chost.example/share/a.png>",
+        r"%5C/host.example/share/a.png",
+        r"<%5C%5Chost.example%5Cshare%5Ca.png>",
+        r"<%5C%5C?%5CUNC%5Chost.example%5Cshare%5Ca.png>",
+        r"<%5C%5C.%5CC:%5Ca.png>",
+        r"<file:////host.example/share/a.png>",
+        r"<file:///%5Chost.example/share/a.png>",
+        r"<file://host.example/share/a.png>",
+        r"<~/%5C%5Chost.example%5Cshare%5Ca.png>",
+    ] {
+        let reply = format!("![x]({destination})");
+        let files = markdown_files(&reply, &absolute("/work"));
+        // Elsewhere, a backslash is an ordinary letter within a name.
+        if cfg!(windows) || !destination.starts_with("<~") {
+            assert_eq!(files, [], "{destination}");
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_workspace_on_another_computer_shows_its_own_pictures() {
+    let base = Path::new(r"\\host.example\share\work");
+    let files = markdown_files(
+        "![a](a.png) ![b](/b.png) ![c](//host.example/share/c.png)",
+        base,
+    );
+    let own = [base.join("a.png"), r"\\host.example\share\b.png".into()];
+    assert_eq!(files, own.map(ImageSource::File));
+    let verbatim = Path::new(r"\\?\C:\work");
+    let files = markdown_files("![a](a.png)", verbatim);
+    assert_eq!(files, [ImageSource::File(verbatim.join("a.png"))]);
+}

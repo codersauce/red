@@ -81,6 +81,7 @@ impl Editor {
         .await?;
         self.agent_manager.mark_session_active(session_id.clone());
         self.agent_manager.record_turn_start(session_id.clone());
+        self.panel_manager.images_mut().settle(&text);
         let prompt = Prompt {
             text: text.clone(),
             context: context.map(|(uri, text)| EditorContext { uri, text }),
