@@ -555,6 +555,130 @@ async fn a_block_insertion_goes_on_after_a_suggestion_and_ctrl_w() {
 }
 
 #[tokio::test]
+async fn counts_dot_and_blocks_repeat_what_is_left_as_in_neovim() {
+    let text = "above word\nfoo bar baz\nbelow text qq\nlast one\n";
+    for (keys, cursor, expected, at) in [
+        (
+            "<C-v>jjIab<CR><C-w>cd<Esc>",
+            (0, 0),
+            "abcdabove word|abcdfoo bar baz|abcdbelow text qq|last one",
+            (0, 0),
+        ),
+        (
+            "2A<CR><C-u>x<Esc>",
+            (0, 0),
+            "above wordxx|foo bar baz|below text qq|last one",
+            (0, 11),
+        ),
+        (
+            "3ix<C-u>  <Esc>",
+            (0, 0),
+            "      above word|foo bar baz|below text qq|last one",
+            (0, 5),
+        ),
+        (
+            "3oab<C-w><BS><Esc>",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "3oab<C-u><BS><Esc>",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "2o<BS>ab<C-w><Esc>",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "oab<C-w><BS><Esc>3.",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "i<C-u>x<Esc>gg03.",
+            (0, 0),
+            "xxxxabove word|foo bar baz|below text qq|last one",
+            (0, 2),
+        ),
+        (
+            "2A<CR>ab<C-w>cd<Esc>",
+            (0, 0),
+            "above word|cd|cd|foo bar baz|below text qq|last one",
+            (2, 1),
+        ),
+        (
+            "3iab<CR>cd<C-u>x<Esc>",
+            (0, 0),
+            "ab|xab|xab|xabove word|foo bar baz|below text qq|last one",
+            (3, 0),
+        ),
+        (
+            "3a<Left><C-w><C-r>l<Esc>",
+            (1, 4),
+            "above word|l1|  l2|l3|bar baz|below text qq|last one",
+            (4, 0),
+        ),
+        (
+            "3a<Left><C-r>l<Esc>",
+            (1, 4),
+            "above word|l1|  l2|l3|foo bar baz|below text qq|last one",
+            (4, 0),
+        ),
+        (
+            "3a<Left>x<Esc>",
+            (1, 4),
+            "above word|foo xbar baz|below text qq|last one",
+            (1, 4),
+        ),
+        (
+            "3a<Left><C-r>a<Esc>",
+            (1, 4),
+            "above word|foo AAAbar baz|below text qq|last one",
+            (1, 6),
+        ),
+        (
+            "2A<Left>x<C-r>b<Esc>",
+            (1, 4),
+            "above word|foo bar baxb1 z|below text b22qq|last one",
+            (2, 13),
+        ),
+        (
+            "3iab<Left><C-r>lx<Esc>",
+            (1, 4),
+            "above word|l1|  l2|l3|xfoo abbar baz|below text qq|last one",
+            (4, 0),
+        ),
+    ] {
+        let mut editor = editor(text, cursor);
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor), (expected.to_string(), at), "{keys}");
+    }
+    // Only the text, because the cursor ends elsewhere than in Neovim.
+    for (keys, expected) in [
+        ("<C-v>jj$cab<CR><C-w>cd<Esc>", "abcd|abcd|abcd|last one"),
+        ("<C-v>jj$cab<CR><C-u>cd<Esc>", "abcd|abcd|abcd|last one"),
+        (
+            "3iab<C-u>cd<CR><Esc>",
+            "cd|cd|cd|above word|foo bar baz|below text qq|last one",
+        ),
+        (
+            "iab<C-u>cd<CR><Esc>2.",
+            "cd|cd|cd|above word|foo bar baz|below text qq|last one",
+        ),
+    ] {
+        let mut editor = editor(text, (0, 0));
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor).0, expected, "{keys}");
+    }
+}
+
+#[tokio::test]
 async fn a_long_pasted_line_is_deleted_at_once() {
     let mut editor = editor(TEXT, (1, 8));
     type_keys(&mut editor, "i").await;

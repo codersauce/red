@@ -513,6 +513,7 @@ impl Editor {
                 OperationKind::Host { command, .. } => vim.insert_edits.get(command.id),
                 _ => None,
             };
+            let from = self.cursor_text_position();
             let outcome = if let Some((edit, copies)) = insert_edit {
                 let outcome = self.apply_recorded_insert_edit(&edit, copies);
                 if self.file_version() != op.expected {
@@ -556,7 +557,9 @@ impl Editor {
             } = op.kind
             {
                 // As in Neovim, what follows an arrow key isn't repeated.
-                vim.insertion_count = 1;
+                if self.cursor_text_position() != from {
+                    vim.insertion_count = 1;
+                }
             }
             let accepted = outcome != HostOutcome::Rejected;
             let rope = RopeText(self.current_buffer().contents_snapshot());
