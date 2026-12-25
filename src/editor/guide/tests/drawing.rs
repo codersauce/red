@@ -126,7 +126,7 @@ async fn a_question_that_loses_something_stays_plain() {
     h.ask("save it").await;
     h.answer(">do file.save").await;
     h.settle().await;
-    assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+    assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
     h.rest().await;
     assert!(h.editor.guide.motion.take_lit().is_empty());
 }

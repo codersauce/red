@@ -26,7 +26,7 @@ async fn an_offer_runs_without_the_model_and_belongs_to_the_same_undo() {
 async fn a_new_question_replaces_a_running_answer_and_late_text_is_dropped() {
     let mut h = Harness::new();
     h.ask("one").await;
-    let old = h.editor.guide.turn;
+    let old = h.editor.guide.request.turn;
     h.stream(old, "First ans").await;
     assert!(h.shows("First ans"));
     h.ask("two").await;

@@ -3,11 +3,9 @@
 //! The answer arrives as steps. They wait in one queue, because each can depend on what
 //! the one before it did.
 
-use std::time::Instant;
+use std::{collections::VecDeque, time::Instant};
 
-use super::{
-    commands::acts_on_text, consent::Held, drawing::Pointer, keys::Away, CLOSE, CLOSE_OTHERS,
-};
+use super::{drawing::Pointer, keys::Away, CLOSE, CLOSE_OTHERS};
 use crate::{
     command_palette::Effect,
     editor::{
@@ -36,26 +34,51 @@ const REMEMBERED_EXCHANGES: usize = 6;
 const MOST_STEPS: usize = 20;
 const MOST_TERMINALS: usize = 3;
 
-/// The request that is being answered.
-pub(super) struct Running {
-    pub(super) script: Script,
-    pub(super) ended: bool,
+/// The request that is being answered, or the last one.
+#[derive(Default)]
+pub(super) struct Request {
+    pub(super) turn: u64,
+    /// `None` when its answer is complete.
+    running: Option<Running>,
+    /// Steps that are not carried out yet: one before them has no result so far, or the
+    /// user is busy in the editor.
+    queue: VecDeque<Step>,
+    /// How many steps this answer had so far, and how many of them opened a terminal.
+    steps: (usize, usize),
+    offers: Vec<Command>,
+    pub(super) so_far: SoFar,
+}
+
+impl Request {
+    pub(super) fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+}
+
+/// The answer as it arrives.
+struct Running {
+    script: Script,
+    ended: bool,
+}
+
+/// What the steps so far mean for the next one. More than one of these can be true.
+#[derive(Default)]
+pub(super) struct SoFar {
+    /// A step did not work, so later ones must not edit: they would hit another place.
+    pub(super) broken: bool,
+    /// A step went to a pane that shows no file. An edit has to say where then.
+    pub(super) off_file: bool,
+    /// This request opened a menu. Which file or place comes next is the user's choice.
+    pub(super) chooses: bool,
 }
 
 impl Editor {
     pub(super) fn stop_guide(&mut self) {
-        self.guide.outdated = false;
-        self.guide.held.clear();
-        self.guide.approved.clear();
-        self.guide.queue.clear();
+        self.drop_question();
+        self.guide.request.queue.clear();
         self.guide.search = None;
         self.guide.late = None;
-        if self.guide.asking.take().is_some() {
-            // Its commands are gone, so there is nothing left to agree to.
-            self.current_dialog = None;
-        }
-        self.guide.layer.exchange.asks_first = false;
-        if self.guide.running.take().is_some() {
+        if self.guide.request.running.take().is_some() {
             if let Some(voice) = &self.guide.voice {
                 voice.say(Say::Stop);
             }
@@ -77,13 +100,11 @@ impl Editor {
     pub(super) fn ask_guide(&mut self, question: String, runtime: &Runtime) {
         self.stop_guide();
         self.settle_lasting();
-        self.guide.offers.clear();
         self.guide.arrows.clear();
-        self.guide.broken = false;
-        self.guide.off_file = false;
-        self.guide.chooses = false;
-        self.guide.outdated = false;
-        self.guide.steps = (0, 0);
+        self.guide.request = Request {
+            turn: self.guide.request.turn,
+            ..Request::default()
+        };
         self.guide.definition = None;
         self.guide.places = self.text_places();
         self.guide.layer.exchange = Exchange {
@@ -108,12 +129,12 @@ impl Editor {
             }
         }
         let text = sight::request(&question, &self.guide_told_sight(), last.as_deref());
-        self.guide.turn += 1;
+        self.guide.request.turn += 1;
         let ask = |turn| Say::Ask {
             turn,
             text: text.clone(),
         };
-        let turn = self.guide.turn;
+        let turn = self.guide.request.turn;
         if !self
             .guide
             .voice
@@ -126,10 +147,50 @@ impl Editor {
             }
         }
         self.guide.session_turns += 1;
-        self.guide.running = Some(Running {
+        self.guide.request.running = Some(Running {
             script: Script::default(),
             ended: false,
         });
+    }
+
+    /// The user pressed `u`.
+    pub(super) async fn undo_by_key(
+        &mut self,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let fact = self.undo_guide(buffer, runtime).await?;
+        self.guide.last_effect = Some(self.without_secret_names(&fact.for_model()));
+        let exchange = &mut self.guide.layer.exchange;
+        exchange.answer.clear();
+        exchange.offers.clear();
+        exchange.facts = vec![fact];
+        self.guide.request.offers.clear();
+        self.guide.arrows.clear();
+        Ok(())
+    }
+
+    /// The user chose one of the offers. It belongs to the same request, so `u` takes
+    /// back both.
+    pub(super) async fn take_offer(
+        &mut self,
+        index: usize,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let Some(command) = self.guide.request.offers.get(index).cloned() else {
+            return Ok(());
+        };
+        self.guide.arrows.clear();
+        self.guide.request.so_far = SoFar::default();
+        self.guide.places = self.text_places();
+        self.settle_lasting();
+        let exchange = &mut self.guide.layer.exchange;
+        exchange.answer.clear();
+        exchange.facts.clear();
+        self.do_for_guide(command, buffer, runtime).await?;
+        self.guide.last_effect = self.guide_effects();
+        Ok(())
     }
 
     pub(super) async fn hear_guide(
@@ -143,15 +204,15 @@ impl Editor {
                     log!("guide: ready with {model}");
                     self.guide.model = model;
                 }
-                Heard::Text { turn, text } if turn == self.guide.turn => {
-                    let Some(running) = &mut self.guide.running else {
+                Heard::Text { turn, text } if turn == self.guide.request.turn => {
+                    let Some(running) = &mut self.guide.request.running else {
                         continue;
                     };
                     let steps = running.script.push(&text);
                     self.follow_guide(steps, buffer, runtime).await?;
                 }
-                Heard::Done { turn } if turn == self.guide.turn => {
-                    let Some(running) = &mut self.guide.running else {
+                Heard::Done { turn } if turn == self.guide.request.turn => {
+                    let Some(running) = &mut self.guide.request.running else {
                         continue;
                     };
                     let steps = running.script.finish();
@@ -167,13 +228,12 @@ impl Editor {
                     self.guide.voice = None;
                     self.guide.lost = true;
                     self.guide.dirty = true;
-                    let answering = self.guide.running.take().is_some();
+                    let answering = self.guide.request.running.take().is_some();
                     if answering {
                         // Half an answer is nothing to agree to.
-                        self.guide.held.clear();
-                        self.guide.queue.clear();
+                        self.drop_held_steps();
+                        self.guide.request.queue.clear();
                         self.guide.search = None;
-                        self.guide.layer.exchange.asks_first = false;
                     }
                     if answering || self.guide.layer.exchange.asked.is_empty() {
                         self.guide.layer.exchange.phase = Phase::Failed(message);
@@ -193,7 +253,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         for step in steps {
-            let (all, terminals) = &mut self.guide.steps;
+            let (all, terminals) = &mut self.guide.request.steps;
             *all += 1;
             let opens = matches!(&step, Step::Do(command) if command.id == NEW_TERMINAL);
             *terminals += usize::from(opens);
@@ -201,11 +261,11 @@ impl Editor {
                 if *all <= MOST_STEPS + 1 {
                     // The rest of this answer does not count.
                     *all = MOST_STEPS + 2;
-                    self.guide.queue.push_back(Step::TooMany);
+                    self.guide.request.queue.push_back(Step::TooMany);
                 }
                 break;
             }
-            self.guide.queue.push_back(step);
+            self.guide.request.queue.push_back(step);
         }
         self.continue_guide(buffer, runtime).await
     }
@@ -225,33 +285,31 @@ impl Editor {
             if self.look_for_search_result().await {
                 break Some("looking through the project…");
             }
-            let left = !self.guide.approved.is_empty()
-                || !self.guide.queue.is_empty()
-                || !self.guide.held.is_empty();
+            let left = !self.guide.request.queue.is_empty() || self.guide.consent.has_steps();
             if left && self.guide.away == Some(Away::Editor) {
                 // The user's next key must not go to another mode, line or window.
                 break Some("I'll go on when you are back.");
             }
-            if let Some(held) = self.guide.approved.pop_front() {
+            if let Some(held) = self.guide.consent.next_approved() {
                 self.guide.dirty = true;
                 self.do_approved(held, buffer, runtime).await?;
                 continue;
             }
-            let Some(step) = self.guide.queue.pop_front() else {
+            let Some(step) = self.guide.request.queue.pop_front() else {
                 break None;
             };
             self.guide.dirty = true;
             match step {
                 Step::Do(command) => {
                     self.do_for_guide(command, buffer, runtime).await?;
-                    if self.guide.running.is_none() {
+                    if self.guide.request.running.is_none() {
                         // The rest of an offer that had to wait.
                         self.guide.last_effect = self.guide_effects();
                     }
                 }
                 Step::Undo => {
                     let fact = self.undo_guide(buffer, runtime).await?;
-                    self.guide.broken |= !fact.done;
+                    self.guide.request.so_far.broken |= !fact.done;
                     self.note_guide_fact(fact);
                 }
                 Step::Point { target, label } => {
@@ -263,17 +321,13 @@ impl Editor {
                         since: after_last.map_or(now, |then| then.max(now)),
                     });
                 }
-                Step::Offer { command, .. } if self.guide.offers.contains(&command) => {}
-                Step::Offer { command, label } => {
-                    self.guide.offers.push(command);
-                    self.guide.layer.exchange.offers.push(label);
-                }
+                Step::Offer { command, .. } if self.guide.request.offers.contains(&command) => {}
+                Step::Offer { command, label } => self.offer_step(command, label),
                 Step::HandOver(_) => self.guide.layer.exchange.agent_offered = true,
                 Step::TooMany => {
                     log!("guide: too many steps in one answer");
-                    self.guide.broken = true;
-                    self.guide.held.clear();
-                    self.guide.layer.exchange.asks_first = false;
+                    self.guide.request.so_far.broken = true;
+                    self.drop_held_steps();
                     self.note_guide_fact(Fact {
                         done: false,
                         text: "Stopped: too many steps at once".into(),
@@ -283,7 +337,7 @@ impl Editor {
                 Step::Refused { why, acts } => {
                     log!("guide: refused {why}");
                     if acts {
-                        self.guide.broken = true;
+                        self.guide.request.so_far.broken = true;
                         self.note_guide_fact(Fact {
                             done: false,
                             text: "Red could not read one of the steps".into(),
@@ -293,15 +347,15 @@ impl Editor {
                 }
             }
         };
-        let writing = !self.guide.held.is_empty()
-            && self.guide.running.is_none()
+        let writing = self.guide.consent.is_wanted()
+            && self.guide.request.running.is_none()
             && self.guide.layer.has_text();
         let note = note.or(writing.then_some("I'll ask you first, when this line is empty."));
         if self.guide.layer.exchange.note != note {
             self.guide.layer.exchange.note = note;
             self.guide.dirty = true;
         }
-        let Some(running) = &mut self.guide.running else {
+        let Some(running) = &mut self.guide.request.running else {
             return Ok(());
         };
         let (answer, _) = self.guide.catalog.fill_in(running.script.prose());
@@ -314,7 +368,7 @@ impl Editor {
             self.guide.dirty = true;
         }
         let settled = self.guide.late.is_none() && self.guide.search.is_none();
-        if running.ended && self.guide.queue.is_empty() && settled {
+        if running.ended && self.guide.request.queue.is_empty() && settled {
             self.finish_guide_turn();
         }
         Ok(())
@@ -323,7 +377,7 @@ impl Editor {
     /// Runs a command, or holds it back until the user agrees.
     pub(super) async fn do_for_guide(
         &mut self,
-        mut command: Command,
+        command: Command,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
@@ -333,7 +387,7 @@ impl Editor {
             return Ok(());
         }
         if entry.is_none() && !own {
-            self.guide.broken = true;
+            self.guide.request.so_far.broken = true;
             self.note_guide_fact(Fact {
                 done: false,
                 text: "Red has no command for that".into(),
@@ -349,30 +403,14 @@ impl Editor {
             return Ok(());
         }
         // What comes after a held command has to wait too, to keep the order.
-        if asks || !self.guide.held.is_empty() {
-            if command.window.is_none() {
-                // The focus can move before the user answers. After some steps, only
-                // running them shows where this one acts.
-                command.window = if self.held_steps_lead_elsewhere() {
-                    let goes_to = self.focus_after_held();
-                    goes_to
-                        .filter(|id| !acts_on_text(&command.id, effect) || self.shows_file(*id))
-                        .map(|id| id.0)
-                } else if acts_on_text(&command.id, effect) {
-                    self.guide_file_windows(None).first().map(|(id, _)| id.0)
-                } else {
-                    self.window_manager.active_stable_window_id().map(|id| id.0)
-                };
-            }
-            let buffer = self.buffer_in(command.window);
-            self.guide.held.push(Held { command, buffer });
-            self.guide.layer.exchange.asks_first = true;
+        if asks || self.guide.consent.is_wanted() {
+            self.hold_for_consent(command);
             return Ok(());
         }
         let fact = self.run_guide_command(&command, buffer, runtime).await?;
         if self.guide.search.is_some() {
             // It runs again with what the search finds.
-            self.guide.queue.push_front(Step::Do(command));
+            self.guide.request.queue.push_front(Step::Do(command));
         } else {
             self.note_guide_fact(fact);
         }
@@ -382,22 +420,29 @@ impl Editor {
     /// Why a command must not run now: something is to change, and the steps before it
     /// did not lead to a place that is certain.
     pub(super) fn why_not_now(&self, command: &Command) -> Option<&'static str> {
-        let effect = self.guide.catalog.command(&command.id);
-        let effect = effect.and_then(|entry| entry.effect);
+        let effect = self.guide.catalog.effect(&command.id);
         let own = [FOCUS, GO_TO].contains(&command.id.as_str());
         let edits = effect == Some(Effect::Edits)
             || ["lsp.rename", "lsp.code_action"].contains(&command.id.as_str());
         let asks = !own && (reach::asks_first(effect) || self.needs_consent(command));
         let closes = [CLOSE, CLOSE_OTHERS].contains(&command.id.as_str());
-        if self.guide.broken && (edits || asks || (closes && command.window.is_none())) {
+        if self.guide.request.so_far.broken
+            && (edits || asks || (closes && command.window.is_none()))
+        {
             Some("not done, because of the step before")
-        } else if self.guide.chooses && (edits || asks || command.id == GO_TO) {
+        } else if self.guide.request.so_far.chooses && (edits || asks || command.id == GO_TO) {
             Some("not done. Choose in the menu, then ask again")
-        } else if self.guide.off_file && edits && command.window.is_none() {
+        } else if self.guide.request.so_far.off_file && edits && command.window.is_none() {
             Some("not done, because the focus is not on a file")
         } else {
             None
         }
+    }
+
+    /// Puts a step under one of the number keys.
+    pub(super) fn offer_step(&mut self, command: Command, label: String) {
+        self.guide.request.offers.push(command);
+        self.guide.layer.exchange.offers.push(label);
     }
 
     pub(super) fn guide_effects(&self) -> Option<String> {
@@ -422,7 +467,7 @@ impl Editor {
     }
 
     fn finish_guide_turn(&mut self) {
-        let Some(running) = self.guide.running.take() else {
+        let Some(running) = self.guide.request.running.take() else {
             return;
         };
         self.guide.dirty = true;
@@ -445,10 +490,10 @@ impl Editor {
         if self.guide.conversation.len() > REMEMBERED_EXCHANGES {
             self.guide.conversation.pop_front();
         }
-        self.guide.last_effect = if self.guide.held.is_empty() {
-            self.guide_effects()
-        } else {
+        self.guide.last_effect = if self.guide.consent.is_wanted() {
             Some("Red is asking the user for permission".into())
+        } else {
+            self.guide_effects()
         };
     }
 

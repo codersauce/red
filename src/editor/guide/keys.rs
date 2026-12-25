@@ -146,7 +146,7 @@ impl Editor {
                 let inside = (rect.x..rect.x + rect.width).contains(&x)
                     && (rect.y..rect.y + rect.height).contains(&y);
                 // A question keeps the keyboard until it is answered.
-                let asking = self.guide.asking.is_some();
+                let asking = self.guide.consent.asking.is_some();
                 if matches!(mouse.kind, MouseEventKind::Down(_)) && !asking {
                     self.guide.dirty = true;
                     if inside {

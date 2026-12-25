@@ -75,7 +75,7 @@ impl Editor {
                 .guide_file_windows(None)
                 .first()
                 .is_some_and(|(id, _)| Some(*id) == window);
-        self.guide.off_file = !on_file;
+        self.guide.request.so_far.off_file = !on_file;
     }
 
     /// Where each buffer is in its undo history.
@@ -94,7 +94,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
         self.check_places();
-        let turn = self.guide.turn;
+        let turn = self.guide.request.turn;
         // Something that changed nothing must not replace what `u` takes back.
         let earlier = self
             .guide
@@ -141,7 +141,7 @@ impl Editor {
         // For every command alike, so that none can be forgotten: a step that did not
         // work leaves the next one in a place that the model did not mean.
         let waits = self.guide.late.is_some() || self.guide.search.is_some();
-        self.guide.broken |= !fact.done && !fact.already && !waits;
+        self.guide.request.so_far.broken |= !fact.done && !fact.already && !waits;
         Ok(fact)
     }
 
@@ -355,7 +355,7 @@ impl Editor {
         if focuses && ![NEW_TERMINAL, "terminal.toggle"].contains(&command.id.as_str()) {
             self.note_guide_place();
         } else if leads {
-            self.guide.off_file = false;
+            self.guide.request.so_far.off_file = false;
         }
         self.defer_motion_render = was_deferred;
         self.guide.quit |= result?;
@@ -475,7 +475,7 @@ impl Editor {
             });
         }
         // A link can open in a split while the focus stays where it is.
-        self.guide.broken |= done && leads && !arrived;
+        self.guide.request.so_far.broken |= done && leads && !arrived;
         Ok(Fact {
             done,
             already: entry.effect == Some(Effect::Looks) && !problem,
@@ -521,7 +521,7 @@ impl Editor {
         // It only said something. Where the user would have chosen a place or a change,
         // that is a step that failed.
         let nothing_to_choose = !open && message.is_some() && reach::is_a_choice(&command.id);
-        self.guide.chooses |= chooses && command.id != SHORTCUT_LIST;
+        self.guide.request.so_far.chooses |= chooses && command.id != SHORTCUT_LIST;
         if open {
             self.guide.away = Some(Away::Menu(mode));
         } else {

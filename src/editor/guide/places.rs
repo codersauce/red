@@ -349,7 +349,7 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        self.guide.off_file = false;
+        self.guide.request.so_far.off_file = false;
         self.focus_target(&FocusTarget::Window(window));
         let from = self.guide_spot();
         if let Some(path) = path {
@@ -432,15 +432,15 @@ impl Editor {
     }
 
     fn offer_guide_place(&mut self, window: Option<WindowId>, topic: String, label: String) {
-        self.guide.layer.exchange.offers.push(label);
-        self.guide.offers.push(Command {
+        let command = Command {
             id: GO_TO.into(),
             window: window.map(|id| id.0),
             cells: None,
             whole: false,
             side: None,
             topic: Some(topic),
-        });
+        };
+        self.offer_step(command, label);
     }
 }
 

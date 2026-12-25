@@ -79,7 +79,7 @@ impl Editor {
         let Some(late) = self.guide.late.take() else {
             return;
         };
-        self.guide.broken = true;
+        self.guide.request.so_far.broken = true;
         if let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) {
             fact.text = format!("{}: not done yet when you went on", fact.text);
         }
@@ -140,7 +140,7 @@ impl Editor {
                 }
             }
         } else {
-            self.guide.broken = true;
+            self.guide.request.so_far.broken = true;
             let message = self.message_after_command().map(|(_, text)| text);
             if let Some(fact) = self.guide.layer.exchange.facts.get_mut(late.fact) {
                 let why = message.unwrap_or_else(|| match late.saves {

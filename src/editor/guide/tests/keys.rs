@@ -150,7 +150,7 @@ async fn the_user_resizes_with_the_keys_that_flare_would_take() {
         h.answer(">do window.resize_mode\n>do panel.layout_reset\nUse the arrow keys.")
             .await;
         assert!(!h.editor.guide_has_keyboard(), "{:#?}", h.rows());
-        assert!(h.editor.guide.asking.is_none(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_none(), "{:#?}", h.rows());
         h.press(KeyCode::Up, KeyModifiers::NONE).await;
         h.chars("k").await;
         assert_eq!(size(&h).1.abs_diff(before.1), 2, "{in_terminal}");
@@ -159,7 +159,7 @@ async fn the_user_resizes_with_the_keys_that_flare_would_take() {
         // Enter ends it, and Flare goes on.
         h.press(KeyCode::Enter, KeyModifiers::NONE).await;
         assert!(h.editor.pane_resize_mode.is_none());
-        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
         h.press(KeyCode::Esc, KeyModifiers::NONE).await;
         assert!(h.editor.guide_has_keyboard());
 

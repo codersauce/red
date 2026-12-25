@@ -105,7 +105,7 @@ impl Editor {
         self.guide.layer.has_keyboard = self.guide.away.is_none();
         let light = &self.guide.motion.light;
         let before = (light.is_waking(now) || light.is_leaving(now)).then(|| buffer.clone());
-        self.guide.layer.yields_to = match self.guide.asking {
+        self.guide.layer.yields_to = match self.guide.consent.asking {
             Some(_) => buffer.overlay_rects.clone(),
             None => Vec::new(),
         };

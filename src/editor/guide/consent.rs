@@ -1,6 +1,8 @@
 //! Steps that need the user's word first: the question, the answer, and whether what
 //! the question said is still true.
 
+use std::collections::VecDeque;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
 use super::{commands::acts_on_text, keys::Away, requests::not_done, CLOSE, CLOSE_OTHERS};
@@ -23,10 +25,43 @@ use crate::{
 /// They can open the browser.
 const LINKS: [&str; 2] = ["editor.follow_link", "editor.follow_link_in_split"];
 
+/// What the user is asked about, and what they agreed to.
+#[derive(Default)]
+pub(super) struct Consent {
+    /// Commands that wait for the user's key, in order.
+    held: Vec<Held>,
+    /// The dialog that asks for that key is open. Each question has a number, so that
+    /// an answer can only count for the commands that it was given for.
+    pub(super) asking: Option<u64>,
+    questions: u64,
+    /// What the last question said, and the unsaved work that existed then.
+    said: (String, Vec<Unsaved>),
+    /// The user agreed to something that was not true any more, so red asks again.
+    outdated: bool,
+    /// Commands that the user agreed to.
+    approved: VecDeque<Held>,
+}
+
 /// A command that waits for the user, with the buffer that its window showed.
 pub(super) struct Held {
-    pub(super) command: Command,
-    pub(super) buffer: Option<BufferId>,
+    command: Command,
+    buffer: Option<BufferId>,
+}
+
+impl Consent {
+    /// Whether a step waits for the user's word.
+    pub(super) fn is_wanted(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Whether a step waits for the user's word, or for its turn after that.
+    pub(super) fn has_steps(&self) -> bool {
+        self.is_wanted() || !self.approved.is_empty()
+    }
+
+    pub(super) fn next_approved(&mut self) -> Option<Held> {
+        self.approved.pop_front()
+    }
 }
 
 /// How much a command deserves a look before the user agrees.
@@ -51,22 +86,63 @@ struct Asked {
 }
 
 /// A buffer with changes that are not on disk: its id, revision and name.
-pub(super) type Unsaved = (BufferId, u64, String);
+type Unsaved = (BufferId, u64, String);
 
 impl Editor {
-    pub(super) fn held_steps_lead_elsewhere(&self) -> bool {
-        self.guide.held.iter().any(|held| {
-            let entry = self.guide.catalog.command(&held.command.id);
-            let effect = entry.and_then(|entry| entry.effect);
-            reach::leads_elsewhere(&held.command.id, effect)
+    /// Keeps a step until the user agrees, and with it what comes after such a step.
+    pub(super) fn hold_for_consent(&mut self, mut command: Command) {
+        if command.window.is_none() {
+            command.window = self.window_after_held(&command).map(|id| id.0);
+        }
+        let buffer = self.buffer_in(command.window);
+        self.guide.consent.held.push(Held { command, buffer });
+        self.guide.layer.exchange.asks_first = true;
+    }
+
+    /// Forgets what the user has not agreed to yet.
+    pub(super) fn drop_held_steps(&mut self) {
+        self.guide.consent.held.clear();
+        self.guide.layer.exchange.asks_first = false;
+    }
+
+    /// Forgets everything that needed the user's word, also an open question.
+    pub(super) fn drop_question(&mut self) {
+        self.drop_held_steps();
+        self.guide.consent.outdated = false;
+        self.guide.consent.approved.clear();
+        if self.guide.consent.asking.take().is_some() {
+            // Its commands are gone, so there is nothing left to agree to.
+            self.current_dialog = None;
+        }
+    }
+
+    /// The window that a step acts on when the held ones have run. The focus can move
+    /// before the user answers. After some steps, only running them shows where this one
+    /// acts.
+    fn window_after_held(&self, command: &Command) -> Option<WindowId> {
+        let on_text = acts_on_text(&command.id, self.guide.catalog.effect(&command.id));
+        if self.held_steps_lead_elsewhere() {
+            self.focus_after_held()
+                .filter(|id| !on_text || self.shows_file(*id))
+        } else if on_text {
+            self.guide_file_windows(None).first().map(|(id, _)| *id)
+        } else {
+            self.window_manager.active_stable_window_id()
+        }
+    }
+
+    fn held_steps_lead_elsewhere(&self) -> bool {
+        self.guide.consent.held.iter().any(|held| {
+            let id = &held.command.id;
+            reach::leads_elsewhere(id, self.guide.catalog.effect(id))
         })
     }
 
     /// The window that the held steps go to, if that is certain before they run. Then
     /// the question can name it, and what runs in it.
-    pub(super) fn focus_after_held(&self) -> Option<WindowId> {
+    fn focus_after_held(&self) -> Option<WindowId> {
         let mut at = self.window_manager.active_stable_window_id()?;
-        for held in &self.guide.held {
+        for held in &self.guide.consent.held {
             let id = held.command.id.as_str();
             let side = match id {
                 "window.left" => Direction::Left,
@@ -105,7 +181,7 @@ impl Editor {
         let covered = self.current_dialog.is_some()
             || self.keyboard_shortcuts.is_some()
             || matches!(self.guide.away, Some(Away::Menu(_)));
-        if self.guide.asking.is_some() {
+        if self.guide.consent.asking.is_some() {
             if !covered {
                 // Closed without an answer, for example with the guide's own key.
                 self.decline_for_guide();
@@ -120,18 +196,23 @@ impl Editor {
                 .guide
                 .typed_at
                 .is_some_and(|at| at.elapsed() < TYPING_PAUSE);
-        if self.guide.held.is_empty() || self.guide.running.is_some() || covered || typing {
+        if self.guide.consent.held.is_empty()
+            || self.guide.request.is_running()
+            || covered
+            || typing
+        {
             return Ok(());
         }
         let asked: Vec<Asked> = self
             .guide
+            .consent
             .held
             .iter()
             .map(|held| self.what_it_asks(&held.command))
             .collect();
-        self.guide.said = (question_text(&asked), self.unsaved(None));
+        self.guide.consent.said = (question_text(&asked), self.unsaved(None));
         let mut text = question_text(&asked);
-        if std::mem::take(&mut self.guide.outdated) {
+        if std::mem::take(&mut self.guide.consent.outdated) {
             text = format!("This has changed since you were asked.\n\n{text}");
         }
         let loses = asked.iter().any(|one| one.weight == Weight::Loses);
@@ -141,8 +222,8 @@ impl Editor {
             [one] => one.title.clone(),
             _ => "Do all of this".to_string(),
         };
-        self.guide.questions += 1;
-        let question = self.guide.questions;
+        self.guide.consent.questions += 1;
+        let question = self.guide.consent.questions;
         let answer = |accepted| Action::GuideAnswer { question, accepted };
         let mut dialog = Confirmation::new_choices(
             self,
@@ -164,7 +245,7 @@ impl Editor {
             dialog = dialog.needs_a_pause();
         }
         self.current_dialog = Some(Box::new(dialog));
-        self.guide.asking = Some(question);
+        self.guide.consent.asking = Some(question);
         self.guide.away = Some(Away::Menu(self.mode));
         self.render(buffer)
     }
@@ -253,7 +334,7 @@ impl Editor {
     }
 
     /// Buffers with changes that are not on disk.
-    pub(super) fn unsaved(&self, only: Option<WindowId>) -> Vec<Unsaved> {
+    fn unsaved(&self, only: Option<WindowId>) -> Vec<Unsaved> {
         let only = only
             .and_then(|id| self.window_manager.window(id))
             .map(|window| window.buffer_index);
@@ -283,26 +364,26 @@ impl Editor {
 
     /// Whether a command throws away something that did not exist when the user was asked.
     fn loses_something_new(&self, command: &Command) -> bool {
-        let known = &self.guide.said.1;
+        let known = &self.guide.consent.said.1;
         self.lost_by(command).iter().any(|one| !known.contains(one))
     }
 
     /// A language server or an agent can change a file while the question is open.
     fn question_is_outdated(&self) -> bool {
-        let held = &self.guide.held;
+        let held = &self.guide.consent.held;
         let asked: Vec<_> = held
             .iter()
             .map(|held| self.what_it_asks(&held.command))
             .collect();
-        question_text(&asked) != self.guide.said.0
+        question_text(&asked) != self.guide.consent.said.0
             || held
                 .iter()
                 .any(|held| self.loses_something_new(&held.command))
     }
 
     fn decline_for_guide(&mut self) {
-        self.guide.asking = None;
-        let held = std::mem::take(&mut self.guide.held);
+        self.guide.consent.asking = None;
+        let held = std::mem::take(&mut self.guide.consent.held);
         self.note_skipped(held);
         self.guide.last_effect = self.guide_effects();
         self.guide.dirty = true;
@@ -334,7 +415,7 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<bool> {
-        if self.guide.asking != Some(question) {
+        if self.guide.consent.asking != Some(question) {
             return Ok(false);
         }
         if !accepted {
@@ -342,20 +423,20 @@ impl Editor {
             return Ok(false);
         }
         if self.question_is_outdated() {
-            self.guide.asking = None;
+            self.guide.consent.asking = None;
             self.guide.away = None;
-            self.guide.outdated = true;
+            self.guide.consent.outdated = true;
             self.guide.dirty = true;
             return Ok(false);
         }
-        self.guide.asking = None;
+        self.guide.consent.asking = None;
         self.guide.quit = false;
         // The dialog is closed, and the layer has the keyboard again.
         self.guide.away = None;
         // What the assistant wrote was written before any of this happened.
         self.guide.layer.exchange.answer.clear();
         self.guide.layer.exchange.asks_first = false;
-        self.guide.approved = std::mem::take(&mut self.guide.held).into();
+        self.guide.consent.approved = std::mem::take(&mut self.guide.consent.held).into();
         self.continue_guide(buffer, runtime).await?;
         self.guide.dirty = true;
         Ok(self.guide_quits())
@@ -373,19 +454,21 @@ impl Editor {
             command,
             buffer: expected,
         } = &held;
-        let why = self.why_not_now(command).filter(|_| !self.guide.broken);
+        let why = self
+            .why_not_now(command)
+            .filter(|_| !self.guide.request.so_far.broken);
         if let Some(why) = why {
             let title = self.guide.catalog.command(&command.id);
             let title = title.map(|entry| entry.title.clone());
-            self.guide.broken = true;
+            self.guide.request.so_far.broken = true;
             self.note_guide_fact(not_done(title, why));
-            let rest = std::mem::take(&mut self.guide.approved);
+            let rest = std::mem::take(&mut self.guide.consent.approved);
             self.note_skipped(rest);
             self.guide.last_effect = self.guide_effects();
             return Ok(());
         }
-        if !self.guide.broken && self.buffer_in(command.window) != *expected {
-            self.guide.broken = true;
+        if !self.guide.request.so_far.broken && self.buffer_in(command.window) != *expected {
+            self.guide.request.so_far.broken = true;
             self.note_guide_fact(Fact {
                 done: false,
                 text: "That window shows something else now".into(),
@@ -396,7 +479,7 @@ impl Editor {
         let surprise = command.window.is_none()
             && [CLOSE, CLOSE_OTHERS].contains(&command.id.as_str())
             && !self.busy_terminals_closed_by(command).is_empty();
-        if !self.guide.broken && (surprise || self.loses_something_new(command)) {
+        if !self.guide.request.so_far.broken && (surprise || self.loses_something_new(command)) {
             // A file can also get its changes while the steps before are running.
             let mut held = held;
             if surprise {
@@ -404,38 +487,37 @@ impl Editor {
                 held.command.window = window.map(|id| id.0);
                 held.buffer = self.buffer_in(held.command.window);
             }
-            self.guide.held = std::iter::once(held)
-                .chain(std::mem::take(&mut self.guide.approved))
+            self.guide.consent.held = std::iter::once(held)
+                .chain(std::mem::take(&mut self.guide.consent.approved))
                 .collect();
-            self.guide.outdated = true;
+            self.guide.consent.outdated = true;
             self.guide.layer.exchange.asks_first = true;
             return Ok(());
         }
-        if self.guide.broken {
-            let rest = std::mem::take(&mut self.guide.approved);
+        if self.guide.request.so_far.broken {
+            let rest = std::mem::take(&mut self.guide.consent.approved);
             self.note_skipped(std::iter::once(held).chain(rest));
         } else {
-            let entry = self.guide.catalog.command(&command.id);
-            let effect = entry.and_then(|entry| entry.effect);
+            let effect = self.guide.catalog.effect(&command.id);
             self.guide.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
             let before = self.unsaved(None);
             let fact = self.run_guide_command(command, buffer, runtime).await?;
             // The user agreed to this step, so they know what it changed. But not what
             // someone else had changed in the same file before it.
             let mut own = self.unsaved(None);
-            let known = &mut self.guide.said.1;
+            let known = &mut self.guide.consent.said.1;
             own.retain(|now| {
                 let old = before.iter().find(|old| old.0 == now.0);
                 old.is_none_or(|old| old != now && known.contains(old))
             });
             known.extend(own);
             if self.guide.search.is_some() {
-                self.guide.approved.push_front(held);
+                self.guide.consent.approved.push_front(held);
                 return Ok(());
             }
             self.note_guide_fact(fact);
             if self.guide.quit {
-                self.guide.approved.clear();
+                self.guide.consent.approved.clear();
             }
         }
         self.guide.last_effect = self.guide_effects();

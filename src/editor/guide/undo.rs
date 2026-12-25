@@ -142,12 +142,12 @@ impl Editor {
             .guide
             .checkpoint
             .as_ref()
-            .is_some_and(|checkpoint| checkpoint.turn == self.guide.turn)
+            .is_some_and(|checkpoint| checkpoint.turn == self.guide.request.turn)
         {
             return;
         }
         self.guide.checkpoint = Some(Checkpoint {
-            turn: self.guide.turn,
+            turn: self.guide.request.turn,
             arrangement: self.window_manager.arrangement(),
             shown: self.shown_buffers(),
             texts: self.shown_texts(),

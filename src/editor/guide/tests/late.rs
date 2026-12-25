@@ -163,7 +163,7 @@ async fn a_formatted_file_is_saved_after_formatting_it() {
         h.ask("format and save").await;
         h.answer(">do lsp.format\n>do file.save\nDone.").await;
         assert_eq!(h.editor.guide.late.is_some(), server, "{answer:?}");
-        assert!(h.editor.guide.asking.is_none() || !server);
+        assert!(h.editor.guide.consent.asking.is_none() || !server);
         if server {
             if let Some(result) = &answer {
                 let response = crate::lsp::ResponseMessage {
@@ -180,7 +180,7 @@ async fn a_formatted_file_is_saved_after_formatting_it() {
             assert!(h.shows("✓ Format document"), "{answer:?} {:#?}", h.rows());
             h.say_yes().await;
         } else {
-            assert!(h.editor.guide.asking.is_none(), "{answer:?}");
+            assert!(h.editor.guide.consent.asking.is_none(), "{answer:?}");
             assert!(!h.shows("✓ Format document"), "{answer:?}");
             assert!(h.shows("because of the step"), "{answer:?} {:#?}", h.rows());
         }

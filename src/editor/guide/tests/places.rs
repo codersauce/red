@@ -261,7 +261,7 @@ async fn an_edit_stops_if_someone_else_changed_its_place() {
                     .await;
                 let file = h.active();
                 h.ask("x").await;
-                let turn = h.editor.guide.turn;
+                let turn = h.editor.guide.request.turn;
                 h.stream(turn, ">do cursor.go_to | 2\n").await;
                 assert_eq!(h.editor.buffer_line(), 1);
                 if let Some(action) = meanwhile.clone().filter(|_| !asks) {
@@ -272,7 +272,7 @@ async fn an_edit_stops_if_someone_else_changed_its_place() {
                     false => steps.to_string(),
                 };
                 h.answer(&format!(">do {steps}\nDone.")).await;
-                assert_eq!(h.editor.guide.asking.is_some(), asks);
+                assert_eq!(h.editor.guide.consent.asking.is_some(), asks);
                 if asks {
                     if let Some(action) = meanwhile.clone() {
                         h.run(action).await;

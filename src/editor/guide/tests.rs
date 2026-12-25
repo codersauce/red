@@ -149,7 +149,7 @@ impl Harness {
     }
 
     async fn answer(&mut self, text: &str) {
-        let turn = self.editor.guide.turn;
+        let turn = self.editor.guide.request.turn;
         for piece in text.as_bytes().chunks(5) {
             self.stream(turn, std::str::from_utf8(piece).unwrap()).await;
         }

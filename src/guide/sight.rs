@@ -72,6 +72,11 @@ impl Catalog {
         self.commands.iter().find(|entry| entry.id == id)
     }
 
+    /// What a command changes. `None` also for one that does not exist.
+    pub fn effect(&self, id: &str) -> Option<Effect> {
+        self.command(id)?.effect
+    }
+
     /// How the user can do it: the bound key, the colon command, or the menu.
     pub fn way(&self, id: &str) -> Option<String> {
         let entry = self.command(id)?;

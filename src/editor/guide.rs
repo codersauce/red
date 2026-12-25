@@ -21,18 +21,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use consent::{Held, Unsaved};
+use consent::Consent;
 use drawing::Pointer;
 use keys::{Away, HeldKey, KEY_OR_WORD};
 use late::{Late, Search};
 use motion::Motion;
 use places::{Definition, TextPlace};
-use requests::Running;
+use requests::Request;
 use undo::Checkpoint;
 
 use crate::{
     editor::{render_buffer::RenderBuffer, Editor},
-    guide::{reach::Command, script::Step, sight::Catalog, voice::Voice},
+    guide::{sight::Catalog, voice::Voice},
     log,
     plugin::Runtime,
     ui::guide::{Fact, GuideKey, GuideLayer, Phase},
@@ -59,37 +59,13 @@ pub(super) struct GuideState {
     model: String,
     session_turns: u32,
     catalog: Catalog,
-    turn: u64,
-    running: Option<Running>,
-    /// Steps that are not carried out yet: one before them has no result so far, or the
-    /// user is busy in the editor.
-    queue: VecDeque<Step>,
-    /// How many steps this answer had so far, and how many of them opened a terminal.
-    steps: (usize, usize),
-    offers: Vec<Command>,
-    /// Commands that wait for the user's key, in order.
-    held: Vec<Held>,
-    /// The dialog that asks for that key is open. Each question has a number, so that
-    /// an answer can only count for the commands that it was given for.
-    asking: Option<u64>,
-    questions: u64,
-    /// What the last question said, and the unsaved work that existed then.
-    said: (String, Vec<Unsaved>),
-    /// The user agreed to something that was not true any more, so red asks again.
-    outdated: bool,
-    /// Commands that the user agreed to.
-    approved: VecDeque<Held>,
+    request: Request,
+    consent: Consent,
     /// One of them lasts, so nothing of this request can be taken back.
     lasting: bool,
     search: Option<Search>,
     /// The model could not be reached. The next question or opening tries again.
     lost: bool,
-    /// A step did not work, so later ones must not edit: they would hit another place.
-    broken: bool,
-    /// A step went to a pane that shows no file. An edit has to say where then.
-    off_file: bool,
-    /// This request opened a menu. Which file or place comes next is the user's choice.
-    chooses: bool,
     /// The definition that this request went to last.
     definition: Option<Definition>,
     /// Where the cursor of each window with a file is, as the last step left it. `None`
@@ -177,32 +153,8 @@ impl Editor {
             self.guide.dirty = true;
             match wish {
                 GuideKey::Submit(question) => self.ask_guide(question, runtime),
-                GuideKey::Undo => {
-                    let fact = self.undo_guide(buffer, runtime).await?;
-                    self.guide.last_effect = Some(self.without_secret_names(&fact.for_model()));
-                    let exchange = &mut self.guide.layer.exchange;
-                    exchange.answer.clear();
-                    exchange.offers.clear();
-                    exchange.facts = vec![fact];
-                    self.guide.offers.clear();
-                    self.guide.arrows.clear();
-                }
-                GuideKey::Offer(index) => {
-                    let Some(command) = self.guide.offers.get(index).cloned() else {
-                        continue;
-                    };
-                    self.guide.arrows.clear();
-                    self.guide.broken = false;
-                    self.guide.off_file = false;
-                    self.guide.chooses = false;
-                    self.guide.places = self.text_places();
-                    self.settle_lasting();
-                    let exchange = &mut self.guide.layer.exchange;
-                    exchange.answer.clear();
-                    exchange.facts.clear();
-                    self.do_for_guide(command, buffer, runtime).await?;
-                    self.guide.last_effect = self.guide_effects();
-                }
+                GuideKey::Undo => self.undo_by_key(buffer, runtime).await?,
+                GuideKey::Offer(index) => self.take_offer(index, buffer, runtime).await?,
                 GuideKey::HandOver => self.hand_guide_over(buffer, runtime).await?,
                 GuideKey::Taken | GuideKey::Close | GuideKey::Stop => {}
             }

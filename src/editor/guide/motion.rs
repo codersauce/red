@@ -346,7 +346,7 @@ impl Editor {
     }
 
     fn guide_mood(&self) -> Mood {
-        if self.guide.asking.is_some() || self.guide.away.is_some() {
+        if self.guide.consent.asking.is_some() || self.guide.away.is_some() {
             Mood::Quiet
         } else if self.guide.layer.exchange.phase == Phase::Waiting {
             Mood::Thinking
@@ -381,7 +381,7 @@ impl Editor {
             from: origin,
         };
         light.draw(buffer, &glow, drawn, mood, now);
-        if self.guide.asking.is_some() {
+        if self.guide.consent.asking.is_some() {
             // A serious question has the screen to itself.
             return;
         }
@@ -465,7 +465,7 @@ impl Editor {
         if has_main {
             others.insert(0, "take me to the main function");
         }
-        let other = others[self.guide.turn as usize % others.len()];
+        let other = others[self.guide.request.turn as usize % others.len()];
         vec![layout.to_string(), other.to_string()]
     }
 }

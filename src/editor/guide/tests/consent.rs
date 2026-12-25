@@ -136,21 +136,21 @@ async fn an_answer_counts_only_for_its_own_question() {
     h.run(Action::JoinLines(2)).await;
     h.ask("save this").await;
     h.answer(">do file.save\nSaved.").await;
-    let first = h.editor.guide.asking.unwrap();
+    let first = h.editor.guide.consent.asking.unwrap();
     // The question keeps the keyboard, so nothing else can be asked behind it.
     h.click_layer().await;
     assert!(!h.editor.guide_has_keyboard());
     h.press(KeyCode::Esc, KeyModifiers::NONE).await;
     h.ask("quit without saving").await;
     h.answer(">do file.force_quit\nBye.").await;
-    assert_ne!(h.editor.guide.asking, Some(first));
+    assert_ne!(h.editor.guide.consent.asking, Some(first));
     let quit = h
         .editor
         .answer_for_guide(first, true, &mut h.screen, &mut h.runtime)
         .await
         .unwrap();
     assert!(!quit);
-    assert!(h.editor.guide.asking.is_some());
+    assert!(h.editor.guide.consent.asking.is_some());
 }
 
 #[tokio::test]
@@ -160,7 +160,7 @@ async fn nothing_is_thrown_away_after_a_save_that_failed() {
     h.run(Action::JoinLines(2)).await;
     h.ask("save and quit").await;
     h.answer(">do file.save\n>do file.force_quit\nBye.").await;
-    let question = h.editor.guide.asking.unwrap();
+    let question = h.editor.guide.consent.asking.unwrap();
     let quit = h
         .editor
         .answer_for_guide(question, true, &mut h.screen, &mut h.runtime)
@@ -177,7 +177,7 @@ async fn nothing_is_thrown_away_after_a_save_that_failed() {
 async fn a_question_does_not_open_under_the_users_typing() {
     let (mut h, file) = with_code().await;
     h.ask("quit without saving").await;
-    let turn = h.editor.guide.turn;
+    let turn = h.editor.guide.request.turn;
     let text = ">do file.force_quit\nBye.".to_string();
     h.speaker.heard.send(Heard::Text { turn, text }).unwrap();
     h.settle().await;
@@ -194,7 +194,7 @@ async fn a_question_does_not_open_under_the_users_typing() {
 
     h.guide_key().await;
     h.settle().await;
-    assert!(h.editor.guide.asking.is_some());
+    assert!(h.editor.guide.consent.asking.is_some());
     h.press(KeyCode::Esc, KeyModifiers::NONE).await;
 }
 
@@ -203,7 +203,7 @@ async fn words_written_in_the_layer_never_answer_a_question() {
     let mut h = Harness::new();
     h.run(Action::JoinLines(2)).await;
     h.ask("quit without saving").await;
-    let turn = h.editor.guide.turn;
+    let turn = h.editor.guide.request.turn;
     h.chars("wait").await;
     // The answer comes in the middle of the next sentence.
     let text = ">do file.force_quit\nBye.".to_string();
@@ -223,7 +223,7 @@ async fn words_written_in_the_layer_never_answer_a_question() {
         assert!(!h.quits_on(KeyCode::Backspace).await);
     }
     h.pause(TYPING_PAUSE).await;
-    assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+    assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
 }
 
 #[tokio::test]
@@ -232,7 +232,7 @@ async fn unsaved_work_is_thrown_away_only_by_moving_to_it_and_enter() {
     h.run(Action::JoinLines(2)).await;
     h.ask("quit without saving").await;
     h.answer(">do file.force_quit\nBye.").await;
-    assert!(h.editor.guide.asking.is_some());
+    assert!(h.editor.guide.consent.asking.is_some());
     for _ in 0..2 {
         // Also when the delay for keys that came too early is over.
         h.pause(Duration::from_millis(800)).await;
@@ -240,7 +240,7 @@ async fn unsaved_work_is_thrown_away_only_by_moving_to_it_and_enter() {
             assert!(!h.quits_on(KeyCode::Char(letter)).await);
         }
         assert!(!h.quits_on(KeyCode::Enter).await);
-        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
     }
     h.pause(Duration::from_millis(800)).await;
     assert!(!h.quits_on(KeyCode::Right).await);
@@ -264,7 +264,7 @@ async fn a_key_that_is_held_down_never_answers() {
             return;
         }
         last = Instant::now();
-        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 }
@@ -294,7 +294,7 @@ async fn a_link_asks_first_from_every_mode_and_window() {
         h.settle().await;
         h.ask("open the link").await;
         h.answer(">do editor.follow_link\nOpened.").await;
-        let asks = h.editor.guide.asking.is_some();
+        let asks = h.editor.guide.consent.asking.is_some();
         assert_eq!(asks, case != "inside", "{case}: {:#?}", h.rows());
         if asks {
             assert!(h.shows("outside of red"), "{case}: {:#?}", h.rows());
@@ -334,7 +334,7 @@ async fn a_long_question_starts_with_the_worst_and_hides_nothing() {
     assert!(!h.quits_on(KeyCode::Right).await);
     h.pause(Duration::from_millis(300)).await;
     assert!(!h.quits_on(KeyCode::Enter).await);
-    assert!(h.editor.guide.asking.is_some());
+    assert!(h.editor.guide.consent.asking.is_some());
     for _ in 0..5 {
         assert!(!h.quits_on(KeyCode::PageDown).await);
     }
@@ -380,14 +380,14 @@ async fn half_an_answer_is_nothing_to_agree_to() {
     let mut h = Harness::new();
     h.run(Action::JoinLines(2)).await;
     h.ask("x").await;
-    let turn = h.editor.guide.turn;
+    let turn = h.editor.guide.request.turn;
     let text = ">do file.force_quit\n>do edit.co".to_string();
     h.speaker.heard.send(Heard::Text { turn, text }).unwrap();
     h.speaker.heard.send(Heard::Lost("gone".into())).unwrap();
     h.settle().await;
     h.pause(TYPING_PAUSE).await;
-    assert!(h.editor.guide.asking.is_none(), "{:#?}", h.rows());
-    assert!(h.editor.guide.held.is_empty());
+    assert!(h.editor.guide.consent.asking.is_none(), "{:#?}", h.rows());
+    assert!(!h.editor.guide.consent.is_wanted());
 }
 
 #[tokio::test]
@@ -422,7 +422,7 @@ async fn unsaved_work_that_came_after_the_question_is_asked_about_too() {
         }
         h.ask("quit without saving").await;
         h.answer(">do file.force_quit\nBye.").await;
-        assert!(h.editor.guide.asking.is_some());
+        assert!(h.editor.guide.consent.asking.is_some());
         assert_eq!(h.shows("are lost: source.txt"), named_already);
 
         // Someone else's edit.
@@ -431,7 +431,7 @@ async fn unsaved_work_that_came_after_the_question_is_asked_about_too() {
         assert!(!h.quits_on(KeyCode::Right).await);
         h.pause(Duration::from_millis(300)).await;
         assert!(!h.quits_on(KeyCode::Enter).await, "{:#?}", h.rows());
-        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
         assert!(h.shows("changed since you were asked"), "{:#?}", h.rows());
         assert!(h.shows("are lost: source.txt"), "{:#?}", h.rows());
 
@@ -490,7 +490,7 @@ async fn an_approved_step_does_not_make_the_question_outdated() {
     h.ask("x").await;
     h.answer(">do panel.layout_reset\n>do edit.join 2\n>do file.force_quit\nBye.")
         .await;
-    let question = h.editor.guide.asking.unwrap();
+    let question = h.editor.guide.consent.asking.unwrap();
     let quit = h
         .editor
         .answer_for_guide(question, true, &mut h.screen, &mut h.runtime)
@@ -526,7 +526,7 @@ async fn pasted_keys_do_not_select_and_accept() {
         }
         h.settle().await;
         assert!(!quits && !h.editor.take_deferred_quit(), "{first:?}");
-        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
         // It says why nothing happened, and then it works.
         assert!(h.shows("Press Enter again"), "{:#?}", h.rows());
         h.pause(Duration::from_millis(300)).await;
@@ -600,7 +600,7 @@ async fn a_foreign_change_does_not_hide_behind_an_approved_step() {
     h.press(KeyCode::Esc, KeyModifiers::NONE).await;
     h.ask("quit").await;
     h.answer(">do file.force_quit\nBye.").await;
-    assert!(h.editor.guide.asking.is_some());
+    assert!(h.editor.guide.consent.asking.is_some());
     assert!(!h.shows("changed since you were asked"));
 }
 
@@ -636,7 +636,7 @@ async fn closing_a_window_after_a_move_names_it_and_what_runs_in_it() {
             h.say_yes().await;
             h.settle().await;
         }
-        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.editor.guide.consent.asking.is_some(), "{:#?}", h.rows());
         assert!(h.shows("Close window: @"), "{:#?}", h.rows());
         assert!(h.shows("Still running"), "{:#?}", h.rows());
         assert_eq!(h.geometry().len(), 2);
