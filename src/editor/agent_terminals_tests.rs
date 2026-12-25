@@ -446,7 +446,7 @@ async fn one_window_goes_through_the_terminals_and_closing_it_keeps_them() {
     assert!(rows(&screen).contains(" localhost:5173/app ↗ "));
     assert!(rows(&screen).contains(" tests ● "));
     for name in ["tests", "server", "tests"] {
-        h.editor.next_agent_terminal();
+        h.editor.next_terminal();
         h.editor.service_terminals(&mut screen).await.unwrap();
         h.editor.render(&mut screen).unwrap();
         assert!(rows(&screen).contains(&format!("from {name}")), "{name}");
@@ -763,6 +763,35 @@ async fn the_preview_never_covers_a_terminal_and_a_closed_one_stays_closed() {
     // The shortcut brings it back.
     h.editor.handle_watch_key(KeyCode::Char('t'));
     assert_eq!(on_screen(&h), [".", "tests"]);
+}
+
+#[tokio::test]
+async fn without_room_a_new_terminal_takes_the_window_of_a_finished_one() {
+    let mut h = follow(28);
+    let mut screen = RenderBuffer::new(130, 28, &Style::default());
+    let (_one, first) = watch(&mut h, "one");
+    let (_two, _second) = watch(&mut h, "two");
+    // Both run, so the second has to do with the preview.
+    assert_eq!(on_screen(&h), [".", "one"]);
+    assert!(h.editor.agent_watch_window().is_some());
+
+    finish(&mut h, first, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    let before = h.editor.window().id;
+    // How it ended stays in sight until something new starts.
+    h.wait(1000);
+    assert_eq!(on_screen(&h), [".", "one"]);
+    let _three = watch(&mut h, "three");
+    assert_eq!(on_screen(&h), [".", "three"]);
+    assert_eq!(h.editor.window().id, before);
+    assert_eq!(
+        h.editor.panel_manager.focused_panel_id(),
+        Some("agent-conversation")
+    );
+    // The one that made room can still be read.
+    let key = h.editor.agent_terminals.runs[0].key.clone();
+    assert!(h.editor.terminals.has_agent_pane(&key));
 }
 
 #[tokio::test]

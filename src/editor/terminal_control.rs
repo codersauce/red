@@ -555,10 +555,14 @@ impl Editor {
         }
     }
 
-    pub(super) fn next_agent_terminal(&mut self) {
+    /// Shows the next terminal of the same owner in this window.
+    pub(super) fn next_terminal(&mut self) {
         let id = self.current_buffer().id();
-        let Some(key) = self.terminals.pane(id).and_then(|pane| pane.agent.clone()) else {
+        let Some(pane) = self.terminals.pane(id) else {
             return;
+        };
+        let Some(key) = pane.agent.clone() else {
+            return self.next_own_terminal();
         };
         let all = self.agent_terminals.siblings(&key);
         let at = all.iter().position(|other| *other == key).unwrap_or(0);

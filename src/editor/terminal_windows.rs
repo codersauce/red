@@ -12,7 +12,7 @@ use std::{
 };
 
 use super::{
-    agent_watch::{CommandKey, Place},
+    agent_watch::{CommandKey, Place, Spot},
     render_buffer::RenderBuffer,
     shared_terminals::{Job, Share},
     terminal_control::{Control, Title},
@@ -73,6 +73,10 @@ pub(super) struct TerminalManager {
     panes: Vec<TerminalPane>,
     /// Where the toggle came from.
     return_to: Option<FocusTarget>,
+    /// The last terminal that lost its window to another one, and that one.
+    covered: Option<(BufferId, BufferId)>,
+    /// What the window of the newest terminal showed before, if it is not a new split.
+    replaced: Option<BufferId>,
     last_frame: Option<Instant>,
     frame_owed: bool,
     /// Terminal that received a mouse press and is owed the rest of the gesture.
@@ -238,6 +242,13 @@ impl TerminalPane {
         self.owned = false;
         self.command = None;
         self.label = "shell".to_string();
+    }
+
+    /// Nothing runs in it, and nobody is using it.
+    fn is_finished(&self) -> bool {
+        let is_used =
+            self.agent.is_some() && (self.is_frozen() || self.owned && self.user_has_control());
+        self.exit.is_some_and(|exit| exit.keep) && !is_used
     }
 
     pub(super) fn is_frozen(&self) -> bool {
@@ -616,15 +627,15 @@ impl Editor {
             .unwrap_or_default()
     }
 
-    /// Keys for a terminal that can change hands.
+    /// Keys for terminals, and for one that can change hands.
     fn add_control_keys(&self, keys: &mut HashMap<String, KeyAction>) {
+        if self.window_terminal(self.window()).is_some() {
+            let action = KeyAction::Single(Action::NextTerminal);
+            keys.insert("Tab".to_string(), action);
+        }
         if self.active_terminal_control().is_some() {
-            for (key, action) in [
-                ("Enter", Action::ToggleTerminalControl),
-                ("Tab", Action::NextAgentTerminal),
-            ] {
-                keys.insert(key.to_string(), KeyAction::Single(action));
-            }
+            let action = KeyAction::Single(Action::ToggleTerminalControl);
+            keys.insert("Enter".to_string(), action);
         }
     }
 
@@ -772,7 +783,7 @@ impl Editor {
                 .map_or(shell.clone(), |name| name.to_string_lossy().into_owned())
         });
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.show_new_terminal(&label, Place::Below) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, Place::Own, command.as_deref()) else {
             return self.render(screen);
         };
 
@@ -798,6 +809,7 @@ impl Editor {
                 self.terminals.give_handle(buffer_id);
                 self.name_terminal(buffer_id);
                 self.terminals.return_to = origin;
+                self.say_what_is_covered(buffer_id);
                 if parse_prefix(&self.config.terminal.prefix).is_none() {
                     self.set_routine_warning(Some(format!(
                         "terminal.prefix {:?} is not usable; using {DEFAULT_PREFIX}",
@@ -806,7 +818,16 @@ impl Editor {
                 }
             }
             Err(error) => {
-                self.update_window_layout(WindowManager::close_window);
+                let replaced = self.terminals.replaced.take();
+                match replaced.and_then(|id| Some((id, self.preview_buffer_index(id)?))) {
+                    Some((id, index)) => {
+                        self.select_buffer(index);
+                        self.window_mut().wrap |= !self.terminals.is_live(id);
+                    }
+                    None => {
+                        self.update_window_layout(WindowManager::close_window);
+                    }
+                }
                 self.drop_hidden_buffer(buffer_id);
                 if let Some(origin) = origin {
                     self.focus_target(&origin);
@@ -817,38 +838,122 @@ impl Editor {
         self.render(screen)
     }
 
-    /// Where another agent terminal goes: the window to split and whether side by side.
-    /// The agent's terminals share their space before they take more from a file, and the
-    /// user's own keep theirs.
-    pub(super) fn terminal_split(&self) -> Option<(usize, bool)> {
-        let largest = |of_agent: bool| {
-            (0..self.window_manager.window_count())
-                .filter_map(|at| Some((at, self.window_manager.window_at_index(at)?)))
-                .filter(|(_, window)| self.window_manager.is_presented(window.id))
-                .filter(|(_, window)| match self.window_terminal(window) {
-                    Some(id) => {
-                        let pane = self.terminals.pane(id);
-                        of_agent && pane.is_some_and(|pane| pane.agent.is_some())
-                    }
-                    None => !of_agent,
-                })
-                .max_by_key(|(_, window)| window.size.0 * window.size.1)
+    /// Where another terminal goes. Each gets a split while there is room, first beside
+    /// other terminals. Then it takes the window of one that has finished, and only then
+    /// more from a file. The agent leaves the user's terminals alone.
+    pub(super) fn terminal_spot(&self, of_agent: bool, command: Option<&str>) -> Option<Spot> {
+        let windows: Vec<_> = (0..self.window_manager.window_count())
+            .filter_map(|at| Some((at, self.window_manager.window_at_index(at)?)))
+            .filter(|(_, window)| self.window_manager.is_presented(window.id))
+            .map(|(at, window)| (at, window, self.window_terminal(window)))
+            .collect();
+        let pane = |id: &Option<BufferId>| id.and_then(|id| self.terminals.pane(id));
+        let area = |window: &Window| window.size.0 * window.size.1;
+        let fits_below = |window: &Window, id: &Option<BufferId>| {
+            let kept = if id.is_some() {
+                MIN_ROWS
+            } else {
+                MIN_FILE_ROWS
+            };
+            // The divider takes a row too.
+            window.size.1 > kept + MIN_ROWS
         };
-        let shared = largest(true).and_then(|(at, window)| {
-            let beside = window.size.0 >= 2 * MIN_COLUMNS;
-            (beside || window.size.1 >= 2 * MIN_ROWS).then_some((at, beside))
-        });
-        shared.or_else(|| {
-            let (at, window) = largest(false)?;
-            (window.size.1 >= MIN_FILE_ROWS + MIN_ROWS).then_some((at, false))
+        let below = |at: usize| Spot::Split { at, beside: false };
+
+        // The user's own opens where they are.
+        let active = self.window_manager.active_window_id();
+        let mut here = windows.iter().filter(|(at, ..)| !of_agent && *at == active);
+        if here.any(|(_, window, id)| fits_below(window, id)) {
+            return Some(below(active));
+        }
+        let shared = windows
+            .iter()
+            .filter(|(_, _, id)| pane(id).is_some_and(|pane| !of_agent || pane.agent.is_some()))
+            .max_by_key(|(_, window, _)| area(window))
+            .and_then(|(at, window, id)| {
+                let beside = window.size.0 >= 2 * MIN_COLUMNS;
+                let has_room = beside || fits_below(window, id);
+                has_room.then_some(Spot::Split { at: *at, beside })
+            });
+        if shared.is_some() {
+            return shared;
+        }
+        let finished = self
+            .terminals
+            .panes
+            .iter()
+            .filter(|pane| pane.is_finished() && (!of_agent || pane.agent.is_some()));
+        let window_of = |pane: &TerminalPane| {
+            let shows = |id: &Option<BufferId>| *id == Some(pane.buffer_id);
+            windows
+                .iter()
+                .find(|(_, _, id)| shows(id))
+                .map(|(at, ..)| *at)
+        };
+        // Another run of a command replaces the one before.
+        let is_other = |pane: &&TerminalPane| {
+            pane.agent.is_some() || command.is_none() || pane.command.as_deref() != command
+        };
+        let mut finished: Vec<_> = finished.collect();
+        finished.sort_by_key(is_other);
+        if let Some(at) = finished.into_iter().find_map(window_of) {
+            return Some(Spot::Finished(at));
+        }
+        windows
+            .iter()
+            .filter(|(_, _, id)| id.is_none())
+            .max_by_key(|(_, window, _)| area(window))
+            .filter(|(_, window, id)| fits_below(window, id))
+            .map(|(at, ..)| below(*at))
+    }
+
+    /// The window of the terminal used last, for when there is no room for another.
+    fn terminal_to_cover(&self, of_agent: bool) -> Option<usize> {
+        let mut own: Vec<_> = self
+            .terminals
+            .panes
+            .iter()
+            .rev()
+            .filter(|pane| pane.agent.is_some() == of_agent)
+            .filter(|pane| !of_agent || !pane.user_has_control())
+            .collect();
+        // Someone may be reading frozen output.
+        own.sort_by_key(|pane| pane.is_frozen());
+        own.into_iter().find_map(|pane| {
+            let (window, at) = self.terminal_window(pane.buffer_id)?;
+            self.window_manager.is_presented(window.id).then_some(at)
         })
     }
 
-    /// Gives a terminal of the agent a split, or one below the active window if there is
-    /// no good place. Keeps the focus where it is if `behind`.
-    fn split_for_agent(&mut self, index: usize, behind: bool) -> bool {
-        let Some((at, beside)) = self.terminal_split() else {
-            return !behind && self.update_window_layout(|w| w.split_horizontal(index));
+    /// Gives a terminal its place. Keeps the focus where it is if `behind`.
+    fn place_terminal(
+        &mut self,
+        index: usize,
+        of_agent: bool,
+        behind: bool,
+        command: Option<&str>,
+    ) -> bool {
+        self.terminals.replaced = None;
+        let spot = self.terminal_spot(of_agent, command);
+        let (at, beside) = match spot {
+            Some(Spot::Split { at, beside }) => (at, beside),
+            Some(Spot::Finished(at)) => {
+                self.show_in_window(at, index, behind);
+                return true;
+            }
+            None if behind => return false,
+            None => {
+                let Some(at) = self.terminal_to_cover(of_agent) else {
+                    return self.update_window_layout(|w| w.split_horizontal(index));
+                };
+                let covered = self
+                    .window_manager
+                    .window_at_index(at)
+                    .and_then(|window| self.window_terminal(window));
+                self.show_in_window(at, index, behind);
+                self.terminals.covered = covered.map(|id| (id, self.current_buffer().id()));
+                return true;
+            }
         };
         if !self.update_window_layout(|windows| windows.split_behind(at, index, beside)) {
             return false;
@@ -867,8 +972,36 @@ impl Editor {
         true
     }
 
+    /// Shows a buffer in the window of another terminal.
+    fn show_in_window(&mut self, at: usize, index: usize, behind: bool) {
+        let before = self.window_manager.active_stable_window_id();
+        self.set_active_window(at);
+        let window = self.window().id;
+        let id = self.current_buffer().id();
+        self.terminals.replaced = Some(id);
+        // Finished output changed how its window wraps.
+        let frozen = self
+            .terminals
+            .pane(id)
+            .and_then(|pane| pane.frozen.as_ref());
+        if let Some(wrap) = frozen.and_then(|frozen| frozen.previous_wrap.get(&window)) {
+            self.window_mut().wrap = *wrap;
+        }
+        self.select_buffer(index);
+        if behind {
+            if let Some(at) = before.and_then(|id| self.window_manager.window_index(id)) {
+                self.set_active_window(at);
+            }
+        }
+    }
+
     /// Shows a new terminal buffer. Focuses it unless it opens behind.
-    fn show_new_terminal(&mut self, label: &str, place: Place) -> Option<BufferId> {
+    fn show_new_terminal(
+        &mut self,
+        label: &str,
+        place: Place,
+        command: Option<&str>,
+    ) -> Option<BufferId> {
         let mut buffer = Buffer::readonly_text(terminal_name(label), String::new());
         buffer.terminal = true;
         buffer.set_syntax_selection(SyntaxSelection::Off);
@@ -883,9 +1016,9 @@ impl Editor {
                 self.select_buffer(index);
                 true
             }
-            Place::Below => self.update_window_layout(|w| w.split_horizontal(index)),
-            Place::Split => self.split_for_agent(index, /*behind*/ false),
-            Place::Behind => self.split_for_agent(index, /*behind*/ true),
+            Place::Own => self.place_terminal(index, /*of_agent*/ false, false, command),
+            Place::Split => self.place_terminal(index, /*of_agent*/ true, false, None),
+            Place::Behind => self.place_terminal(index, /*of_agent*/ true, true, None),
         };
         if is_shown {
             return Some(buffer_id);
@@ -913,7 +1046,7 @@ impl Editor {
         place: Place,
     ) -> Result<(), Box<TerminalSession>> {
         let origin = self.current_focus_target();
-        let Some(buffer_id) = self.show_new_terminal(&label, place) else {
+        let Some(buffer_id) = self.show_new_terminal(&label, place, None) else {
             if let Some(origin) = origin {
                 self.focus_target(&origin);
             }
@@ -942,12 +1075,48 @@ impl Editor {
             self.focus_target(&FocusTarget::Window(window.id));
         } else if !self
             .preview_buffer_index(id)
-            .is_some_and(|index| self.split_for_agent(index, /*behind*/ false))
+            .is_some_and(|index| self.place_terminal(index, /*of_agent*/ true, false, None))
         {
             self.set_legacy_message(Some("No room for a terminal window".to_string()));
         }
         self.terminals.return_to = origin;
         true
+    }
+
+    /// Tells how to return to a terminal that had to make room for `by`.
+    fn say_what_is_covered(&mut self, by: BufferId) {
+        let covered = self.terminals.covered.filter(|(_, cover)| *cover == by);
+        let Some(pane) = covered.and_then(|(id, _)| self.terminals.pane(id)) else {
+            return;
+        };
+        let message = format!(
+            "No room for another split · {} Tab shows {}",
+            self.terminal_prefix().0,
+            pane.name()
+        );
+        self.set_legacy_message(Some(message));
+    }
+
+    /// Shows the user's next terminal in this window. Hidden ones come first.
+    pub(super) fn next_own_terminal(&mut self) {
+        let here = self.current_buffer().id();
+        let own = self.terminals.panes.iter();
+        let mut others: Vec<_> = own
+            .filter(|pane| pane.agent.is_none() && pane.buffer_id != here)
+            .map(|pane| (self.terminal_window(pane.buffer_id), pane.buffer_id))
+            .collect();
+        others.sort_by_key(|(window, _)| window.is_some());
+        match others.into_iter().next() {
+            Some((Some((window, _)), _)) => {
+                self.focus_target(&FocusTarget::Window(window.id));
+            }
+            Some((None, id)) => {
+                if let Some(index) = self.preview_buffer_index(id) {
+                    self.select_buffer(index);
+                }
+            }
+            None => self.set_legacy_message(Some("There is no other terminal".to_string())),
+        }
     }
 
     /// Jumps to the last used terminal, or back to where the last jump started.
@@ -973,7 +1142,9 @@ impl Editor {
         if let Some((window, _)) = self.terminal_window(id) {
             self.focus_target(&FocusTarget::Window(window.id));
         } else if let Some(index) = self.preview_buffer_index(id) {
-            if !self.update_window_layout(|windows| windows.split_horizontal(index)) {
+            if self.place_terminal(index, /*of_agent*/ false, false, None) {
+                self.say_what_is_covered(id);
+            } else {
                 self.set_current_buffer(screen, index).await?;
             }
         }
@@ -1374,6 +1545,14 @@ impl Editor {
         let was_active = self.current_buffer().id() == id;
         let active_window = self.window_manager.active_stable_window_id();
         self.terminals.panes.retain(|pane| pane.buffer_id != id);
+        let covered = self.terminals.covered.take_if(|(_, by)| *by == id);
+        let covered = covered.and_then(|(id, _)| {
+            let is_hidden = self.terminals.pane(id).is_some() && self.terminal_window(id).is_none();
+            self.preview_buffer_index(id).filter(|_| is_hidden)
+        });
+        if let (Some(index), Some((_, at))) = (covered, self.terminal_window(id)) {
+            self.show_in_window(at, index, !was_active);
+        }
         while let Some((_, at)) = self.terminal_window(id) {
             self.set_active_window(at);
             if !self.update_window_layout(WindowManager::close_window) {

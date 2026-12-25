@@ -1809,7 +1809,7 @@ fn action_label(action: &Action) -> String {
         Action::ResumeTerminal => "Return to terminal".to_string(),
         Action::SendTerminalPrefix => "Send prefix key".to_string(),
         Action::ToggleTerminalControl => "Take or return control".to_string(),
-        Action::NextAgentTerminal => "Next agent terminal".to_string(),
+        Action::NextTerminal => "Next terminal".to_string(),
         Action::TerminalChapter(true) => "Next command".to_string(),
         Action::TerminalChapter(false) => "Previous command".to_string(),
         Action::NextWindow => "Next window".to_string(),

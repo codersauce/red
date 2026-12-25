@@ -7698,7 +7698,7 @@ impl Editor {
                 | Action::ResumeTerminal
                 | Action::SendTerminalPrefix
                 | Action::ToggleTerminalControl
-                | Action::NextAgentTerminal
+                | Action::NextTerminal
                 | Action::ResizeWindowLeft(_)
                 | Action::ResizeWindowRight(_)
                 | Action::ResizeWindowUp(_)
@@ -22928,8 +22928,8 @@ impl Editor {
                 Action::ToggleTerminalControl => {
                     self.change_terminal_control(buffer, runtime).await?;
                 }
-                Action::NextAgentTerminal => {
-                    self.next_agent_terminal();
+                Action::NextTerminal => {
+                    self.next_terminal();
                     self.render(buffer)?;
                 }
                 Action::TerminalChapter(forward) => {

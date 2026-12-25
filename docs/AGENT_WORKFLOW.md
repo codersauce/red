@@ -784,8 +784,10 @@ its own once its command has run for a moment. The first goes below your file an
 the next ones share that space, so your file keeps its size. The focus stays in
 the Agent pane. Closing a window keeps its terminal. It does not open by itself
 again: later commands show in the preview, over your file, until you press Alt-t.
-The preview also stands in when there is no room for a split. Follow never covers
-a terminal.
+Without room for another split, a new terminal takes the window of one that has
+finished, and Ctrl-w Tab shows that one again. While all of them are busy, the
+command shows in the preview. Follow never covers a terminal that is running, that
+you froze or control, or that is your own.
 
 A long command keeps running while the agent works. Stopping the turn stops the
 command it waits for. Servers left running are listed when the turn ends, and
@@ -796,7 +798,7 @@ Go to the latest terminal with Alt-t. Its title says who has control:
 | Key in the terminal | Action |
 | --- | --- |
 | Ctrl-w Enter | Take control to type, or return it |
-| Ctrl-w Tab | Show the conversation's next terminal in this window |
+| Ctrl-w Tab | Show the conversation's next terminal in this window, or your next one in yours |
 | Ctrl-w [ | Freeze the output to search and copy it |
 | `[[`, `]]` | Move between the ends of commands |
 

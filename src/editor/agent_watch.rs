@@ -41,12 +41,23 @@ const MARGIN: usize = 2;
 pub(super) enum Place {
     /// In the active window.
     Here,
-    /// In a split below the active window.
-    Below,
-    /// In a split with the agent's other terminals, or below the file.
+    /// Where there is room for one of the user's.
+    Own,
+    /// Where there is room for one of the agent's.
     Split,
     /// The same, but the focus stays where it is.
     Behind,
+}
+
+/// A window for another terminal, by its index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Spot {
+    Split {
+        at: usize,
+        beside: bool,
+    },
+    /// The terminal in it has finished.
+    Finished(usize),
 }
 
 /// Identifies a command by conversation and provider id.
@@ -90,6 +101,8 @@ struct Command {
     revealed: Option<Instant>,
     /// An edit or a newer command came first, so it must not take over.
     passed_over: bool,
+    /// It was due for a window when there was none to have.
+    had_no_room: bool,
     marker_from: Option<usize>,
     pending: String,
     received: usize,
@@ -457,6 +470,7 @@ impl Watch {
             started: now,
             revealed: None,
             passed_over: false,
+            had_no_room: false,
             marker_from: None,
             pending: String::new(),
             received: 0,
@@ -882,15 +896,25 @@ impl Editor {
         }
         let mut opened = false;
         // Several can start at once, and each gets its own.
-        while self.is_following_agent() && self.terminal_split().is_some() {
+        while self.is_following_agent() {
+            let spot = self.terminal_spot(true, None);
             let placed = |key: &CommandKey| self.agent_terminals.was_placed(key);
-            let next = self.agent_watch.commands.iter_mut().find(|command| {
+            let mut due = self.agent_watch.commands.iter_mut().filter(|command| {
                 command.owned
                     && command.screen.is_some()
                     && command.is_running()
                     && now.saturating_duration_since(command.started) >= REVEAL_AFTER
                     && !placed(&command.key)
             });
+            let next = match spot {
+                Some(Spot::Split { .. }) => due.next(),
+                // One that was already in the preview would hide how the other ended.
+                Some(Spot::Finished(_)) => due.find(|command| !command.had_no_room),
+                None => {
+                    due.for_each(|command| command.had_no_room = true);
+                    None
+                }
+            };
             let Some(command) = next else {
                 break;
             };

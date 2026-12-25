@@ -599,3 +599,121 @@ impl Harness {
         widths.min().unwrap()
     }
 }
+
+impl Harness {
+    /// Shows a terminal that keeps running until it is told a line.
+    async fn open_waiting(&mut self, name: &str) {
+        let command = format!("echo '{name} is up'; read -r x");
+        self.run(Action::RunInTerminal(command)).await;
+        self.until_row(&format!("{name} is up")).await;
+    }
+
+    fn sizes(&self) -> Vec<usize> {
+        let windows = self.editor.window_manager.windows().into_iter();
+        windows.map(|window| window.size.1).collect()
+    }
+}
+
+#[tokio::test]
+async fn running_a_command_again_reuses_its_window_when_there_is_no_room() {
+    let mut red = Harness::new();
+    let wrap = red.editor.window().wrap;
+    for _ in 0..4 {
+        red.run(Action::RunInTerminal("echo hi".into())).await;
+        red.until("the exit", |red| red.message().contains("finished"))
+            .await;
+        assert!(red.in_terminal());
+        assert!(red.row("hi").is_some(), "{:#?}", red.rows());
+        assert_eq!(red.windows(), 2);
+        assert!(red.sizes().iter().all(|rows| *rows >= MIN_ROWS));
+    }
+    // The ones it replaced are gone.
+    red.run(Action::Refresh).await;
+    red.editor.service_terminals(&mut red.screen).await.unwrap();
+    assert_eq!(red.editor.terminals.panes.len(), 1);
+    assert_eq!(red.editor.buffer_manager.len(), 2);
+    red.open_shell().await;
+    assert_eq!(red.windows(), 2);
+    assert_eq!(red.editor.window().wrap, wrap);
+}
+
+#[tokio::test]
+async fn without_room_a_running_terminal_is_covered_and_comes_back() {
+    let mut red = Harness::new();
+    let file = red.editor.window().id;
+    red.open_waiting("one").await;
+    red.open_waiting("two").await;
+    assert_eq!(red.windows(), 2);
+    assert!(
+        red.message().contains("Ctrl-w Tab shows @echo"),
+        "{}",
+        red.message()
+    );
+    assert!(red.editor.window_manager.window(file).is_some());
+    assert_eq!(red.editor.busy_terminals().len(), 2);
+
+    for name in ["one", "two", "one"] {
+        red.ctrl('w').await;
+        red.press(KeyCode::Tab, KeyModifiers::NONE).await;
+        // The editor notes which one was used last while it runs.
+        red.editor.service_terminals(&mut red.screen).await.unwrap();
+        red.until_row(&format!("{name} is up")).await;
+        assert_eq!(red.windows(), 2);
+    }
+    // The toggle brings a hidden one back the same way.
+    red.run(Action::Quit(false)).await;
+    assert_eq!(red.windows(), 1);
+    red.run(Action::ToggleTerminal).await;
+    assert_eq!(red.windows(), 2);
+    red.until_row("one is up").await;
+}
+
+#[tokio::test]
+async fn a_shell_that_ends_returns_the_window_to_the_one_it_covered() {
+    let mut red = Harness::new();
+    red.open_waiting("server").await;
+    red.run(Action::OpenTerminal).await;
+    red.until("a prompt", |red| {
+        red.rows().iter().any(|row| row.ends_with(['$', '#']))
+    })
+    .await;
+    assert_eq!(red.windows(), 2);
+    assert!(red.row("server is up").is_none());
+    red.line("exit").await;
+    red.until_row("server is up").await;
+    assert_eq!(red.windows(), 2);
+    assert!(red.in_terminal());
+    // It still takes keys.
+    red.line("").await;
+    red.until("the end", |red| red.message().contains("finished"))
+        .await;
+}
+
+#[tokio::test]
+async fn a_shell_that_cannot_start_leaves_the_covered_terminal_in_place() {
+    let mut red = Harness::new();
+    red.open_waiting("server").await;
+    red.editor.config.terminal.shell = Some("/nonexistent/shell".into());
+    red.run(Action::OpenTerminal).await;
+    assert_eq!(red.windows(), 2);
+    assert!(red.row("server is up").is_some(), "{:#?}", red.rows());
+    assert_eq!(red.editor.buffer_manager.len(), 2);
+}
+
+/// In a small window, a new one opens beside the terminal with the most space.
+#[tokio::test]
+async fn a_small_window_leaves_the_split_to_a_larger_terminal() {
+    let mut red = Harness::new();
+    red.event(Event::Resize(WIDTH as u16, 100)).await;
+    red.open_waiting("one").await;
+    let file = red.sizes()[0];
+    red.open_waiting("two").await;
+    red.open_waiting("three").await;
+    let before = red.sizes();
+    red.open_waiting("four").await;
+    let sizes = red.sizes();
+    assert_eq!((before.len(), sizes.len()), (4, 5), "{sizes:?}");
+    assert!(sizes.iter().all(|rows| *rows >= MIN_ROWS), "{sizes:?}");
+    // The first terminal had the most space, and the file keeps its own.
+    assert!(sizes[1] < before[1] && sizes[0] == file, "{sizes:?}");
+}

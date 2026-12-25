@@ -47,7 +47,7 @@ A terminal is busy while a command runs or the user has their shell in it. The a
 
 ### Windows
 
-A new terminal opens in a split of its own, because a preview painted over a window hid the file or another terminal and then changed the layout when the user wanted to type. The split opens without the focus, only while the user follows the agent from its pane, and only once the command has run for a moment. The agent's terminals divide their own space before they take more from a file, and never take it from the user's own terminals. A terminal the user closed does not open by itself again.
+A new terminal opens in a split of its own, because a preview painted over a window hid the file or another terminal and then changed the layout when the user wanted to type. The split opens without the focus, only while the user follows the agent from its pane, and only once the command has run for a moment. The agent's terminals divide their own space before they take more from a file, and never take it from the user's own terminals. Splits stop at seven rows. Dividing further left windows of one row, and equal shares only delay that. A new terminal then takes the window of a finished one. A command that already runs in the preview does not, because that would hide how the other one ended. The same limits hold for the user's own terminals, which, asked for by name, cover the one used last when nothing has finished. A terminal the user closed does not open by itself again.
 
 ### The user's own terminals
 

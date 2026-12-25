@@ -424,6 +424,11 @@ A focused terminal is live: every key goes to the program, except `Ctrl-w`.
 The mouse wheel scrolls back, and typing returns to the prompt. Dragging selects
 output. Hold `Shift` to do either when a program uses the mouse itself.
 
+A new terminal opens below the current window. If that is too small, it opens next
+to the terminal with the most space. Without room for another split, it takes the
+window of a finished command, or covers the terminal you used last. That one keeps
+running, and `Ctrl-w Tab` shows it again.
+
 `:q` hides a terminal and leaves its program running. `:bd!` ends the program,
 and `:qa` quits Red. Red asks for `:qa!` before quitting while a terminal is
 running something.
