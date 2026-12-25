@@ -153,9 +153,13 @@ mod tests {
     async fn images_that_find_no_room_are_named() {
         let dir = tempfile::tempdir().unwrap();
         let picture = crate::agent_images::save_pasted(dir.path(), 1, 1, &[1, 2, 3, 255]).unwrap();
-        let text = "x".repeat(FRAME_LIMIT - 1_500);
+        // Room for the notes, whose length depends on the path, for the rest of the
+        // message, and for some of the pictures.
+        let notes = 4 * note(&picture, LONGEST_REASON).to_string().len();
+        let text = "x".repeat(FRAME_LIMIT - notes - 400);
         let message = user_message("session", "id", text, vec![picture; 4]).await;
         crate::claude::launch::frame(&message).unwrap();
+        assert_eq!(message["message"]["content"][1]["type"], "image");
         let last = message["message"]["content"][4]["text"].as_str().unwrap();
         assert!(last.ends_with("too many images in one message)"), "{last}");
     }
