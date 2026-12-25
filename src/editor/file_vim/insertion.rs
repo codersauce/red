@@ -1,14 +1,15 @@
 //! Edits that Insert-mode keys make inside the insertion that Vimlet records for dot.
 
 use super::FileVim;
+use crate::editing::RopeText;
 use crate::editor::{insert_keys::InsertEdit, Action, Editor, RenderBuffer, Runtime, TextPosition};
-use vimlet::{Binding, Command, HostCommand, Input, Key, Lifecycle, Mode};
+use vimlet::{
+    AppliedEdit, Binding, Command, HostCommand, HostOutcome, Input, Key, Lifecycle, Mode,
+    OperationKind, Replacement, TextSource as _, Transaction,
+};
 
 /// The host commands from this number on are entries of [`InsertEdits`].
 const FIRST_EDIT: u64 = 16;
-
-/// The longest typed text that is taken back one character at a time.
-const LONGEST_TYPED_TEXT: usize = 100;
 
 /// The edits that recorded insertions refer to.
 #[derive(Default)]
@@ -39,6 +40,132 @@ impl InsertEdits {
     }
 }
 
+/// What the running insertion typed since it started or the cursor moved.
+///
+/// Vimlet repeats typed text for a count and in the rows of a block, but doesn't know which
+/// part of it an [`InsertEdit`] took back.
+#[derive(Default)]
+pub(super) struct TypedText {
+    /// The text that Vimlet would repeat.
+    recorded: String,
+    left: String,
+    /// Whether every further round of a count deletes what the round before it typed.
+    restarts_line: bool,
+    /// Whether older text was deleted, which happens only once.
+    deleted_older: bool,
+}
+
+impl TypedText {
+    /// Notes a change to the text before or after the cursor, as Vimlet records it.
+    fn note_key(&mut self, replacements: &[Replacement], edits: &[AppliedEdit], cursor: usize) {
+        let [replacement] = replacements else { return };
+        if edits.is_empty() {
+            return;
+        }
+        if !replacement.text.is_empty() {
+            for edit in edits {
+                self.recorded.push_str(&edit.inserted);
+                self.left.push_str(&edit.inserted);
+            }
+        } else if replacement.range.end.0 == cursor {
+            for text in [&mut self.recorded, &mut self.left] {
+                text.truncate(text.prev_grapheme(text.len()));
+            }
+        }
+    }
+
+    fn note_edit(&mut self, edit: &InsertEdit) {
+        match edit {
+            InsertEdit::Delete(_) => self.deleted_older = true,
+            InsertEdit::TakeBack {
+                characters,
+                restarts_line,
+            } => {
+                let end = self
+                    .left
+                    .char_indices()
+                    .rev()
+                    .take(*characters)
+                    .last()
+                    .map_or(self.left.len(), |(start, _)| start);
+                self.left.truncate(end);
+                self.restarts_line |= restarts_line;
+            }
+            InsertEdit::Lines(_) | InsertEdit::Block(_) => {}
+        }
+    }
+
+    /// Follows an operation that the file has carried out.
+    pub(super) fn follow(
+        &mut self,
+        kind: &OperationKind,
+        edit: Option<&InsertEdit>,
+        outcome: &HostOutcome,
+        inserting: bool,
+        cursor: usize,
+    ) {
+        let HostOutcome::Applied { edits, .. } = outcome else {
+            return;
+        };
+        if let Some(edit) = edit {
+            self.note_edit(edit);
+        } else if let OperationKind::Edit {
+            replacements,
+            transaction,
+            ..
+        } = kind
+        {
+            if matches!(transaction, Transaction::Begin | Transaction::BreakInsert) {
+                *self = Self::default();
+            }
+            if inserting && matches!(transaction, Transaction::Begin | Transaction::Continue) {
+                self.note_key(replacements, edits, cursor);
+            }
+        }
+    }
+
+    /// Corrects the copies that Vimlet adds when an insertion with a count or in a block ends.
+    pub(super) fn correct_copies(&self, kind: &mut OperationKind, text: &RopeText, at: usize) {
+        let OperationKind::Edit {
+            replacements,
+            cursor,
+            transaction: Transaction::End,
+            ..
+        } = kind
+        else {
+            return;
+        };
+        let unchanged = self.recorded == self.left && !self.restarts_line && !self.deleted_older;
+        if unchanged || self.recorded.is_empty() || replacements.is_empty() {
+            return;
+        }
+        let own_line = format!("\n{}", self.recorded);
+        replacements.retain_mut(|copies| {
+            let counted = copies.range.start.0 == at;
+            let own_lines = counted && copies.text.starts_with(&own_line);
+            if counted && (self.deleted_older || self.restarts_line && !own_lines)
+                || self.left.is_empty() && !own_lines
+            {
+                return false;
+            }
+            copies.text = copies.text.replace(&self.recorded, &self.left);
+            true
+        });
+        // For a count, the cursor ends on the last character of the last copy.
+        if cursor.0 > at || replacements.is_empty() {
+            let copies = replacements
+                .iter()
+                .find(|copies| copies.range.start.0 == at);
+            cursor.0 = match copies {
+                Some(copies) if copies.text.ends_with('\n') => at + copies.text.len(),
+                Some(copies) => at + copies.text.prev_grapheme(copies.text.len()),
+                None if at > text.line_start(at) => text.prev_grapheme(at),
+                None => at,
+            };
+        }
+    }
+}
+
 impl FileVim {
     /// The count that a command gives to the insertion that it starts.
     pub(super) fn note_insertion_count(&mut self, input: &Input) {
@@ -57,6 +184,7 @@ impl FileVim {
             .lifecycle(&mut self.state, Lifecycle::LeaveMode);
         self.state.sync_mode(Mode::Insert);
         self.insertion_count = 1;
+        self.typed = TypedText::default();
         self.from_block = false;
         self.block_insertion = None;
     }
@@ -74,30 +202,17 @@ impl Editor {
     pub(in crate::editor) async fn take_back_typed_text(
         &mut self,
         target: TextPosition,
+        restarts_line: bool,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let cursor = self.cursor_text_position();
         let file = self.current_buffer();
-        let characters = file.position_to_char_idx(cursor) - file.position_to_char_idx(target);
-        // Counts and the rows of a block repeat only text and Backspace.
-        let once = self.file_vim.insertion_count <= 1 && self.file_vim.block_insertion().is_none();
-        if once && characters > LONGEST_TYPED_TEXT {
-            return self
-                .run_insert_edit(InsertEdit::TakeBack(characters), buffer, runtime)
-                .await;
-        }
-        loop {
-            let cursor = self.cursor_text_position();
-            if cursor <= target {
-                return Ok(());
-            }
-            self.drive_file_vim(Input::key(Key::Backspace), None, buffer, runtime)
-                .await?;
-            if self.cursor_text_position() >= cursor {
-                return Ok(());
-            }
-        }
+        let edit = InsertEdit::TakeBack {
+            characters: file.position_to_char_idx(cursor) - file.position_to_char_idx(target),
+            restarts_line,
+        };
+        self.run_insert_edit(edit, buffer, runtime).await
     }
 
     pub(in crate::editor) async fn type_in_file_insertion(
@@ -132,12 +247,11 @@ impl Editor {
     ) -> anyhow::Result<()> {
         let copies = match edit {
             InsertEdit::Lines(_) | InsertEdit::Block(_) => self.file_vim.insertion_count,
-            InsertEdit::Delete(_) | InsertEdit::TakeBack(_) => 1,
+            InsertEdit::Delete(_) | InsertEdit::TakeBack { .. } => 1,
         };
-        // Such an edit belongs to one place. It can't be repeated for a count or in the
-        // other rows of a block.
-        let counted = self.file_vim.insertion_count > 1 && matches!(edit, InsertEdit::Delete(_));
-        if counted || self.file_vim.block_insertion().is_some() {
+        // Any other edit belongs to one place and can't be repeated in the rows of a block.
+        if self.file_vim.block_insertion().is_some() && !matches!(edit, InsertEdit::TakeBack { .. })
+        {
             self.file_vim.restart_insertion();
         }
         let command = self.file_vim.insert_edits.command(edit, copies);

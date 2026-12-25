@@ -525,6 +525,136 @@ async fn a_long_pasted_line_is_deleted_at_once() {
 }
 
 #[tokio::test]
+async fn counts_and_dot_repeat_what_is_left_as_in_neovim() {
+    // `<Long>` is a paste of 101 characters.
+    let cases = [
+        (
+            "i<Long><C-u>ab<Esc>j02.",
+            (1, 8),
+            "above word|foo bar abbaz|abbelow text qq",
+            (2, 1),
+        ),
+        (
+            "i<Long><C-u>ab<Esc>j0.",
+            (1, 8),
+            "above word|foo bar abbaz|abbelow text qq",
+            (2, 1),
+        ),
+        (
+            "3i<Long><C-u>ab<Esc>",
+            (1, 8),
+            "above word|foo bar abbaz|below text qq",
+            (1, 9),
+        ),
+        (
+            "3i<Long><C-u><Esc>",
+            (1, 8),
+            "above word|foo bar baz|below text qq",
+            (1, 7),
+        ),
+        (
+            "2o<Long><C-u>ab<Esc>",
+            (1, 8),
+            "above word|foo bar baz|ab|ab|below text qq",
+            (3, 1),
+        ),
+        (
+            "2o<Long><C-u><Esc>",
+            (1, 8),
+            "above word|foo bar baz|||below text qq",
+            (3, 0),
+        ),
+        (
+            "<C-v>jI<Long><C-u>ab<Esc>",
+            (1, 4),
+            "above word|foo abbar baz|beloabw text qq",
+            (1, 4),
+        ),
+        (
+            "<C-v>jI<Long><C-u><Esc>",
+            (1, 4),
+            "above word|foo bar baz|below text qq",
+            (1, 3),
+        ),
+        (
+            "<C-v>j$A<Long><C-u>ab<Esc>",
+            (1, 4),
+            "above word|foo bar bazab|below text qqab",
+            (1, 4),
+        ),
+        (
+            "3icd <Long><C-w>ab<Esc>",
+            (1, 8),
+            "above word|foo bar cd abcd abcd abbaz|below text qq",
+            (1, 22),
+        ),
+        (
+            "3icd <Long><C-w><BS><Esc>",
+            (1, 8),
+            "above word|foo bar cdcdcdbaz|below text qq",
+            (1, 13),
+        ),
+        (
+            "2A<C-w>X<Esc>j0.",
+            (1, 0),
+            "above word|foo bar X|below text X",
+            (2, 11),
+        ),
+        (
+            "2A<C-w>X<Esc>j0.k0.",
+            (1, 0),
+            "above word|foo bar X|below text X",
+            (1, 8),
+        ),
+        ((1, 0), "above word|X|X", (2, 0)),
+        (
+            "2A<C-w>X<Esc>j03.",
+            (1, 0),
+            "above word|foo bar X|below text X",
+            (2, 11),
+        ),
+        ("2A<C-u>X<Esc>j0.", (1, 0), "above word|X|X", (2, 0)),
+        (
+            "3i<C-w>X<Esc>j$.",
+            (1, 8),
+            "above word|foo Xbaz|below text Xq",
+            (2, 11),
+        ),
+        (
+            "3a<C-w>X<Esc>u",
+            (1, 8),
+            "above word|foo bar baz|below text qq",
+            (1, 9),
+        ),
+    ];
+    for (keys, cursor, expected, at) in cases {
+        let mut editor = editor(TEXT, cursor);
+        for (index, part) in keys.split("<Long>").enumerate() {
+            if index > 0 {
+                let long = Event::Paste("x".repeat(101));
+                editor.test_execute_event(long).await.unwrap();
+            }
+            type_keys(&mut editor, part).await;
+        }
+        assert_eq!(outcome(&editor), (expected.to_string(), at), "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn long_text_in_a_counted_or_block_insertion_is_deleted_at_once() {
+    for start in ["3i", "<C-v>jI"] {
+        let mut editor = editor(TEXT, (1, 4));
+        type_keys(&mut editor, start).await;
+        editor
+            .test_execute_event(Event::Paste("x".repeat(200_000)))
+            .await
+            .unwrap();
+        type_keys(&mut editor, "<C-u><Esc>").await;
+        assert_eq!(editor.current_buffer().contents(), TEXT, "{start}");
+    }
+}
+
+#[tokio::test]
 async fn dot_repeats_a_change_whose_long_text_was_deleted() {
     let mut editor = editor(TEXT, (1, 4));
     type_keys(&mut editor, "cwone ").await;
