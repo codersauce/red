@@ -796,11 +796,15 @@ fn git_repository_root(search_dir: &Path) -> Option<PathBuf> {
 }
 
 async fn git_changes_from_status(repository_root: PathBuf) -> Option<StatuslineGitChanges> {
+    let args = ["status", "--porcelain=v1", "--untracked-files=normal"];
+    let args = crate::git_scope::limited(&repository_root, &args)
+        .await
+        .ok()?;
     let mut command = tokio::process::Command::new("git");
     command
         .arg("-C")
         .arg(repository_root)
-        .args(["status", "--porcelain=v1", "--untracked-files=normal"])
+        .args(args)
         // Nobody asked for this run, so it must not lock out the user's own.
         .env("GIT_OPTIONAL_LOCKS", "0")
         .stdin(std::process::Stdio::null());
