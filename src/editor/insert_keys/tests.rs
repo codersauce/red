@@ -891,3 +891,136 @@ async fn removed_indentation_belongs_to_the_undo_step_of_its_insertion() {
         assert_eq!(editor.current_buffer().contents(), text, "{keys}");
     }
 }
+
+/// Keys that put a register into the file.
+const PUTS: [&str; 24] = [
+    "p",
+    "P",
+    "3p",
+    "2Pj.",
+    "p.",
+    "vp",
+    "v3p",
+    "vjP",
+    "vpj.",
+    "Vp",
+    "VjP",
+    "V2p",
+    "<C-v>jp",
+    "<C-v>jP",
+    "yyp",
+    "ddp",
+    "ddGp",
+    "yjP",
+    "dGp",
+    "vjyGp",
+    "<C-v>jyGp",
+    "<C-n><C-n>p",
+    "<C-n><C-n>P",
+    "<C-n><C-n><Esc>p",
+];
+
+async fn put(text: &str, cursor: (usize, usize), content: Content, keys: &str) -> Editor {
+    let mut editor = editor(text, cursor);
+    editor.set_default_register(content);
+    type_keys(&mut editor, keys).await;
+    editor
+}
+
+/// Puts a register with either line ending into an LF and a CRLF file.
+async fn check_put_line_endings(content: fn(&str) -> Content) {
+    for (text, cursor, puts) in [
+        ("one two\none foo\nlast\n", (0, 2), &PUTS[..]),
+        ("one two\none foo\nlast", (2, 1), &["p", "P", "3p", "Vp"]),
+    ] {
+        let crlf_text = text.replace('\n', "\r\n");
+        for keys in puts {
+            let lf = put(text, cursor, content("\n"), keys).await;
+            let expected = lf.current_buffer().contents();
+            assert!(!expected.contains('\r'), "{keys}");
+            let from_crlf = put(text, cursor, content("\r\n"), keys).await;
+            assert_eq!(from_crlf.current_buffer().contents(), expected, "{keys}");
+            assert_eq!(outcome(&from_crlf).1, outcome(&lf).1, "{keys}");
+
+            let expected = expected.replace('\n', "\r\n");
+            for ending in ["\n", "\r\n"] {
+                let mut crlf = put(&crlf_text, cursor, content(ending), keys).await;
+                assert_eq!(crlf.current_buffer().contents(), expected, "{keys}");
+                assert_eq!(outcome(&crlf).1, outcome(&lf).1, "{keys}");
+                type_keys(&mut crlf, "<Esc>uuu").await;
+                assert_eq!(crlf.current_buffer().contents(), crlf_text, "{keys}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn put_lines_get_the_line_ending_of_the_file() {
+    check_put_line_endings(|ending| Content::linewise("l1\n  l2\n".replace('\n', ending))).await;
+}
+
+#[tokio::test]
+async fn put_characters_get_the_line_ending_of_the_file() {
+    check_put_line_endings(|ending| Content::charwise("c1\n  c2\nc3".replace('\n', ending))).await;
+}
+
+#[tokio::test]
+async fn put_blocks_get_the_line_ending_of_the_file() {
+    // The rows of a block never hold a carriage return.
+    check_put_line_endings(|_| Content::blockwise("b1\nb22\nb3\nb4\n".into())).await;
+}
+
+#[tokio::test]
+async fn a_line_that_moves_in_a_mixed_file_keeps_its_ending() {
+    for (text, line, keys, expected) in [
+        ("a\r\nb\nc\n", 0, "ddp", "b\na\r\nc\n"),
+        ("a\r\nb\nc\n", 1, "yyP", "a\r\nb\nb\nc\n"),
+        ("a\r\nb\nc\n", 1, "yyggP", "b\na\r\nb\nc\n"),
+        // The rest of the file has only one kind until the line is back.
+        ("a\r\nb\nc\n", 0, "ddGp", "b\nc\na\r\n"),
+        ("a\nb\r\nc\r\n", 0, "ddp", "b\r\na\nc\r\n"),
+        ("a\nb\r\nc\r\n", 1, "yy<C-n>p", "a\nb\r\nb\r\nc\r\n"),
+    ] {
+        let mut editor = editor(text, (line, 0));
+        type_keys(&mut editor, keys).await;
+        assert_eq!(editor.current_buffer().contents(), expected, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn text_from_the_clipboard_gets_the_line_ending_of_the_file() {
+    for (text, clipboard, expected) in [
+        ("a\r\nb\r\n", "x\ny\n", "a\r\nx\r\ny\r\nb\r\n"),
+        ("a\nb\n", "x\r\ny\r\n", "a\nx\ny\nb\n"),
+        // A carriage return alone is text.
+        ("a\nb\n", "x\ry", "ax\ry\nb\n"),
+        ("a\r\nb\r\n", "x\ry\nz", "ax\ry\r\nz\r\nb\r\n"),
+        // A new file has no lines yet.
+        ("", "x\r\ny", "x\ny\n"),
+    ] {
+        let mut editor = editor(text, (0, 0));
+        editor.config.clipboard.enabled = true;
+        editor.test_set_clipboard(Box::new(
+            crate::clipboard::MemoryClipboardProvider::with_text(clipboard),
+        ));
+        type_keys(&mut editor, "\"+p").await;
+        assert_eq!(
+            editor.current_buffer().contents(),
+            expected,
+            "{clipboard:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_file_keeps_its_line_ending_for_a_put() {
+    for (keys, expected) in [
+        ("ggdG\"lp", "l1\r\n  l2\r\nl3\r\n"),
+        ("ggdG\"cp", "c1\r\n  c2\r\nc3"),
+        ("ggVG\"lp", "l1\r\n  l2\r\nl3\r\n"),
+    ] {
+        let mut editor = editor("one\r\ntwo\r\n", (0, 0));
+        type_keys(&mut editor, keys).await;
+        assert_eq!(editor.current_buffer().contents(), expected, "{keys}");
+    }
+}

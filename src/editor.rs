@@ -932,6 +932,16 @@ fn line_text_len(line: ropey::RopeSlice<'_>) -> usize {
     length
 }
 
+/// `text` with `ending` for every LF or CRLF. A carriage return alone is text.
+fn set_line_ending<'a>(text: &'a str, ending: &str) -> Cow<'a, str> {
+    if text.contains("\r\n") {
+        let text = text.replace("\r\n", "\n");
+        Cow::Owned(with_line_ending(&text, ending).into_owned())
+    } else {
+        with_line_ending(text, ending)
+    }
+}
+
 /// Rewrites the line feeds of `replacement` as `line_ending`.
 fn with_line_ending<'a>(replacement: &'a str, line_ending: &str) -> Cow<'a, str> {
     if line_ending == "\n" || !replacement.contains('\n') {
@@ -23982,7 +23992,8 @@ impl Editor {
         let original = self.current_buffer().contents();
         let end = self.position_for_char_idx(original.chars().count());
         self.begin_transaction("visual paste");
-        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &plan.text);
+        let text = self.with_put_line_ending(&plan.text);
+        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &text);
         self.selection = None;
         self.move_to_text_position(plan.cursor);
         self.fix_cursor_pos();
@@ -24148,6 +24159,7 @@ impl Editor {
             text.push_str(&lines);
             text.push('\n');
         }
+        let text = self.with_put_line_ending(&text);
         self.replace_range(TextRange::insertion(TextPosition::new(target_y, 0)), &text);
         self.move_to_text_position(TextPosition::new(target_y, 0));
         self.move_to_first_non_blank_on_current_line();
@@ -24161,7 +24173,8 @@ impl Editor {
             let y = y + dy;
             // Extend the buffer with empty lines if needed
             while self.current_buffer().len() <= y {
-                self.replace_range(TextRange::insertion(TextPosition::new(y, 0)), "\n");
+                let line_break = self.with_put_line_ending("\n");
+                self.replace_range(TextRange::insertion(TextPosition::new(y, 0)), &line_break);
             }
 
             let current_line = self.current_buffer().get(y).unwrap_or_default();
@@ -24194,8 +24207,9 @@ impl Editor {
             self.grapheme_to_char_on_line(x.saturating_add(1), y)
         };
         let start = TextPosition::new(y, insertion);
-        self.replace_range(TextRange::insertion(start), &contents.text);
-        let inserted = self.current_buffer().range_for_text(start, &contents.text);
+        let text = self.with_put_line_ending(&contents.text);
+        self.replace_range(TextRange::insertion(start), &text);
+        let inserted = self.current_buffer().range_for_text(start, &text);
         let cursor = if contents.text.contains('\n') {
             inserted.start
         } else {
@@ -26817,6 +26831,37 @@ impl Editor {
                 Cow::Owned(with_line_ending(&text, self.line_ending_near(line)).into_owned())
             }
         }
+    }
+
+    /// The line ending that all of `text` gets when it is put into the file from a register.
+    /// `None` leaves the text as it is: in a file with mixed line endings, a line that moves
+    /// keeps its own.
+    fn put_line_ending(&self, text: &str) -> Option<&'static str> {
+        let first = text.find('\n')?;
+        // Usually the text already has the ending of the first line. Then there is no need to
+        // read the whole file, as neither one kind nor a mix would change the text.
+        let crlf = text.matches("\r\n").count();
+        let lf = text.matches('\n').count() - crlf;
+        let same = self.current_buffer().get(0).is_some_and(|line| {
+            line.ends_with("\r\n") && lf == 0
+                || line.ends_with('\n') && !line.ends_with("\r\n") && crlf == 0
+        });
+        if same {
+            return None;
+        }
+        match self.current_buffer().line_endings() {
+            (true, true) => None,
+            (true, false) => Some("\n"),
+            (false, true) => Some("\r\n"),
+            // The file has no line breaks yet.
+            (false, false) if text[..first].ends_with('\r') => Some("\r\n"),
+            (false, false) => Some("\n"),
+        }
+    }
+
+    fn with_put_line_ending<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.put_line_ending(text)
+            .map_or(Cow::Borrowed(text), |ending| set_line_ending(text, ending))
     }
 
     fn replace_range(&mut self, range: TextRange, new_text: &str) {
