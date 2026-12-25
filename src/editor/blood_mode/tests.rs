@@ -1,5 +1,9 @@
 use super::*;
-use crate::{buffer::Buffer, config::Config, lsp::LspManager};
+use crate::{
+    buffer::Buffer,
+    config::{Config, MarkdownImagesMode},
+    lsp::LspManager,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 const PAGE: Style = Style {
@@ -39,7 +43,7 @@ fn play(returning: bool, fps: f32, mut check: impl FnMut(&Motion)) -> Motion {
             break;
         }
         motion.advance(&live, now);
-        motion.compose(&live, &BLOOD_PAGE, None);
+        motion.compose(&live, &BLOOD_PAGE, &[]);
         check(&motion);
     }
     motion
@@ -101,7 +105,7 @@ fn text_typed_during_a_spill_shows_at_once() {
     let mut live = page(&BLOOD_PAGE);
     live.set_text(4, 17, "x", &BLOOD_PAGE);
     motion.advance(&live, start + Duration::from_millis(50));
-    motion.compose(&live, &BLOOD_PAGE, None);
+    motion.compose(&live, &BLOOD_PAGE, &[]);
     let cell = &motion.frame.cells[17 * live.width + 4];
     assert_eq!(cell.text, "x");
     // Blood is still far away, so new text belongs to the old page.
@@ -116,7 +120,13 @@ fn the_cursor_shows_where_blood_has_not_been_yet() {
     let index = 17 * live.width + 4;
     live.cells[index].style.bg = Some(BLOOD);
     motion.advance(&live, start + Duration::from_millis(50));
-    motion.compose(&live, &BLOOD_PAGE, Some((4, 17)));
+    let cursor = ScreenRect {
+        x: 4,
+        y: 17,
+        width: 1,
+        height: 1,
+    };
+    motion.compose(&live, &BLOOD_PAGE, &[cursor]);
     assert_eq!(motion.frame.cells[index], live.cells[index]);
     assert_eq!(motion.frame.cells[index + 1].style.bg, PAGE.bg);
 }
@@ -189,4 +199,158 @@ fn a_cancelled_theme_preview_keeps_the_way_back() {
     assert!(editor.wears_blood());
     editor.toggle_blood_mode().unwrap();
     assert_eq!(editor.theme, first);
+}
+
+/// Collects what the editor sends to the terminal.
+#[derive(Clone, Default)]
+struct Sent(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Sent {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Sent {
+    /// How often a picture was sent or placed since the last call.
+    fn pictures(&self) -> usize {
+        let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+        let text = String::from_utf8_lossy(&bytes);
+        ["_Ga=p,", "]1337;File=", "\u{1b}P0;1;0q"]
+            .iter()
+            .map(|start| text.matches(start).count())
+            .sum()
+    }
+}
+
+/// An editor whose terminal shows a picture between two lines.
+fn editor_with_a_picture(
+    dir: &std::path::Path,
+    mode: MarkdownImagesMode,
+    in_tmux: bool,
+) -> (Editor, RenderBuffer, Sent) {
+    image::RgbaImage::from_pixel(100, 100, image::Rgba([220, 20, 20, 255]))
+        .save(dir.join("red.png"))
+        .unwrap();
+    let mut editor = editor();
+    editor.config.markdown_images = mode;
+    let notes = dir.join("notes.md").display().to_string();
+    let text = "before\n![red](red.png)\nafter\n".to_string();
+    *editor.current_buffer_mut() = Buffer::new(Some(notes), text);
+    let sent = Sent::default();
+    editor.stdout = std::io::BufWriter::new(Box::new(sent.clone()));
+    if in_tmux {
+        editor.images.borrow_mut().terminal = crate::images::TerminalGraphics::inside_tmux();
+    }
+    let mut buffer = RenderBuffer::new(60, 20, &Style::default());
+    editor.render(&mut buffer).unwrap();
+    editor.images.borrow_mut().store.finish_loading();
+    editor.render(&mut buffer).unwrap();
+    (editor, buffer, sent)
+}
+
+/// Draws the next frame of a motion as if a thirtieth of a second had passed.
+fn next_frame(editor: &mut Editor, buffer: &mut RenderBuffer) {
+    let motion = editor.blood.motion.as_mut().unwrap();
+    let passed = Duration::from_millis(33);
+    motion.started -= passed;
+    motion.last_step -= passed;
+    motion.last_frame = None;
+    editor.service_blood(buffer).unwrap();
+}
+
+#[test]
+fn pictures_stay_whole_while_blood_moves() {
+    use MarkdownImagesMode::{Iterm2, Kitty, Sixel};
+    let dir = tempfile::tempdir().unwrap();
+    // Without output, the editor still knows where the picture would go.
+    let (editor, _, _) = editor_with_a_picture(dir.path(), Kitty, false);
+    let pictures = editor.images.borrow().frame.native_images();
+    let [picture] = &pictures[..] else {
+        panic!("{} pictures", pictures.len());
+    };
+    let (left, top) = (picture.origin.0 as usize, picture.origin.1 as usize);
+    let (cols, rows) = (picture.size.0 as usize, picture.size.1 as usize);
+    assert!(cols > 4 && rows > 4, "{cols}x{rows}");
+
+    for (mode, in_tmux) in [
+        (Kitty, false),
+        (Kitty, true),
+        (Iterm2, false),
+        (Sixel, false),
+    ] {
+        let (mut editor, mut buffer, sent) = editor_with_a_picture(dir.path(), mode, in_tmux);
+        editor.terminal_output_enabled = true;
+        editor.force_full_redraw = true;
+        editor.render(&mut buffer).unwrap();
+        assert!(sent.pictures() > 0, "{mode:?}");
+
+        for returning in [false, true] {
+            let case = format!("{mode:?}, in tmux: {in_tmux}, returning: {returning}");
+            editor.toggle_blood_mode().unwrap();
+            editor.render(&mut buffer).unwrap();
+            assert_eq!(sent.pictures(), 1, "{case}: with the new theme");
+            let mut painted = 0;
+            while editor.blood_is_moving() {
+                next_frame(&mut editor, &mut buffer);
+                let shown = editor.previous_render_buffer.as_ref().unwrap();
+                for y in top..top + rows {
+                    let row = y * buffer.width + left;
+                    assert!(
+                        shown.cells[row..row + cols] == buffer.cells[row..row + cols],
+                        "{case}: blood on row {y} of the picture"
+                    );
+                }
+                painted += shown
+                    .cells
+                    .iter()
+                    .zip(&buffer.cells)
+                    .filter(|(a, b)| a != b)
+                    .count();
+            }
+            assert!(painted > 1000, "{case}: {painted}");
+            assert_eq!(sent.pictures(), 0, "{case}: nothing damaged the picture");
+        }
+    }
+}
+
+#[test]
+fn a_full_redraw_during_a_spill_sends_pictures_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut editor, mut buffer, sent) =
+        editor_with_a_picture(dir.path(), MarkdownImagesMode::Sixel, false);
+    editor.terminal_output_enabled = true;
+    editor.toggle_blood_mode().unwrap();
+    editor.render(&mut buffer).unwrap();
+    next_frame(&mut editor, &mut buffer);
+    sent.pictures();
+
+    // Every cell is written again, so the picture has to follow.
+    editor.force_full_redraw = true;
+    next_frame(&mut editor, &mut buffer);
+    assert!(!editor.force_full_redraw);
+    assert_eq!(sent.pictures(), 1);
+}
+
+#[test]
+fn a_cursor_move_during_a_spill_draws_the_whole_frame() {
+    let mut editor = editor();
+    editor.terminal_output_enabled = true;
+    let mut buffer = RenderBuffer::new(60, 20, &Style::default());
+    editor.render(&mut buffer).unwrap();
+    assert!(editor.can_render_cursor_motion_delta());
+
+    editor.toggle_blood_mode().unwrap();
+    editor.render(&mut buffer).unwrap();
+    while editor.blood_is_moving() {
+        // Writing only the cursor's rows would show them without blood.
+        assert!(!editor.can_render_cursor_motion_delta());
+        next_frame(&mut editor, &mut buffer);
+    }
+    assert!(editor.can_render_cursor_motion_delta());
 }

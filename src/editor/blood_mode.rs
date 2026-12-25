@@ -16,7 +16,7 @@ use crate::{
     color::{mix_color, Color},
     highlighter::Highlighter,
     theme::{Style, Theme},
-    ui::render_buffer::RenderBuffer,
+    ui::{render_buffer::RenderBuffer, ScreenRect},
     unicode_utils::display_width,
 };
 use fluid::{smooth, Dice, Field, Fluid, STEP};
@@ -319,17 +319,13 @@ impl Motion {
         Some((cover, color))
     }
 
-    /// Paints this moment over `live`. The cell under a painted `cursor` stays as it is,
-    /// so the cursor can be seen on every part of the page.
-    fn compose(&mut self, live: &RenderBuffer, live_style: &Style, cursor: Option<(usize, usize)>) {
+    /// Paints this moment over `live`, except for the cells in `kept`.
+    fn compose(&mut self, live: &RenderBuffer, live_style: &Style, kept: &[ScreenRect]) {
         self.frame.cells.clone_from(&live.cells);
         let width = live.width;
         let returning = matches!(self.flow, Flow::Return(_));
         for index in 0..live.cells.len() {
             let (column, row) = (index % width, index / width);
-            if cursor == Some((column, row)) {
-                continue;
-            }
             let cell = &live.cells[index];
             let (mut fg, mut bg) = resolve_cell_colors(&cell.style, live_style);
             let mut changed = false;
@@ -386,6 +382,13 @@ impl Motion {
                     bg: Some(coarse(paper)),
                     ..Style::default()
                 };
+            }
+        }
+        for rect in kept {
+            for y in rect.y..(rect.y + rect.height).min(live.height) {
+                let cells =
+                    y * width + rect.x.min(width)..y * width + (rect.x + rect.width).min(width);
+                self.frame.cells[cells.clone()].clone_from_slice(&live.cells[cells]);
             }
         }
     }
@@ -521,10 +524,21 @@ impl Editor {
         if let Some(mut motion) = self.blood.motion.take() {
             if motion.fits(buffer) && !motion.is_over(now) {
                 motion.advance(buffer, now);
-                let cursor = self
+                // Writing to the cells of a picture erases it, or names another one in
+                // tmux. The cursor has to be seen on every part of the page.
+                let mut kept: Vec<_> = self.images.borrow().frame.rects().collect();
+                if let Some((x, y)) = self
                     .last_rendered_cursor_position
-                    .filter(|_| self.uses_synthetic_block_cursor());
-                motion.compose(buffer, &self.theme.style, cursor);
+                    .filter(|_| self.uses_synthetic_block_cursor())
+                {
+                    kept.push(ScreenRect {
+                        x,
+                        y,
+                        width: 1,
+                        height: 1,
+                    });
+                }
+                motion.compose(buffer, &self.theme.style, &kept);
                 motion.last_frame = Some(now);
                 let result = self.flush_frame(&motion.frame);
                 self.blood.motion = Some(motion);
@@ -534,13 +548,17 @@ impl Editor {
         self.flush_frame(buffer)
     }
 
-    pub(super) fn service_blood(&mut self, buffer: &RenderBuffer) -> anyhow::Result<()> {
+    pub(super) fn service_blood(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let due = self
             .blood
             .motion
             .as_ref()
             .is_some_and(|motion| motion.last_frame.is_none_or(|last| last.elapsed() >= FRAME));
         if due && !self.render_is_deferred() {
+            if self.force_full_redraw {
+                // Pictures have to follow when every cell is written again.
+                return self.render(buffer);
+            }
             self.present_frame(buffer)?;
         }
         Ok(())
