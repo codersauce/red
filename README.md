@@ -1,4 +1,16 @@
-# red
+<h1 align="center">
+<picture>
+<source media="(prefers-color-scheme: dark)" srcset="images/red-logo-dark.svg">
+<img src="images/red-logo.svg" alt="Red" width="280">
+</picture>
+</h1>
+
+<p align="center">
+<strong>A Vim-style terminal editor that your coding agent works inside.</strong><br>
+Open a file and start editing, without configuration. Bring Codex or Claude Code if you like.
+</p>
+
+<div align="center">
 
 [![CI](https://github.com/codersauce/red/actions/workflows/ci.yml/badge.svg)](https://github.com/codersauce/red/actions/workflows/ci.yml)
 [![Plugin System Check](https://github.com/codersauce/red/actions/workflows/plugin-check.yml/badge.svg)](https://github.com/codersauce/red/actions/workflows/plugin-check.yml)
@@ -7,27 +19,98 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Join%20us-7289DA?logo=discord&logoColor=white)](https://discord.gg/5PWvAUNRHU)
 
-Red is a Vim-style terminal editor. Open a file and start editing without
-configuration. If you use Codex or Claude Code, you can watch edits in Red
-without moving your cursor.
-
 [Website](https://getred.dev) ·
+[Features](#what-makes-red-special) ·
 [Install](#install) ·
 [First five minutes](#first-five-minutes) ·
-[Getting started](docs/GETTING_STARTED.md) ·
 [Documentation](#documentation) ·
 [Community](https://discord.gg/5PWvAUNRHU)
+
+</div>
 
 <!-- current-release: 0.17.0 -->
 The current documented release is
 [v0.17.0](https://github.com/codersauce/red/releases/tag/v0.17.0).
 
-![Red editing its Rust rendering pipeline with the project tree open](docs/images/editor-overview.jpg)
+![Red with a project tree, a Rust file and a terminal that has just passed its tests](docs/images/editor-overview.jpg)
+
+<sub>Terminal windows are coming in the next release.</sub>
 
 **Desktop preview** — [Download Revide](https://github.com/codersauce/red/releases/latest)
 for macOS (Apple Silicon or Intel), Windows x64 or Linux x86_64. Revide opens Red
 in a native window and runs without a separate Red installation.
 [Choose a workspace and configure Revide](crates/revide/README.md#choose-a-workspace).
+
+## What makes Red special
+
+### Watch your agent work
+
+Codex and Claude Code can edit through Red's own buffers. The change appears in the
+open file, your cursor stays where you left it, and `u` takes the edit back. Press
+`Alt-f` in the Agent pane to follow each edit as it lands.
+
+**Coming in the next release:** the agent can run builds, tests and servers in a
+terminal below your file. You see the failure, the fix and the second try.
+`Ctrl-w Enter` gives you control. This isn't available on Windows yet.
+
+![An agent fixing a function in Red after a failed test, with the terminal below saying that the tests passed on try 2](docs/images/agent-workflow.jpg)
+
+### Show the problem instead of describing it
+
+**Coming in the next release:** paste a screenshot into your message with
+`Ctrl-v`. The conversation shows the pictures that you send and the ones that the
+agent opens. See [Images](docs/AGENT_WORKFLOW.md#images).
+
+![A screenshot of a misplaced button in the Agent pane, with the agent explaining what is wrong](docs/images/agent-pictures.jpg)
+
+### Read Markdown as a document
+
+Tables line up, link addresses stay out of the way and pictures appear in the
+text. Move onto a line to edit its source. `gx` follows a link, also to a heading
+or a line of code.
+
+**Coming in the next release:** Red draws 15 kinds of Mermaid diagram as text, in
+Markdown files and in the agent's replies. See the [Markdown guide](docs/MARKDOWN.md).
+
+![A Markdown file in Red with a chart, a flowchart drawn from Mermaid and an aligned table](docs/images/markdown.jpg)
+
+### Review a branch without leaving the editor
+
+`:GitDiff main..feature` compares two revisions side by side. `Space G` opens the
+Git workspace, where you stage hunks, commit, rebase and manage branches and stashes.
+
+![Two versions of a Rust file side by side in Red's Git workspace](docs/images/git-diff.jpg)
+
+### Find your way through unfamiliar code
+
+Code explore follows a name through a function, dims everything except the calls
+that matter and retraces your steps. It works from a local index, without a
+language server. Start with `Space e e` or read the [explore guide](docs/EXPLORE.md).
+
+![Code explore dimming a function to its calls, with the definition of refill in the sidebar](docs/images/explore.jpg)
+
+### And in the same binary
+
+- **Vim keys**, with multiple cursors on `Ctrl-n`. The
+  [compatibility matrix](docs/VIM_COMPATIBILITY.md) lists what works and what differs.
+- **[Helix keys](#helix-editing)**, if you prefer to select first.
+- **Sessions that outlive the terminal** on macOS and Linux. Detach, reconnect and
+  find your buffers, language servers and running agents as you left them. Crash
+  recovery works on every platform.
+- **Language support**: tree-sitter highlighting and language server defaults for
+  Rust, Python, Blood, TypeScript, JavaScript, JSON, TOML, YAML, Markdown, Lua, Fish
+  and Husk, and highlighting for HTML, Bash and PowerShell. Add more with
+  [language packs](docs/LANGUAGES.md).
+- **[Plugins in Lua](#plugins-and-themes)** with an author SDK, tests and a
+  disposable editor to try them in.
+
+**Also coming in the next release:** your own terminals with `Ctrl-w t`, Vim's
+`Ctrl-w`, `Ctrl-u`, `Ctrl-r` and `Ctrl-c` in Insert mode, and `:LspRestart` for a
+language server that is stuck.
+
+See the [latest release notes](https://github.com/codersauce/red/releases/latest)
+or the [complete changelog](CHANGELOG.md). In Red, `:whats-new` shows the notes for
+your version, also offline.
 
 ## Install
 
@@ -172,9 +255,7 @@ configuration, language servers, Git, CLI, and troubleshooting guidance. The
 [Vim compatibility matrix](docs/VIM_COMPATIBILITY.md) is the precise,
 versioned behavior contract.
 
-## Agents that understand your editor
-
-![Red preparing a contextual agent prompt over the active source file](docs/images/agent-workflow.jpg)
+## Work with an agent
 
 | What you want | Start here | What gets saved |
 | --- | --- | --- |
@@ -194,39 +275,6 @@ your Codex policy may let commands run without another prompt. For editor tools
 only, launch `red -c agent.native_codex=false` with Codex.
 
 See [Agent workflow](docs/AGENT_WORKFLOW.md) for approvals, inline review and recovery.
-
-## What Red ships today
-
-The current release includes:
-
-- Normal, Insert, Visual, Visual Line, Visual Block, and Command modes with
-  expanding Vim motion and editing compatibility
-- optional [Helix editing](#helix-editing), built in and off by default
-- tree-sitter highlighting for Rust, Python, Blood, Markdown, JavaScript, TypeScript/TSX,
-  JSON, TOML, YAML, HTML, Bash, Fish, PowerShell, Lua, and Husk
-- a first-party Husk language server plus built-in LSP defaults for Rust,
-  Python, Blood, Fish, TypeScript/JavaScript, Markdown, JSON, TOML, YAML, and Lua
-- command and keymap discovery, fuzzy files, buffer navigation, symbols,
-  references, project search, and diagnostics
-- native Git gutter signs, hunk actions, and a full-screen workspace for
-  staging, commits, Codex-generated commit messages, branches, remotes,
-  stashes, logs, and rebases
-- a persistent full Agent workspace and bounded inline assistance with
-  source-anchored comments, retained history, and reviewable local edits
-- an embedded Lua 5.5 runtime with bundled file tree, search, Git, progress,
-  inlay-hint, symbol, theme, and agent plugins
-- a branded startup splash, the Red theme, accessible selection and cursor
-  contrast, and optimized rendering hot paths
-- atomic crash recovery on every platform and detachable sessions on macOS and
-  Linux
-
-See the [latest release notes](https://github.com/codersauce/red/releases/latest)
-or the [complete changelog](CHANGELOG.md) for details.
-
-After installing a new version, Red opens a themed **What’s new** panel once.
-Reopen it whenever you like with `:whats-new`, `:changelog`, or the command
-palette. Release notes are bundled for offline use and refreshed from the exact
-matching GitHub release in the background.
 
 ## Helix editing
 
