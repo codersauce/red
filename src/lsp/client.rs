@@ -56,7 +56,8 @@ const DOCUMENT_DIFF_BLOCK_BYTES: usize = 32;
 const SHUTDOWN_RESPONSE_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long a server with a full backlog may take to read one more message.
 const STALLED_SERVER_GRACE: Duration = Duration::from_secs(1);
-const STALLED_SERVER_CHECKS: u32 = 200;
+/// Few and long enough that the coarse timer of Windows doesn't stretch the whole time.
+const STALLED_SERVER_CHECKS: u32 = 50;
 #[cfg(windows)]
 const PROCESS_EXIT_GRACE: Duration = Duration::from_millis(100);
 #[cfg(not(windows))]
@@ -267,9 +268,17 @@ async fn spawn_lsp_process(
         .stderr(Stdio::piped())
         // Closed input is not enough: a server may ignore it until the handshake ends.
         .kill_on_drop(true);
-    // Its own group, so that what it starts can be ended with it.
+    // Its own session is also a process group, so what it starts can be ended with it. Without
+    // a terminal, a program that wants a password there fails instead of stopping the group.
+    // SAFETY: `pre_exec` only calls the async-signal-safe `setsid(2)` wrapper.
     #[cfg(unix)]
-    command.process_group(0);
+    unsafe {
+        command.pre_exec(|| {
+            nix::unistd::setsid()
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        });
+    }
 
     Ok(command.spawn()?)
 }
@@ -2454,6 +2463,8 @@ mod test {
         let server = client.child.as_ref().unwrap().id().unwrap() as i32;
         let text = "x".repeat(3 * 1024 * 1024);
         let started = started_process(&pid_file).await;
+        let session = nix::unistd::getsid(Some(nix::unistd::Pid::from_raw(started)));
+        assert_eq!(session.unwrap().as_raw(), server);
 
         let queued = Arc::clone(&client.process_monitor.as_ref().unwrap().queued_bytes);
         // The queue may be one text above its limit.
