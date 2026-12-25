@@ -28,7 +28,7 @@ use crate::{
 };
 
 /// Longer sessions get slower. A fresh one starts between two requests.
-const TURNS_PER_SESSION: u32 = 12;
+pub(super) const TURNS_PER_SESSION: u32 = 12;
 /// An unused session ends after this time with the layer closed.
 const KEEP_WARM: Duration = Duration::from_secs(600);
 const REMEMBERED_EXCHANGES: usize = 6;
@@ -75,6 +75,10 @@ pub(super) struct Request {
     steps: (usize, usize),
     offers: Vec<Command>,
     pub(super) so_far: SoFar,
+    /// An arrow or offer that red could not read. The rest of the answer can do without.
+    unread: Option<String>,
+    /// The model had its second try.
+    pub(super) asked_again: bool,
 }
 
 impl Request {
@@ -84,6 +88,7 @@ impl Request {
 }
 
 /// The answer as it arrives.
+#[derive(Default)]
 struct Running {
     script: Script,
     ended: bool,
@@ -119,6 +124,9 @@ impl Editor {
     /// layer was closed for long.
     pub(super) fn keep_guide_voice(&mut self, runtime: &Runtime) {
         let session = &mut self.guide.session;
+        if session.turns >= TURNS_PER_SESSION && !self.guide.request.is_running() {
+            session.voice = None;
+        }
         let needs_voice = session.voice.is_none() && !session.lost;
         if self.guide.open && needs_voice && !self.config.disable_ai {
             self.start_guide_voice(runtime);
@@ -191,10 +199,46 @@ impl Editor {
             }
         }
         self.guide.session.turns += 1;
-        self.guide.request.running = Some(Running {
-            script: Script::default(),
-            ended: false,
-        });
+        self.guide.request.running = Some(Running::default());
+    }
+
+    /// Lets the model try once more, if nothing came of its answer so far. The user only
+    /// waits a little longer. Returns whether it was asked.
+    fn ask_guide_again(&mut self, problem: &str) -> bool {
+        let exchange = &self.guide.layer.exchange;
+        let untouched = exchange.facts.is_empty()
+            && exchange.offers.is_empty()
+            && !exchange.agent_offered
+            && self.guide.arrows.is_empty()
+            && !self.guide.consent.is_wanted();
+        let request = &self.guide.request;
+        let (Some(running), Some(voice)) = (&request.running, &self.guide.session.voice) else {
+            return false;
+        };
+        if request.asked_again || !untouched {
+            return false;
+        }
+        // A new number, so that the rest of the first answer does not count.
+        let turn = request.turn + 1;
+        if !running.ended {
+            voice.say(Say::Stop);
+        }
+        let text = sight::once_more(&exchange.asked, problem);
+        if !voice.say(Say::Ask { turn, text }) {
+            return false;
+        }
+        log!("guide: asking once more: {problem}");
+        self.guide.session.turns += 1;
+        self.guide.request = Request {
+            turn,
+            running: Some(Running::default()),
+            asked_again: true,
+            ..Request::default()
+        };
+        self.guide.layer.exchange.answer.clear();
+        self.guide.layer.exchange.phase = Phase::Waiting;
+        self.guide.dirty = true;
+        true
     }
 
     /// The user pressed `u`. What is left of a running answer does not count any more.
@@ -265,9 +309,6 @@ impl Editor {
                     let steps = running.script.finish();
                     running.ended = true;
                     self.follow_guide(steps, buffer, runtime).await?;
-                    if self.guide.session.turns >= TURNS_PER_SESSION {
-                        self.start_guide_voice(runtime);
-                    }
                 }
                 Heard::Text { .. } | Heard::Done { .. } => {}
                 Heard::Lost(message) => {
@@ -396,6 +437,8 @@ impl Editor {
                 self.guide.arrows.push(pointer);
             }
             Step::Offer { command, .. } if self.guide.request.offers.contains(&command) => {}
+            Step::Offer { command, .. }
+                if !self.knows(&command) && self.ask_guide_again(&unknown(&command)) => {}
             Step::Offer { command, label } => self.offer_step(command, label),
             Step::HandOver(_) => self.guide.layer.exchange.agent_offered = true,
             Step::TooMany => {
@@ -406,7 +449,10 @@ impl Editor {
             }
             Step::Refused { why, acts } => {
                 log!("guide: refused {why}");
-                if acts {
+                let problem = format!("Red could not read this step: {why}.");
+                if !acts {
+                    self.guide.request.unread = Some(problem);
+                } else if !self.ask_guide_again(&problem) {
                     self.guide.request.so_far.broken = true;
                     self.note_guide_fact(refused("Red could not read one of the steps"));
                 }
@@ -445,8 +491,10 @@ impl Editor {
         if command.id == sight::OWN_COMMAND {
             return Ok(());
         }
-        let own = [FOCUS, GO_TO].contains(&command.id.as_str());
-        if !own && self.guide.catalog.command(&command.id).is_none() {
+        if !self.knows(&command) {
+            if self.ask_guide_again(&unknown(&command)) {
+                return Ok(());
+            }
             self.guide.request.so_far.broken = true;
             self.note_guide_fact(refused("Red has no command for that"));
             return Ok(());
@@ -468,6 +516,11 @@ impl Editor {
             self.note_guide_fact(fact);
         }
         Ok(())
+    }
+
+    fn knows(&self, command: &Command) -> bool {
+        let own = [FOCUS, GO_TO].contains(&command.id.as_str());
+        own || self.guide.catalog.command(&command.id).is_some()
     }
 
     /// Why a command must not run now: something is to change, and the steps before it
@@ -528,20 +581,25 @@ impl Editor {
     }
 
     fn finish_guide_turn(&mut self, buffer: &RenderBuffer) {
-        let points = self.points_at_something(buffer);
+        // An arrow, an offer or a question can be the whole answer.
+        let exchange = &self.guide.layer.exchange;
+        let says_something = self.points_at_something(buffer)
+            || !exchange.answer.is_empty()
+            || !exchange.facts.is_empty()
+            || !exchange.offers.is_empty()
+            || exchange.agent_offered
+            || exchange.asks_first;
+        let unread = self.guide.request.unread.take();
+        if !says_something && unread.is_some_and(|problem| self.ask_guide_again(&problem)) {
+            return;
+        }
         let Some(running) = self.guide.request.running.take() else {
             return;
         };
         self.guide.dirty = true;
         let exchange = &mut self.guide.layer.exchange;
         exchange.phase = Phase::Idle;
-        // An arrow, an offer or a question can be the whole answer.
-        let says_something = !exchange.answer.is_empty()
-            || !exchange.facts.is_empty()
-            || !exchange.offers.is_empty()
-            || exchange.agent_offered
-            || exchange.asks_first;
-        if !says_something && !points {
+        if !says_something {
             let (_, invented) = self.guide.catalog.fill_in(running.script.prose());
             exchange.answer = if invented > 0 {
                 // All it had to say was a shortcut that does not exist.
@@ -641,4 +699,9 @@ impl Editor {
         }));
         Ok(())
     }
+}
+
+/// For the model: what was wrong with its step.
+fn unknown(command: &Command) -> String {
+    format!("Red has no command `{}`.", command.id)
 }
