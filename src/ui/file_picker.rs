@@ -614,14 +614,18 @@ mod tests {
     }
 
     fn wait_for_load(picker: &mut FilePicker) {
-        for _ in 0..100 {
+        let started = Instant::now();
+        loop {
             picker.tick().unwrap();
             if !picker.loading {
                 return;
             }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "file picker load did not finish"
+            );
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("file picker load did not finish");
     }
 
     fn buffer_text(buffer: &RenderBuffer) -> String {

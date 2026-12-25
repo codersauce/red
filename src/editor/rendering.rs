@@ -6688,7 +6688,16 @@ mod tests {
                 .unwrap()
                 .success());
         }
-        fs::write(&hook, "#!/bin/sh\nsleep 2\nexit 1\n").unwrap();
+        // Git says that it runs, and waits until it's released. It gives up after a
+        // while, because nobody could release it if the editor waited for it.
+        let running = directory.join(".git/running");
+        let release = directory.join(".git/release");
+        let script = format!(
+            "#!/bin/sh\n: > '{}'\nfor i in $(seq 200); do test -e '{}' && break; sleep 0.1; done\nexit 1\n",
+            running.display(),
+            release.display()
+        );
+        fs::write(&hook, script).unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         let filename = directory.join("new.md");
         fs::write(&filename, "new").unwrap();
@@ -6713,16 +6722,21 @@ mod tests {
 
         let started = Instant::now();
         rendered_statusline(&mut editor, WIDTH, HEIGHT);
+        while !running.exists() {
+            assert!(started.elapsed() < Duration::from_secs(30), "no Git");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let row = editor.test_statusline_row();
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "the screen waited {:?}",
-            started.elapsed()
+            !editor.poll_statusline_git_changes() && !row.contains("+1"),
+            "the screen waited for Git"
         );
+        fs::write(&release, "").unwrap();
 
         let mut frame = RenderBuffer::new(WIDTH, HEIGHT, &Style::default());
         let mut runtime = crate::plugin::Runtime::new();
         while !editor.test_statusline_row().contains("+1") {
-            assert!(started.elapsed() < Duration::from_secs(10), "no changes");
+            assert!(started.elapsed() < Duration::from_secs(60), "no changes");
             tokio::time::sleep(Duration::from_millis(20)).await;
             editor
                 .service_background(&mut frame, &mut runtime)

@@ -11271,6 +11271,89 @@ async fn focused_agent_composer_can_enter_and_exit_pane_resize_mode() {
     );
 }
 
+/// As in Vim, where the new window is a second view of the same place.
+#[tokio::test]
+async fn both_windows_of_a_split_keep_the_cursor() {
+    let text: String = (1..=200).map(|n| format!("line number {n}\n")).collect();
+    for helix in [false, true] {
+        for keys in [&['s'][..], &['v'], &['s', 's'], &[':']] {
+            let mut config = default_key_config();
+            if helix {
+                if !cfg!(feature = "helix") {
+                    continue;
+                }
+                config.editing_model = red::config::EditingModel::Helix;
+            }
+            let buffer = Buffer::new(None, text.clone());
+            let mut harness = EditorHarness::with_config(buffer, config);
+            // The cursor is at the bottom, where half the height has no room for it.
+            harness.set_viewport_cursor(100, 5, 18);
+            for key in keys {
+                match key {
+                    ':' => harness
+                        .execute_action(Action::Command("split".into()))
+                        .await
+                        .unwrap(),
+                    key => execute_window_chord(&mut harness, *key).await,
+                }
+            }
+            assert_eq!(harness.window_count(), keys.len() + 1);
+            for _ in 0..harness.window_count() {
+                assert_eq!(harness.buffer_line(), 118, "{keys:?}, Helix: {helix}");
+                assert_eq!(harness.cursor_position().0, 5);
+                harness.render_row(0).unwrap();
+                let (_, y) = harness.render_cursor_position().unwrap();
+                let row = harness.render_row(y).unwrap();
+                assert!(row.contains("line number 119"), "{row}");
+                harness.execute_action(Action::NextWindow).await.unwrap();
+            }
+        }
+    }
+}
+
+/// Two margins of `scrolloff` do not fit into it, so the cursor stays near the middle.
+#[tokio::test]
+async fn a_small_window_does_not_jump_on_every_redraw() {
+    let text: String = (1..=200).map(|n| format!("line number {n}\n")).collect();
+    for (wrap, scrolloff, height) in [(true, 3, 9), (false, 3, 9), (true, 9, 14), (true, 5, 4)] {
+        let mut config = default_key_config();
+        (config.wrap, config.scrolloff) = (Some(wrap), Some(scrolloff));
+        let buffer = Buffer::new(None, text.clone());
+        let mut harness = EditorHarness::with_config_and_size(buffer, config, 80, height);
+        harness.set_viewport_cursor(100, 0, 1);
+        harness.execute_action(Action::MoveDown).await.unwrap();
+        harness.render_row(0).unwrap();
+        let top = harness.viewport_top();
+        for _ in 0..3 {
+            harness.render_row(0).unwrap();
+            assert_eq!(harness.viewport_top(), top, "{wrap} {scrolloff} {height}");
+            assert_eq!(harness.buffer_line(), 102);
+        }
+    }
+}
+
+/// The place belongs to the text, so a new or another file starts where it was.
+#[tokio::test]
+async fn a_split_with_another_file_does_not_take_the_cursor_along() {
+    let text: String = (1..=200).map(|n| format!("line number {n}\n")).collect();
+    let folder = tempfile::tempdir().unwrap();
+    let other = folder.path().join("other.txt");
+    std::fs::write(&other, &text).unwrap();
+    for action in [
+        Action::SplitHorizontalNewBuffer,
+        Action::SplitVerticalWithFile(other.to_string_lossy().into_owned()),
+    ] {
+        let buffer = Buffer::new(None, text.clone());
+        let mut harness = EditorHarness::with_config(buffer, default_key_config());
+        harness.set_viewport_cursor(100, 5, 18);
+        harness.execute_action(action).await.unwrap();
+        assert_eq!(harness.buffer_line(), 0);
+        assert_eq!(harness.cursor_position().0, 0);
+        harness.execute_action(Action::NextWindow).await.unwrap();
+        assert_eq!(harness.buffer_line(), 118);
+    }
+}
+
 #[tokio::test]
 async fn pane_resize_mode_cancels_when_terminal_focus_is_lost() {
     let buffer = Buffer::new(None, "abcdef".to_string());

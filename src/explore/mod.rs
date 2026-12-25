@@ -592,6 +592,15 @@ pub(crate) fn spawn_index(
     receiver
 }
 
+/// Waits until a test releases the work. The limit is only for work that runs on the
+/// test's own thread, where nobody could release it.
+#[cfg(test)]
+fn hold(pause: Option<std::sync::mpsc::Receiver<()>>) {
+    if let Some(pause) = pause {
+        let _ = pause.recv_timeout(std::time::Duration::from_secs(60));
+    }
+}
+
 fn run_index(
     origin: IndexOrigin,
     registry: LanguageRegistry,
@@ -609,12 +618,8 @@ fn run_index(
     let mut index = Index::default();
     let mut report = |done, total| {
         let _ = sender.send(IndexEvent::Progress { done, total });
-        // Holds the index once it has started. The limit is only for an index that
-        // runs on the test's own thread, where nobody could let it go on.
         #[cfg(test)]
-        if let Some(pause) = pause.take() {
-            let _ = pause.recv_timeout(std::time::Duration::from_secs(60));
-        }
+        hold(pause.take());
     };
     let outcome = if review {
         index.scan_pr_with(&root, &registry, base.as_deref(), &mut report)
@@ -637,11 +642,14 @@ pub(crate) fn spawn_buffer_parse(
     language: Option<String>,
     source: String,
     registry: LanguageRegistry,
+    #[cfg(test)] pause: Option<std::sync::mpsc::Receiver<()>>,
 ) -> std::sync::mpsc::Receiver<ParsedBuffer> {
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("explore-buffer".into())
         .spawn(move || {
+            #[cfg(test)]
+            hold(pause);
             let hash = index::hash_text(&source);
             let analysis = match language.as_deref() {
                 Some(language) => analyze::analyze(&registry, language, &source),

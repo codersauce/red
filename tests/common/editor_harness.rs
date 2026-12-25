@@ -409,13 +409,13 @@ mod tests {
 
         assert_eq!(harness.window_count(), 2);
         assert_eq!(harness.active_window_id(), 1);
-        harness.assert_cursor_at(0, 1);
+        harness.assert_cursor_at(0, 2);
 
         harness.execute_action(Action::OnlyWindow).await.unwrap();
 
         assert_eq!(harness.window_count(), 1);
         assert_eq!(harness.active_window_id(), 0);
-        harness.assert_cursor_at(0, 1);
+        harness.assert_cursor_at(0, 2);
         assert_eq!(
             harness.editor.test_active_window_bounds(),
             Some((red::editor::Point::new(0, 0), (80, 22)))

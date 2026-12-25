@@ -1631,6 +1631,16 @@ impl WindowManager {
         new_window.markdown_frontmatter = window.markdown_frontmatter;
         new_window.markdown_math = window.markdown_math;
         new_window.jump_list = window.jump_list.clone();
+        if new_buffer_index == window.buffer_index {
+            // Both windows go on at the same place, as in Vim.
+            new_window.cx = window.cx;
+            new_window.cy = window.cy;
+            new_window.cursor_goal = window.cursor_goal;
+            new_window.vtop = window.vtop;
+            new_window.vleft = window.vleft;
+            new_window.skipcol = window.skipcol;
+            new_window.vx = window.vx;
+        }
 
         let first = Box::new(Split::Window(window.clone()));
         let second = Box::new(Split::Window(new_window));

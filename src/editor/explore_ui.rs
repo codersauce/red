@@ -416,7 +416,7 @@ impl Editor {
                     review,
                     base.map(str::to_string),
                     #[cfg(test)]
-                    self.explore_index_pause.take(),
+                    self.explore_pause.take(),
                 );
                 self.explore_index = Some(ExploreIndexRun {
                     receiver,
@@ -611,6 +611,8 @@ impl Editor {
             snapshot.language,
             snapshot.source,
             registry,
+            #[cfg(test)]
+            self.explore_pause.take(),
         );
         self.explore_buffer_parse = Some(ExploreBufferParse {
             key,
@@ -1994,7 +1996,7 @@ fn review(owned: bool) -> bool {
         let mut screen = RenderBuffer::new(80, 24, &editor.theme.style);
         let mut runtime = crate::plugin::Runtime::new();
         let (release, pause) = std::sync::mpsc::channel();
-        editor.explore_index_pause = Some(pause);
+        editor.explore_pause = Some(pause);
 
         editor
             .execute_explore_command("index", &mut screen, &mut runtime)
@@ -2058,14 +2060,10 @@ fn review(owned: bool) -> bool {
         editor.explore.enabled = true;
         let key = editor.explore_file_key();
         let revision = editor.current_buffer().revision();
-        let started = Instant::now();
+        // The parse waits until it's released. The editor doesn't.
+        let (release, pause) = std::sync::mpsc::channel();
+        editor.explore_pause = Some(pause);
         editor.sync_explore_buffer();
-        let blocked = started.elapsed();
-        assert!(
-            blocked < Duration::from_millis(100),
-            "reparse blocked the editor for {blocked:?}"
-        );
-        assert!(!editor.explore.is_current(&key, revision));
         editor
             .execute(
                 &Action::MoveDown,
@@ -2075,7 +2073,12 @@ fn review(owned: bool) -> bool {
             .await
             .unwrap();
         assert_eq!(editor.buffer_line(), 1);
-        let deadline = Instant::now() + Duration::from_secs(20);
+        assert!(
+            !editor.service_explore_background() && !editor.explore.is_current(&key, revision),
+            "the editor waited until the parse was done"
+        );
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !editor.explore.is_current(&key, revision) {
             assert!(
                 Instant::now() < deadline,

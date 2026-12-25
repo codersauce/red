@@ -1145,6 +1145,28 @@ impl Buffer {
         self.mark_changed();
     }
 
+    /// Whether the file has LF and CRLF line endings, now or as last loaded or saved. A
+    /// deletion can leave a mixed file with only one kind for a while.
+    pub(crate) fn line_endings(&self) -> (bool, bool) {
+        let (mut lf, mut crlf) = (false, false);
+        for text in std::iter::once(&self.content).chain(&self.saved_content) {
+            // Ropey never splits a CRLF between two chunks.
+            for chunk in text.chunks() {
+                for (at, _) in chunk.match_indices('\n') {
+                    if chunk[..at].ends_with('\r') {
+                        crlf = true;
+                    } else {
+                        lf = true;
+                    }
+                    if lf && crlf {
+                        return (lf, crlf);
+                    }
+                }
+            }
+        }
+        (lf, crlf)
+    }
+
     /// Computes the half-open range occupied by `text` when inserted at `start`.
     pub fn range_for_text(&self, start: TextPosition, text: &str) -> TextRange {
         let mut line = start.line;
