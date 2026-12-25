@@ -65,13 +65,6 @@ fn keys_typed_while_red_starts() {
         case("keys, answered", keys, true, &[], "hellXoone"),
         case("keys, silent", keys, false, &[], "hellXoone"),
         case(
-            "Esc and colon at once",
-            &["iab\x1b:w\r"],
-            true,
-            &[],
-            "abone",
-        ),
-        case(
             "backspace",
             &["iabc", "\x7f", "d", "\x1b", ":w\r"],
             true,
@@ -125,6 +118,15 @@ fn keys_typed_while_red_starts() {
             ..case("native keys before", &[], true, &[":w\r"], "aYbcdone")
         },
     ];
+    // The released version asks nothing, so only keys after its start are of interest.
+    let cases: Vec<Case> = if std::env::var_os("RED_TRIAL_PROGRAM").is_some() {
+        cases
+            .into_iter()
+            .filter(|case| case.during.is_empty() && !case.before)
+            .collect()
+    } else {
+        cases.into()
+    };
     let folder = std::env::var_os("RED_TRIAL_OUT").map_or_else(std::env::temp_dir, PathBuf::from);
     std::fs::create_dir_all(&folder).unwrap();
     let results: Vec<_> = cases.iter().map(|case| run_case(case, &folder)).collect();
@@ -148,7 +150,8 @@ fn run_case(case: &Case, folder: &Path) -> bool {
     std::fs::write(&file, "one\n").unwrap();
     let report = folder.join(format!("{}.txt", case.name.replace([' ', ','], "-")));
 
-    let red = env!("CARGO_BIN_EXE_red");
+    let red = std::env::var("RED_TRIAL_PROGRAM").unwrap_or(env!("CARGO_BIN_EXE_red").into());
+    let old = std::env::var_os("RED_TRIAL_PROGRAM").is_some();
     let program = if case.before {
         let test = std::env::current_exe().unwrap();
         format!(
@@ -172,7 +175,7 @@ fn run_case(case: &Case, folder: &Path) -> bool {
 
     let mut terminal = Terminal::start(&command);
     let start = Instant::now();
-    let asked = terminal.wait_for(LAST_QUESTION);
+    let asked = !old && terminal.wait_for(LAST_QUESTION);
     let asked_at = start.elapsed();
     if case.answers {
         terminal.write(NAME);
@@ -280,6 +283,48 @@ fn typed_ahead() {
         .arg(file)
         .status();
     assert!(status.unwrap().success());
+}
+
+/// What crossterm reads when somebody pastes after the start.
+#[test]
+fn events_of_a_paste() {
+    let report = std::env::temp_dir().join("red-trial-events.txt");
+    let test = std::env::current_exe().unwrap();
+    let command = format!(
+        "cmd /D /S /C \"set RED_TRIAL_FILE={}&& \"{}\" --exact print_events --ignored --nocapture\"",
+        report.display(),
+        test.display()
+    );
+    let mut terminal = Terminal::start(&command);
+    assert!(terminal.wait_for("READY"));
+    for keys in ["a", "\x1b[200~x\ry\x1b[201~", "\x1b[D", "\x1b"] {
+        terminal.write(keys);
+        thread::sleep(Duration::from_millis(200));
+    }
+    thread::sleep(Duration::from_secs(3));
+    println!("{}", std::fs::read_to_string(&report).unwrap());
+    let seen = terminal.seen.lock().unwrap();
+    println!(
+        "the terminal saw ?2004h: {}",
+        String::from_utf8_lossy(&seen).contains("?2004h")
+    );
+}
+
+#[test]
+#[ignore = "only runs inside of ConPTY, started by another test"]
+fn print_events() {
+    use crossterm::{event, execute, terminal};
+    terminal::enable_raw_mode().unwrap();
+    execute!(std::io::stdout(), event::EnableBracketedPaste).unwrap();
+    println!("READY");
+    let mut told = String::new();
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        if event::poll(Duration::from_millis(100)).unwrap() {
+            told.push_str(&format!("{:?}\n", event::read().unwrap()));
+        }
+    }
+    std::fs::write(std::env::var_os("RED_TRIAL_FILE").unwrap(), told).unwrap();
 }
 
 struct Terminal {

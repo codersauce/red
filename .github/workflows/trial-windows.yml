@@ -33,12 +33,30 @@ jobs:
           cache-directories: target
       - name: Build
         run: cargo test --locked --all-features --no-run --test trial_windows
+      - name: A larger stack for the debug build
+        run: python trial/stack.py target/debug/red.exe
       - name: Keys while Red starts
         if: ${{ !cancelled() }}
         timeout-minutes: 6
+        shell: pwsh
         env:
           RED_TRIAL_OUT: ${{ github.workspace }}\out-keys
-        run: cargo test --locked --all-features --test trial_windows -- --nocapture --test-threads=1
+        run: |
+          $test = Get-ChildItem target/debug/deps/trial_windows-*.exe | Select-Object -First 1
+          & $test --nocapture --test-threads=1
+          exit $LASTEXITCODE
+      - name: The same with the released version
+        if: ${{ !cancelled() }}
+        timeout-minutes: 3
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.17.0 -p red-x86_64-pc-windows-msvc.zip -O released.zip
+          Expand-Archive released.zip released
+          $env:RED_TRIAL_PROGRAM = (Get-ChildItem released -Recurse -Filter red.exe | Select-Object -First 1).FullName
+          $test = Get-ChildItem target/debug/deps/trial_windows-*.exe | Select-Object -First 1
+          & $test --nocapture --test-threads=1 keys_typed_while_red_starts
       - name: Red in real terminals
         if: ${{ !cancelled() }}
         timeout-minutes: 6
