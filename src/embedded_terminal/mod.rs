@@ -14,6 +14,8 @@ use crate::{color::Color, theme::Style};
 mod sgr;
 
 #[cfg(feature = "terminal")]
+mod input;
+#[cfg(feature = "terminal")]
 mod keys;
 #[cfg(feature = "terminal")]
 mod session;
@@ -21,7 +23,7 @@ mod session;
 #[path = "stub.rs"]
 mod session;
 
-pub use session::TerminalSession;
+pub use session::{end_programs, TerminalSession};
 
 /// Whether this build can draw terminals.
 pub const AVAILABLE: bool = cfg!(feature = "terminal");

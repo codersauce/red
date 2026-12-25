@@ -50,21 +50,23 @@ fn wait_exit(session: &mut TerminalSession) -> ExitStatus {
     status.unwrap()
 }
 
-fn intercept_input(session: &mut TerminalSession, to: Sender<Vec<u8>>) {
+/// Keeps what would be written to the program.
+fn intercept_input(session: &mut TerminalSession) -> super::super::input::Writer {
+    let (to, written) = Input::new();
     match &mut session.process.as_mut().unwrap().host {
         Host::Pty { input, .. } => *input = to,
         Host::Remote(_) => unreachable!("tests spawn their own programs"),
     }
+    written
 }
 
 /// Bytes the program receives for `key`, read back through a raw PTY.
 fn encoded(setup: &str, key: KeyEvent) -> Vec<u8> {
     let mut session = spawn("sleep 5", 20, 4);
     session.engine.get_mut().terminal.vt_write(setup.as_bytes());
-    let (input, received) = mpsc::channel();
-    intercept_input(&mut session, input);
+    let received = intercept_input(&mut session);
     session.send_key(&key);
-    received.try_recv().unwrap_or_default()
+    received.take()
 }
 
 fn press(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
@@ -227,13 +229,12 @@ fn typing_returns_a_scrolled_view_to_the_prompt() {
 #[test]
 fn paste_is_bracketed_only_on_request() {
     let mut session = spawn("sleep 5", 20, 4);
-    let (input, received) = mpsc::channel();
-    intercept_input(&mut session, input);
+    let received = intercept_input(&mut session);
     session.paste("a\nb");
-    assert_eq!(received.try_recv().unwrap(), b"a\rb");
+    assert_eq!(received.take(), b"a\rb");
     session.engine.get_mut().terminal.vt_write(b"\x1b[?2004h");
     session.paste("a\nb\x1b[201~c");
-    let bytes = received.try_recv().unwrap();
+    let bytes = received.take();
     assert!(bytes.starts_with(b"\x1b[200~a\nb") && bytes.ends_with(b"\x1b[201~"));
     // Pasted text cannot close the bracket early.
     let text = String::from_utf8(bytes).unwrap();
@@ -243,8 +244,7 @@ fn paste_is_bracketed_only_on_request() {
 #[test]
 fn mouse_goes_to_the_program_only_when_tracked() {
     let mut session = spawn("sleep 5", 20, 4);
-    let (input, received) = mpsc::channel();
-    intercept_input(&mut session, input);
+    let received = intercept_input(&mut session);
     let left = MouseInput::Press(MouseButton::Left);
     assert!(!session.mouse(left, KeyModifiers::NONE, 2, 1));
     session
@@ -253,9 +253,9 @@ fn mouse_goes_to_the_program_only_when_tracked() {
         .terminal
         .vt_write(b"\x1b[?1000h\x1b[?1006h");
     assert!(session.mouse(left, KeyModifiers::NONE, 2, 1));
-    assert_eq!(received.try_recv().unwrap(), b"\x1b[<0;3;2M");
+    assert_eq!(received.take(), b"\x1b[<0;3;2M");
     assert!(session.mouse(MouseInput::WheelUp, KeyModifiers::NONE, 0, 0));
-    assert_eq!(received.try_recv().unwrap(), b"\x1b[<64;1;1M");
+    assert_eq!(received.take(), b"\x1b[<64;1;1M");
 }
 
 #[test]
@@ -565,34 +565,65 @@ fn a_screen_can_pass_from_one_program_elsewhere_to_the_next() {
 #[test]
 fn a_shell_says_when_a_command_ends_even_in_pieces() {
     let mut marks = ShellMarks::default();
-    marks.read(b"\x1b[0m$ ");
-    assert!(!marks.seen);
-    marks.read(b"out\x1b]133;D;7\x07\x1b]133;A\x07$ ");
+    marks.read(b"\x1b[0m$ ", true);
+    assert!(!marks.trusted);
+    marks.read(b"\x1b]133;A\x07$ ", true);
+    assert!(marks.trusted);
+    marks.entered = true;
+    marks.read(b"\x1b]133;C\x07out", false);
+    assert!(marks.running);
+    marks.read(b"\x1b]133;D;7\x07\x1b]133;A\x07$ ", true);
     assert_eq!((marks.ended, marks.last_code), (1, Some(7)));
-    assert!(marks.seen);
-    for (mark, running) in [("C", true), ("D;0", false), ("C", true), ("A", false)] {
-        let mut marks = ShellMarks {
-            running: !running,
-            ..Default::default()
-        };
-        marks.read(format!("\x1b]133;{mark}\x07").as_bytes());
-        assert_eq!(marks.running, running, "{mark}");
-    }
+    assert!(!marks.running);
     for piece in [
         &b"x\x1b[0m\x1b]13"[..],
         b"3;D;1",
         b"30;aid=4\x1b",
         b"\\more",
     ] {
-        marks.read(piece);
+        marks.read(piece, true);
     }
     assert_eq!((marks.ended, marks.last_code), (2, Some(130)));
-    marks.read(b"\x1b]133;D\x1b\\");
+    marks.read(b"\x1b]133;D\x1b\\", true);
     assert_eq!((marks.ended, marks.last_code), (3, None));
-    marks.read(&[&b"\x1b]133;D"[..], &[b'x'; 100]].concat());
-    marks.read(b"plain");
+    marks.read(&[&b"\x1b]133;D"[..], &[b'x'; 100]].concat(), true);
+    marks.read(b"plain", true);
     assert_eq!(marks.ended, 3);
     assert!(marks.rest.is_empty());
+}
+
+#[test]
+fn marks_count_only_from_a_shell_that_wrote_them_first() {
+    // A program printed them, in a shell that has none.
+    let mut marks = ShellMarks {
+        entered: true,
+        ..Default::default()
+    };
+    marks.read(b"\x1b]133;A\x07\x1b]133;C\x07\x1b]133;D;0\x07", true);
+    assert!(!marks.trusted && !marks.running);
+    assert_eq!(marks.ended, 0);
+
+    let mut marks = ShellMarks {
+        trusted: true,
+        entered: true,
+        ..Default::default()
+    };
+    // `sleep 1; read x`: the prompt of `read` is not the end, nor is what a program prints.
+    marks.read(b"\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07", false);
+    assert!(marks.running && marks.ended == 0);
+    marks.unsure = None;
+    marks.read(b"\x1b]133;A\x07x: ", true);
+    assert!(marks.running && marks.ended == 0);
+    marks.read(b"\x1b]133;D;1\x07", true);
+    assert_eq!((marks.ended, marks.last_code), (1, Some(1)));
+
+    // The shell's own end, while a program that builds its prompt is in front.
+    marks.read(b"\x1b]133;C\x07", true);
+    marks.read(b"\x1b]133;D;2\x07", false);
+    assert_eq!(marks.ended, 1);
+    marks.read(b"\x1b]133;A\x07", true);
+    assert_eq!((marks.ended, marks.last_code), (2, Some(2)));
+    assert!(!marks.running);
 }
 
 /// Every shell on this computer takes a command as written and runs only that.
@@ -712,4 +743,84 @@ fn a_silent_background_job_does_not_hide_the_exit() {
         std::thread::sleep(Duration::from_millis(5));
     };
     assert_eq!(status.code, 3);
+}
+
+#[test]
+fn ctrl_c_reaches_a_program_that_never_reads() {
+    // It asks where the cursor is, again and again, and its answers pile up.
+    let mut session = spawn(
+        "stty -icanon -echo; while :; do printf '\\033[6n'; done",
+        20,
+        4,
+    );
+    let started = Instant::now();
+    wait(&mut session, |_| started.elapsed() > Duration::from_secs(1));
+    session.send_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    wait_exit(&mut session);
+}
+
+#[test]
+fn answers_to_a_program_elsewhere_are_limited() {
+    let (remote, program, mut requests) = RemoteProcess::channel();
+    let mut session = output_only(20, 4);
+    session.attach(remote);
+    program.output.try_send(b"\x1b[6n".repeat(10_000)).unwrap();
+    session.pump();
+    let mut answered = 0;
+    while let Ok(ProcessControl::Input(bytes)) = requests.try_recv() {
+        answered += bytes.len();
+    }
+    assert!((1..=MAX_REMOTE_ANSWERS).contains(&answered), "{answered}");
+    session.take_control().unwrap();
+    session.send_key(&press(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(requests.try_recv(), Ok(ProcessControl::Input(vec![3])));
+}
+
+#[test]
+fn programs_that_ignore_the_hangup_do_not_outlive_red() {
+    let mut session = spawn("trap '' HUP; echo $$; while :; do sleep 1; done", 20, 4);
+    wait(&mut session, |session| !screen(session)[0].is_empty());
+    let pid: i32 = screen(&mut session)[0].parse().unwrap();
+    // SAFETY: signal 0 only asks whether the process exists.
+    let is_there = || unsafe { libc::kill(pid, 0) == 0 };
+    drop(session);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(is_there(), "it ignored the hangup");
+    end_programs();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while is_there() {
+        assert!(Instant::now() < deadline, "still running");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn typing_before_the_prompt_does_not_hide_the_shell() {
+    let mut session = TerminalSession::spawn(SpawnOptions {
+        // On macOS this becomes bash a moment after it starts.
+        shell: "/bin/sh".into(),
+        command: None,
+        cwd: std::env::temp_dir(),
+        for_agent: false,
+        screen: ScreenOptions {
+            cols: 40,
+            rows: 6,
+            scrollback_lines: 100,
+            colors: TerminalColors::default(),
+        },
+    })
+    .unwrap();
+    assert_eq!(session.shell, Shell::Starting);
+    session.paste("echo early\n");
+    assert_eq!(session.shell, Shell::TypedAhead);
+    wait(&mut session, |session| {
+        session.output().unwrap().contains("\nearly") && !session.is_busy()
+    });
+    session.paste("exec cat\n");
+    if session.edits_line() {
+        // Only a shell that edits its line can be told apart after typing ahead.
+        wait(&mut session, |session| {
+            session.is_busy() && !session.edits_line()
+        });
+    }
 }

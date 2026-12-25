@@ -8,6 +8,8 @@ use super::{
 };
 use crate::theme::Style;
 
+pub fn end_programs() {}
+
 #[derive(Debug)]
 pub enum TerminalSession {}
 
@@ -70,6 +72,9 @@ impl TerminalSession {
         match *self {}
     }
     pub fn commands_done(&self) -> (u64, Option<u32>) {
+        match *self {}
+    }
+    pub fn last_done(&self) -> Option<std::time::Instant> {
         match *self {}
     }
     pub fn text_since(&self, _: (usize, usize)) -> anyhow::Result<String> {

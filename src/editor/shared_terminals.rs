@@ -32,6 +32,8 @@ const CLEARING: Duration = Duration::from_millis(150);
 const SLOW_PROMPT: Duration = Duration::from_secs(1);
 /// Quiet time after which a shell that does not report the end of a command is done.
 const SETTLED: Duration = Duration::from_millis(500);
+/// A program can print the mark that ends a command. The shell's own comes right after.
+const LAST_MARK: Duration = Duration::from_millis(30);
 
 /// A terminal of the user's that a conversation may use.
 #[derive(Debug)]
@@ -261,7 +263,8 @@ impl TerminalPane {
                         || !asks
                             && self.session.edits_line()
                             && prompt_sign(&text) == prompt_sign(&job.prompt));
-                if done > before && is_shell_free {
+                let is_last = |at| now.saturating_duration_since(at) >= LAST_MARK;
+                if done > before && is_shell_free && self.session.last_done().is_some_and(is_last) {
                     self.end_job(code, now);
                 } else if is_back && quiet >= SETTLED {
                     self.end_job(None, now);

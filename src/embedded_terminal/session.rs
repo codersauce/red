@@ -4,9 +4,10 @@
 //! work: reading the PTY, writing it, and waiting for the child.
 
 use std::{
-    io::{Read, Write},
+    ffi::OsString,
+    io::Read,
     path::PathBuf,
-    sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
     time::{Duration, Instant},
 };
 
@@ -28,6 +29,7 @@ use ghostty_vt::{
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 
 use super::{
+    input::Input,
     keys,
     sgr::{self, Attributes},
     ExitStatus, MouseInput, ProcessControl, Pumped, RemoteProcess, ScreenOptions, ScreenPosition,
@@ -40,6 +42,12 @@ use crate::{color::Color, theme::Style};
 const PUMP_BUDGET: Duration = Duration::from_millis(6);
 const READ_CHUNK: usize = 64 * 1024;
 const QUEUED_CHUNKS: usize = 16;
+/// Answers and input that may wait for a program that does not read. Far more than one
+/// needs, and little enough for one that asks forever.
+const MAX_ANSWERS: usize = 64 * 1024;
+const MAX_INPUT: usize = 16 * 1024 * 1024;
+/// Answers a second to a program elsewhere, because Red cannot tell whether it reads.
+const MAX_REMOTE_ANSWERS: usize = 16 * 1024;
 /// A program that starts a synchronized frame and stalls must not freeze the window.
 const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
 /// A background job can keep the PTY open after the shell exits. On a busy computer the
@@ -98,7 +106,7 @@ enum Host {
     /// Red's own child, with threads that carry its bytes.
     Pty {
         master: Box<dyn MasterPty + Send>,
-        input: Sender<Vec<u8>>,
+        input: Input,
         killer: Box<dyn ChildKiller + Send + Sync>,
         /// The child leads its own session, so this is also its process group.
         pid: Option<u32>,
@@ -122,14 +130,43 @@ impl Output {
 }
 
 impl Process {
-    /// Sends bytes to the program, if there is one.
+    /// Sends input to the program, if there is one.
     fn send(process: Option<&Self>, bytes: Vec<u8>) {
         match process.map(|process| &process.host) {
-            Some(Host::Pty { input, .. }) => {
-                let _ = input.send(bytes);
+            Some(Host::Pty { input, master, .. }) => {
+                // The system turns Ctrl-C into a signal once it reads it, which is never
+                // if the program leaves no room for more input.
+                #[cfg(unix)]
+                if input.is_stuck() {
+                    if let Some(signal) = signal_of(&bytes, &**master) {
+                        input.clear();
+                        interrupt(signal, &**master);
+                        return;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = master;
+                input.push(bytes, MAX_INPUT);
             }
             Some(Host::Remote(control)) => {
                 let _ = control.send(ProcessControl::Input(bytes));
+            }
+            None => {}
+        }
+    }
+
+    /// Answers a question of the program about the terminal.
+    fn answer(process: Option<&Self>, bytes: Vec<u8>, sent: &mut (Instant, usize)) {
+        match process.map(|process| &process.host) {
+            Some(Host::Pty { input, .. }) => input.push(bytes, MAX_ANSWERS),
+            Some(Host::Remote(control)) => {
+                if sent.0.elapsed() >= Duration::from_secs(1) {
+                    *sent = (Instant::now(), 0);
+                }
+                sent.1 += bytes.len();
+                if sent.1 <= MAX_REMOTE_ANSWERS {
+                    let _ = control.send(ProcessControl::Input(bytes));
+                }
             }
             None => {}
         }
@@ -172,34 +209,61 @@ pub struct TerminalSession {
     exited: Option<(ExitStatus, Instant)>,
     exit_reported: bool,
     marks: ShellMarks,
+    shell: Shell,
+    /// Bytes of answers since a moment.
+    answers: (Instant, usize),
     /// The user typed since the prompt was last known to be clear.
     was_typed_in: bool,
 }
 
-/// What a shell says about its commands with OSC 133.
+/// What a shell says about its commands with OSC 133. Programs can print the same marks,
+/// so these count only from a shell that wrote them before anyone gave it a command.
 #[derive(Default)]
 struct ShellMarks {
-    /// The shell also reports ends, once it has reported a prompt.
-    seen: bool,
+    /// The shell marks its prompts, and so the ends of its commands too.
+    trusted: bool,
+    /// Someone typed something that may have started a program.
+    entered: bool,
     /// A command started and has not ended.
     running: bool,
     ended: u64,
     last_code: Option<u32>,
+    last_end: Option<Instant>,
+    /// An end that came while a program was in front. The next prompt confirms it.
+    unsure: Option<Option<u32>>,
     /// The end of the output so far, where a mark can be cut in two.
     rest: Vec<u8>,
 }
 
+/// The program that waits at the prompt, which `exec` can replace with another one.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Shell {
+    /// Nobody has typed yet. It can still be a script that becomes the shell, and even
+    /// `/bin/sh` is one on macOS.
+    #[default]
+    Starting,
+    /// Someone typed before there was a prompt.
+    TypedAhead,
+    /// Its name, where the system tells.
+    Known(Option<OsString>),
+}
+
 impl ShellMarks {
-    fn read(&mut self, bytes: &[u8]) {
+    /// Reads output that arrived while the shell itself was in front, or a program.
+    fn read(&mut self, bytes: &[u8], is_shell_in_front: bool) {
         const END: &[u8] = b"\x1b]133;D";
         self.rest.extend_from_slice(bytes);
         let mut from = 0;
         while let Some(at) = self.rest[from..].iter().position(|byte| *byte == 0x1b) {
             let mark = &self.rest[from + at..];
             let is_prompt = mark.starts_with(b"\x1b]133;A");
-            self.seen |= is_prompt || mark.starts_with(END);
-            self.running |= mark.starts_with(b"\x1b]133;C");
-            self.running &= !is_prompt;
+            self.trusted |= is_prompt && !self.entered;
+            self.running |= self.trusted && mark.starts_with(b"\x1b]133;C");
+            // A prompt alone does not end a command: `read` in fish marks one too.
+            if let Some(code) = self.unsure.filter(|_| is_prompt && is_shell_in_front) {
+                self.end(code);
+            }
+            let mark = &self.rest[from + at..];
             let Some(code) = mark.strip_prefix(END) else {
                 if END.starts_with(mark) {
                     from += at;
@@ -217,16 +281,29 @@ impl ShellMarks {
                 }
                 break;
             };
-            self.ended += 1;
-            self.running = false;
-            self.last_code = std::str::from_utf8(&code[..end])
+            let code = std::str::from_utf8(&code[..end])
                 .ok()
                 .and_then(|code| code.strip_prefix(';')?.split(';').next()?.parse().ok());
+            if is_shell_in_front {
+                self.end(code);
+            } else {
+                self.unsure = Some(code);
+            }
             from += at + END.len() + end;
         }
         let keeps = self.rest[from..].first() == Some(&0x1b);
         self.rest
             .drain(..if keeps { from } else { self.rest.len() });
+    }
+
+    fn end(&mut self, code: Option<u32>) {
+        self.unsure = None;
+        if self.trusted {
+            self.ended += 1;
+            self.running = false;
+            self.last_code = code;
+            self.last_end = Some(Instant::now());
+        }
     }
 }
 
@@ -280,6 +357,8 @@ impl TerminalSession {
             exited: None,
             exit_reported: false,
             marks: ShellMarks::default(),
+            shell: Shell::Starting,
+            answers: (Instant::now(), 0),
             was_typed_in: false,
         };
         session.set_colors(&options.colors);
@@ -336,9 +415,9 @@ impl TerminalSession {
         let pid = child.process_id();
         let killer = child.clone_killer();
         let writer = pair.master.take_writer()?;
-        let (input, input_rx) = mpsc::channel();
+        let (input, input_writer) = Input::new();
         let (exit_tx, exit) = mpsc::channel();
-        spawn_thread("terminal-write", move || write_input(writer, &input_rx))?;
+        spawn_thread("terminal-write", move || input_writer.run(writer))?;
         spawn_thread("terminal-wait", move || {
             let code = child.wait().map_or(1, |status| status.exit_code());
             let _ = exit_tx.send(ExitStatus { code });
@@ -538,6 +617,7 @@ impl TerminalSession {
     /// Puts a command at the prompt without running it, as if pasted, so that the shell
     /// neither completes nor expands it.
     pub fn enter_command(&mut self, line: &str) {
+        self.note_input();
         let bytes = if self.mode(Mode::BRACKETED_PASTE) {
             format!("\x1b[200~{line}\x1b[201~")
         } else {
@@ -555,6 +635,7 @@ impl TerminalSession {
         });
         let start = terminal.track_grid_ref(at)?;
         self.engine.get_mut().chapter = Some(start);
+        self.marks.entered = true;
         Process::send(self.process.as_ref(), b"\r".to_vec());
         Ok(())
     }
@@ -565,9 +646,30 @@ impl TerminalSession {
         Process::send(self.process.as_ref(), vec![0x03]);
     }
 
+    /// Called before the shell gets input. With a prompt in sight, and nothing typed so
+    /// far, the program is the shell.
+    fn note_input(&mut self) {
+        if self.shell == Shell::Starting {
+            self.shell = if self.edits_line() || self.prompt().is_some() {
+                Shell::Known(self.program())
+            } else {
+                Shell::TypedAhead
+            };
+        }
+    }
+
+    /// Name of the program that runs in the first process of the terminal, where the
+    /// system tells.
+    fn program(&self) -> Option<OsString> {
+        match &self.process.as_ref()?.host {
+            Host::Pty { pid, .. } => program_name((*pid)?),
+            Host::Remote(_) => None,
+        }
+    }
+
     /// Whether the shell marks its prompts and commands.
     pub fn has_marks(&self) -> bool {
-        self.marks.seen
+        self.marks.trusted
     }
 
     /// Whether the shell has reported a command that is not done. It can be one of its own,
@@ -591,6 +693,11 @@ impl TerminalSession {
     /// Commands the shell has reported as done, and the exit code of the last one.
     pub fn commands_done(&self) -> (u64, Option<u32>) {
         (self.marks.ended, self.marks.last_code)
+    }
+
+    /// When the shell last reported a command as done.
+    pub fn last_done(&self) -> Option<Instant> {
+        self.marks.last_end
     }
 
     /// Text between a position and the cursor, without the breaks of wrapped rows.
@@ -676,14 +783,17 @@ impl TerminalSession {
         while let Some(process) = &mut self.process {
             match process.output.try_recv() {
                 Ok(bytes) => {
-                    if matches!(
+                    let is_shell = matches!(
                         process.host,
                         Host::Pty {
                             interactive: true,
                             ..
                         }
-                    ) {
-                        self.marks.read(&bytes);
+                    );
+                    if is_shell {
+                        // Asked after the read, when a program that just ended is gone.
+                        let is_in_front = !self.is_busy();
+                        self.marks.read(&bytes, is_in_front);
                     }
                     self.engine.get_mut().terminal.vt_write(&bytes);
                     self.dirty = true;
@@ -701,6 +811,9 @@ impl TerminalSession {
             if started.elapsed() >= PUMP_BUDGET {
                 break;
             }
+        }
+        if self.shell == Shell::TypedAhead && self.edits_line() {
+            self.shell = Shell::Known(self.program());
         }
         if self.exited.is_none() {
             let status = self.process.as_ref().map(|process| process.exit.try_recv());
@@ -741,7 +854,9 @@ impl TerminalSession {
     fn apply_events(&mut self, pumped: &mut Pumped) {
         for event in self.engine.get_mut().terminal.events() {
             match event {
-                Event::PtyWrite(bytes) => Process::send(self.process.as_ref(), bytes),
+                Event::PtyWrite(bytes) => {
+                    Process::answer(self.process.as_ref(), bytes, &mut self.answers);
+                }
                 Event::ProgressReport { state, progress } => {
                     self.progress = progress.filter(|_| state == ProgressState::Set);
                 }
@@ -791,7 +906,11 @@ impl TerminalSession {
         };
         #[cfg(unix)]
         if let (Some(foreground), Some(pid)) = (master.process_group_leader(), *pid) {
-            return i64::from(foreground) != i64::from(pid);
+            let is_replaced = || match &self.shell {
+                Shell::Known(Some(shell)) => program_name(pid).is_some_and(|name| name != *shell),
+                _ => false,
+            };
+            return i64::from(foreground) != i64::from(pid) || is_replaced();
         }
         #[cfg(not(unix))]
         let _ = (master, pid);
@@ -914,6 +1033,11 @@ impl TerminalSession {
             self.dirty = true;
         }
         self.was_typed_in = true;
+        self.note_input();
+        // Newer keyboard protocols write Enter and Ctrl-J as escape sequences.
+        self.marks.entered |= bytes
+            .iter()
+            .any(|byte| matches!(byte, b'\r' | b'\n' | 0x1b));
         self.send(bytes);
     }
 
@@ -1290,27 +1414,135 @@ fn working_directory(_: u32) -> Option<PathBuf> {
     None
 }
 
+/// Name of the program a process runs. A shell can `exec` another one in its place.
+#[cfg(target_os = "macos")]
+fn program_name(pid: u32) -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut path = vec![0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the pointer and the size describe `path`, which outlives the call.
+    let length = unsafe {
+        libc::proc_pidpath(
+            i32::try_from(pid).ok()?,
+            path.as_mut_ptr().cast(),
+            path.len() as u32,
+        )
+    };
+    path.truncate(usize::try_from(length).ok().filter(|length| *length > 0)?);
+    let path = PathBuf::from(OsString::from_vec(path));
+    path.file_name().map(OsString::from)
+}
+
+#[cfg(target_os = "linux")]
+fn program_name(pid: u32) -> Option<OsString> {
+    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    let name = path.file_name()?;
+    // An upgrade can replace the file of a shell that runs.
+    let name = name
+        .to_str()
+        .map(|name| name.trim_end_matches(" (deleted)"));
+    name.map(OsString::from)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn program_name(_: u32) -> Option<OsString> {
+    None
+}
+
+/// The signal the system would make of a key, such as Ctrl-C.
+#[cfg(unix)]
+fn signal_of(bytes: &[u8], master: &dyn MasterPty) -> Option<i32> {
+    use nix::sys::termios::{LocalFlags, SpecialCharacterIndices as Key};
+    let [byte] = bytes else {
+        return None;
+    };
+    let modes = master.get_termios()?;
+    if !modes.local_flags.contains(LocalFlags::ISIG) {
+        return None;
+    }
+    [
+        (Key::VINTR, libc::SIGINT),
+        (Key::VQUIT, libc::SIGQUIT),
+        (Key::VSUSP, libc::SIGTSTP),
+    ]
+    .into_iter()
+    .find_map(|(key, signal)| (modes.control_chars[key as usize] == *byte).then_some(signal))
+}
+
+/// Does what the system does for such a key: signals the program in front, and drops the
+/// input it has not read, which the shell would take for its own.
+#[cfg(unix)]
+fn interrupt(signal: i32, master: &dyn MasterPty) {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    if let Some(group) = master.process_group_leader().filter(|group| *group > 1) {
+        // SAFETY: killpg only takes integers, and the group belongs to this PTY.
+        unsafe { libc::killpg(group, signal) };
+    }
+    let Some(name) = master.tty_name() else {
+        return;
+    };
+    let terminal = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOCTTY | libc::O_NONBLOCK)
+        .open(name);
+    if let Ok(terminal) = terminal {
+        // SAFETY: the descriptor stays open for the call.
+        unsafe { libc::tcflush(terminal.as_raw_fd(), libc::TCIFLUSH) };
+    }
+}
+
+/// Process groups that were told to end, and when.
+#[cfg(unix)]
+static ENDING: std::sync::Mutex<Vec<(i32, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Kills the programs that were told to end [`HANGUP_GRACE`] ago and did not. Returns
+/// whether there are others left.
+#[cfg(unix)]
+fn kill_the_rest() -> bool {
+    let mut ending = ENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ending.retain(|(group, since)| {
+        let is_due = since.elapsed() >= HANGUP_GRACE;
+        // SAFETY: killpg only takes integers. Signal 0 only asks whether the group exists.
+        let is_there = unsafe { libc::killpg(*group, if is_due { libc::SIGKILL } else { 0 }) == 0 };
+        is_there && !is_due
+    });
+    !ending.is_empty()
+}
+
+/// Waits, no longer than programs get to end by themselves, until those of closed
+/// terminals are gone. For when Red ends, and its threads with it.
+pub fn end_programs() {
+    #[cfg(unix)]
+    while kill_the_rest() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Ends the child the way closing a terminal does, then insists.
 #[cfg(unix)]
 fn hang_up(pid: Option<u32>, master: &dyn MasterPty, _: &mut (dyn ChildKiller + Send + Sync)) {
     let foreground = master.process_group_leader();
-    let groups: Vec<i32> = pid
+    let mut groups: Vec<i32> = pid
         .and_then(|pid| i32::try_from(pid).ok())
         .into_iter()
         .chain(foreground)
         // 0 and 1 would address Red's own group or everything.
         .filter(|group| *group > 1)
         .collect();
-    let signal = move |number| {
-        for group in &groups {
-            // SAFETY: killpg only takes integers, and each group belongs to this PTY.
-            unsafe { libc::killpg(*group, number) };
-        }
-    };
-    signal(libc::SIGHUP);
-    let _ = spawn_thread("terminal-kill", move || {
+    groups.dedup();
+    for group in &groups {
+        // SAFETY: killpg only takes integers, and each group belongs to this PTY.
+        unsafe { libc::killpg(*group, libc::SIGHUP) };
+    }
+    let now = Instant::now();
+    ENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .extend(groups.into_iter().map(|group| (group, now)));
+    let _ = spawn_thread("terminal-kill", || {
         std::thread::sleep(HANGUP_GRACE);
-        signal(libc::SIGKILL);
+        kill_the_rest();
     });
 }
 
@@ -1362,18 +1594,6 @@ fn read_output(mut reader: Box<dyn Read + Send>, output: &SyncSender<Vec<u8>>) {
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => return,
-        }
-    }
-}
-
-fn write_input(mut writer: Box<dyn Write + Send>, input: &Receiver<Vec<u8>>) {
-    while let Ok(bytes) = input.recv() {
-        if writer
-            .write_all(&bytes)
-            .and_then(|()| writer.flush())
-            .is_err()
-        {
-            return;
         }
     }
 }

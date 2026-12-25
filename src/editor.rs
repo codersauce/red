@@ -9831,6 +9831,8 @@ impl Editor {
         if let Some(exit) = agent_exit {
             exit.await;
         }
+        // The threads that insist on the end of closed terminals do not outlive Red.
+        crate::embedded_terminal::end_programs();
     }
 
     /// Forgets what the editor tracked about an agent that is not running.
@@ -28259,7 +28261,7 @@ impl Editor {
             .collect::<Vec<_>>();
         let active_window_jumps = window_jumps
             .iter()
-            .find(|saved| saved.window_index == self.window_manager.active_window_id());
+            .find(|saved| saved.window_index == window_layout.active_window_id);
         let jumps = active_window_jumps
             .map(|saved| saved.jumps.clone())
             .unwrap_or_default();

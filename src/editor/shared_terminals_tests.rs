@@ -548,3 +548,36 @@ async fn a_shell_that_ends_answers_the_agent() {
     let mut list = s.h.call("list_terminals", json!({}));
     assert_eq!(answer(&mut list)["the_users"], json!([]));
 }
+
+#[tokio::test]
+async fn output_cannot_pose_as_the_marks_of_the_shell() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let forged = r"/usr/bin/printf '\033]133;A\007\033]133;C\007\033]133;D;0\007'; false";
+    for _ in 0..2 {
+        let reply = s.run(forged);
+        let report = s.reply(reply).await.unwrap();
+        assert!(report["exit_code"].is_null(), "{report}");
+        assert!(s.pane().is_idle());
+    }
+    let reply = s.run("echo two");
+    let report = s.reply(reply).await.unwrap();
+    assert!(report["output"].as_str().unwrap().contains("\ntwo"));
+    assert!(s.pane().is_idle());
+}
+
+#[tokio::test]
+async fn a_program_that_replaced_the_shell_never_gets_the_agents_line() {
+    let mut s = Shell::new().await;
+    s.type_text("exec cat\n");
+    s.until(|s| s.text().contains("exec cat\n") && !s.pane().session.edits_line())
+        .await;
+    s.type_text("mark\n");
+    s.until(|s| s.text().contains("mark\nmark")).await;
+    s.hand_over();
+    let mut reply = s.run("echo agent");
+    let error = reply.try_recv().map(|reply| reply.unwrap_err());
+    assert!(error.is_ok_and(|error| error.contains("busy")));
+    // Closing it would end a program, so Red asks first.
+    assert!(s.pane().session.is_busy());
+}

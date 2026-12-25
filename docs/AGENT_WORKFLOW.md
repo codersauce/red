@@ -773,6 +773,9 @@ This needs the `terminal` feature and is not available on Windows.
   command and directory in a conversation. Your `Bash` permission rules do not
   apply to them.
 
+When a command is too long for the question, a line says how much more there is.
+You can allow it once you have scrolled to the end, and decline it at any time.
+
 The agent names its terminals after their job, such as `tests` or `server`, and
 uses them again. Each command starts on a clean page, with the earlier ones
 above it when you scroll up, and a line below it says how it ended. It is a
@@ -831,9 +834,14 @@ Codex rules still apply, and Red still asks before a command such as `rm -f` or
 
 Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
 back, and what runs in it goes on. The agent can still read it until you press
-Ctrl-w Enter again. Sharing also ends with the conversation. Fish and other
-shells that mark their commands tell the agent the exit code. With the rest it
-has to judge by the output, and Red waits for a prompt that looks like the last.
+Ctrl-w Enter again. Sharing also ends with the conversation. If you replace the
+shell, as `exec python3` does, the terminal counts as busy and the agent runs
+nothing in it.
+
+Fish and other shells that mark their commands tell the agent the exit code. With
+the rest it has to judge by the output, and Red waits for a prompt that looks like
+the last. Red trusts the marks only if they were there before the first command,
+because a program can print them too.
 
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading

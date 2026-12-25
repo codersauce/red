@@ -431,7 +431,8 @@ running, and `Ctrl-w Tab` shows it again.
 
 `:q` hides a terminal and leaves its program running. `:bd!` ends the program,
 and `:qa` quits Red. Red asks for `:qa!` before quitting while a terminal is
-running something.
+running something. Programs in terminals end with Red, and terminals are not part
+of the workspace it restores.
 
 The statusline shows a name such as `@shell`. Use it in a message to
 [share the terminal with an agent](AGENT_WORKFLOW.md#share-your-own-terminal).
