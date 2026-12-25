@@ -75,6 +75,8 @@ impl FelixSyntax {
             .or_else(|| node.child(0))
     }
 
+    /// `started` is the clock of the time budgets. It leaves out compiling a query, which
+    /// happens once for each language and says nothing about the document.
     fn prepare(
         &mut self,
         registry: &LanguageRegistry,
@@ -82,7 +84,7 @@ impl FelixSyntax {
         source: &str,
         start: usize,
         end: usize,
-        started: Instant,
+        started: &mut Instant,
     ) -> anyhow::Result<()> {
         let layers = Arc::make_mut(&mut self.0);
         let mut index = 0;
@@ -94,12 +96,15 @@ impl FelixSyntax {
                     let query = match queries.entry(layer.language.clone()) {
                         std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                         std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(Query::new(
+                            let compiling = Instant::now();
+                            let query = Query::new(
                                 &registry
                                     .grammar(&layer.language)
                                     .context("missing injection grammar")?,
                                 source_query,
-                            )?)
+                            )?;
+                            *started += compiling.elapsed();
+                            entry.insert(query)
                         }
                     };
                     let mut expired = false;
@@ -243,7 +248,7 @@ impl SyntaxTextObjectService {
             .get_or_insert_with(|| FelixSyntax::new(lang, doc.tree.clone()));
         if self.registry.injections(lang).is_some() {
             let text = buffer.contents_snapshot();
-            let started = Instant::now();
+            let mut started = Instant::now();
             for range in selection.ranges() {
                 let start = text.char_to_byte(range.start());
                 let end = text.char_to_byte(range.end());
@@ -255,7 +260,7 @@ impl SyntaxTextObjectService {
                         &doc.contents,
                         from,
                         to,
-                        started,
+                        &mut started,
                     )?;
                 }
             }
@@ -268,6 +273,29 @@ impl SyntaxTextObjectService {
 mod tests {
     use super::*;
     use felix_core::Range as SelectionRange;
+
+    #[test]
+    fn compiling_a_query_does_not_use_up_its_time_budget() {
+        let registry = LanguageRegistry::bundled();
+        let source = "# Title\n";
+        let mut parser = Parser::new();
+        parser
+            .set_language(&registry.grammar("markdown").unwrap())
+            .unwrap();
+        let tree = parser.parse(source, None).unwrap();
+        let mut queries = HashMap::new();
+        let mut clock_moves = || {
+            let mut syntax = FelixSyntax::new("markdown", tree.clone());
+            let before = Instant::now();
+            let mut started = before;
+            syntax
+                .prepare(&registry, &mut queries, source, 0, 0, &mut started)
+                .unwrap();
+            started > before
+        };
+        assert!(clock_moves(), "the first use compiles the query");
+        assert!(!clock_moves(), "later uses only run it");
+    }
 
     #[test]
     fn inline_html_tags_in_one_paragraph_share_a_combined_tree() {
