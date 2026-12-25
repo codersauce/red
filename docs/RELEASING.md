@@ -179,7 +179,9 @@ automatically posted announcement.
 
 6. Watch the **Release** workflow in GitHub Actions. It verifies the package version
    and matching `CHANGELOG.md` section, builds four CLI archives and six Revide packages, and runs the
-   extracted editor's embedded-runtime self-check on each target platform. It also
+   extracted editor's embedded-runtime self-check on each target platform. The build
+   fails if a third-party notice from `licenses/` is missing, if the program is too large
+   for installed updaters (128 MiB), or if its terminal does not work. It also
    generates GitHub release notes with the reviewed campaign highlights followed
    by the complete grouped changelog, pull request authors, and a contributors
    section that identifies first-time contributors.
@@ -232,8 +234,10 @@ The release workflow builds:
 | `aarch64-apple-darwin` | `red-aarch64-apple-darwin.tar.gz` |
 | `x86_64-pc-windows-msvc` | `red-x86_64-pc-windows-msvc.zip` |
 
-Each archive contains the `red` binary, `README.md`, `LICENSE`, and
-`default_config.toml`. Runtime plugins, themes, and default config are embedded
+Each archive contains the `red` binary, `README.md`, `LICENSE`,
+`default_config.toml` and the third-party notices in `licenses/`. After an update of
+`ghostty-vt`, compare the notices of the terminal engine and update `ENGINE` in
+`scripts/check_release.py`. Runtime plugins, themes, and default config are embedded
 in `red`. Agent support requires a separately installed Codex CLI 0.144.1 or
 newer with a completed `codex login`, or Claude Code 2.1.322 or newer with a
 completed `claude auth login`.

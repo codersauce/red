@@ -17,20 +17,9 @@ contents:
       mode: 0755
   - src: ./LICENSE
     dst: /usr/share/doc/red-editor/copyright
-  - src: ./fff-MIT.txt
-    dst: /usr/share/doc/red-editor/fff-MIT.txt
-  - src: ./lua-MIT.txt
-    dst: /usr/share/doc/red-editor/lua-MIT.txt
-  - src: ./mlua-MIT.txt
-    dst: /usr/share/doc/red-editor/mlua-MIT.txt
-  - src: ./helix-MPL-2.0.txt
-    dst: /usr/share/doc/red-editor/helix-MPL-2.0.txt
-  - src: ./neovim.txt
-    dst: /usr/share/doc/red-editor/neovim.txt
-  - src: ./tree-sitter-blood-MIT.txt
-    dst: /usr/share/doc/red-editor/tree-sitter-blood-MIT.txt
-  - src: ./ghostty-MIT.txt
-    dst: /usr/share/doc/red-editor/ghostty-MIT.txt
+  # Third-party notices.
+  - src: ./*.txt
+    dst: /usr/share/doc/red-editor/
 overrides:
   deb:
     depends:

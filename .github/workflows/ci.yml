@@ -381,6 +381,24 @@ jobs:
         if: matrix.target == 'x86_64-apple-darwin'
         run: lipo target/x86_64-apple-darwin/release/red -verify_arch x86_64
 
+      - name: Check the program and its terminal
+        shell: bash
+        env:
+          PROGRAM: target/${{ matrix.target }}/release/red${{ runner.os == 'Windows' && '.exe' || '' }}
+          PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+          # A fast Intel build runs on an Apple Silicon Mac.
+          RUNS_HERE: ${{ runner.os != 'macOS' || runner.arch == 'X64' }}
+        run: |
+          set -euo pipefail
+          "$PYTHON" scripts/check_release.py program "$PROGRAM"
+          if [[ "$RUNS_HERE" == true ]]; then
+            NO_COLOR=1 "$PROGRAM" --self-check | tr -d '\r' | tee self-check.log
+            if ! grep -Fxq 'terminal: active' self-check.log; then
+              echo "::error::The terminal of this release build does not work. See the terminal line above."
+              exit 1
+            fi
+          fi
+
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:

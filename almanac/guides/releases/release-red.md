@@ -93,9 +93,9 @@ The release documentation requires the `v` prefix on the tag even though the pre
 
 ## Watch The Release Workflow
 
-The Release workflow runs on `v*` tag pushes and manual dispatch with an existing tag name [@release]. It builds four archives: Linux x86_64 tarball, macOS Intel tarball, macOS Apple Silicon tarball, and Windows x86_64 zip [@release]. Each archive contains the release binary plus `README.md`, `LICENSE`, and `default_config.toml`; runtime plugins, themes, and default config are embedded in the binary [@releasing] [@release].
+The Release workflow runs on `v*` tag pushes and manual dispatch with an existing tag name [@release]. It builds four archives: Linux x86_64 tarball, macOS Intel tarball, macOS Apple Silicon tarball, and Windows x86_64 zip [@release]. Each archive contains the release binary plus `README.md`, `LICENSE`, `default_config.toml`, and the third-party notices in `licenses/`; runtime plugins, themes, and default config are embedded in the binary [@releasing] [@release].
 
-The smoke job extracts every archive and runs `--self-check`. It requires the final line to be `red self-check ok`, fails on unhealthy plugin status lines, and checks that the binary does not contain the GitHub workspace path [@release]. This is the packaging-level runtime gate; the exact command behavior is covered by [Self Check](../../reference/runtime/self-check).
+The smoke job extracts every archive and runs `--self-check`. It requires the final line to be `red self-check ok`, fails on unhealthy plugin status lines or without `terminal: active`, and checks that the binary does not contain the GitHub workspace path [@release]. This is the packaging-level runtime gate; the exact command behavior is covered by [Self Check](../../reference/runtime/self-check).
 
 The publish job verifies package version and committed release changelog, regenerates release changelog content, copies `install/install.sh` and `install/install.ps1` into the release assets, generates `SHA256SUMS.txt`, generates public GitHub release notes with `cliff.release.toml`, prepends the exact-version campaign introduction, appends installation and checksum guidance, creates or updates a draft GitHub release, and uploads all assets [@release] [@release-campaign] [@release-cliff].
 

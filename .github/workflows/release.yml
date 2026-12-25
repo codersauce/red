@@ -83,7 +83,8 @@ jobs:
           archive_root="release/red-${{ matrix.target }}"
           mkdir -p "$archive_root"
           cp "target/${{ matrix.target }}/release/red" "$archive_root/"
-          cp README.md LICENSE default_config.toml licenses/fff-MIT.txt licenses/lua-MIT.txt licenses/mlua-MIT.txt licenses/helix-MPL-2.0.txt licenses/neovim.txt licenses/tree-sitter-blood-MIT.txt licenses/ghostty-MIT.txt "$archive_root/"
+          cp README.md LICENSE default_config.toml licenses/*.txt "$archive_root/"
+          python3 scripts/check_release.py package "$archive_root"
           tar -C "$archive_root" -czf "red-${{ matrix.target }}.tar.gz" .
 
       - name: Prepare release archive (Windows)
@@ -93,7 +94,9 @@ jobs:
           $archiveRoot = "release/red-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path $archiveRoot
           Copy-Item "target/${{ matrix.target }}/release/red.exe" $archiveRoot
-          Copy-Item README.md,LICENSE,default_config.toml,licenses/fff-MIT.txt,licenses/lua-MIT.txt,licenses/mlua-MIT.txt,licenses/helix-MPL-2.0.txt,licenses/neovim.txt,licenses/tree-sitter-blood-MIT.txt,licenses/ghostty-MIT.txt $archiveRoot
+          Copy-Item README.md,LICENSE,default_config.toml,licenses/*.txt $archiveRoot
+          python scripts/check_release.py package $archiveRoot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path "$archiveRoot/*" -DestinationPath "red-${{ matrix.target }}.zip" -Force
 
       - name: Upload release archive
@@ -136,6 +139,10 @@ jobs:
             printf 'self-check reported an unhealthy plugin:\n%s\n' "$output" >&2
             exit 1
           fi
+          if ! grep -Fxq 'terminal: active' <<<"$output"; then
+            printf 'the terminal does not work:\n%s\n' "$output" >&2
+            exit 1
+          fi
           for binary in "extracted/${{ matrix.binary }}"; do
             if grep -aFq "$GITHUB_WORKSPACE" "$binary"; then
               echo "release binary contains its build workspace path: $binary" >&2
@@ -160,6 +167,9 @@ jobs:
           $unhealthy = @($output | Where-Object { $_ -match '^plugin .+: (pending|disabled|quarantined|active \(reload rejected\)|error.*)$' })
           if ($unhealthy.Count -ne 0) {
             throw "self-check reported an unhealthy plugin: $($unhealthy -join ', ')"
+          }
+          if ($output -cnotcontains "terminal: active") {
+            throw "the terminal does not work: $($output -join [Environment]::NewLine)"
           }
           foreach ($binary in @("extracted\${{ matrix.binary }}")) {
             $bytes = [System.IO.File]::ReadAllBytes($binary)
