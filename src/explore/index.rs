@@ -392,7 +392,7 @@ pub fn files_defining(
 ) -> Vec<PathBuf> {
     const MAX_BYTES: u64 = 4 * 1024 * 1024;
     let words: Vec<_> = spoken_name(wanted).split('_').map(regex::escape).collect();
-    let Ok(mention) = regex::Regex::new(&format!(r"(?i)\b{}\b", words.join("[_-]?"))) else {
+    let Ok(mention) = regex::Regex::new(&format!(r"(?i)\b_*{}_*\b", words.join("[_-]*"))) else {
         return Vec::new();
     };
     let mut found: Vec<PathBuf> = workspace_files(root, registry, stop)
@@ -656,5 +656,33 @@ mod tests {
             .iter()
             .all(|path| path.ends_with("kept.rs")));
         assert!(!index.pr_summary.is_empty() || index.pr_base.as_deref() == Some("HEAD"));
+    }
+
+    #[test]
+    fn finds_the_files_of_names_with_underscores_at_the_edges() {
+        let project = tempfile::tempdir().unwrap();
+        let source =
+            "class Shop:\n    def __init__(self):\n        pass\n\n\ndef _tidy__up_():\n    pass\n";
+        let file = project.path().join("shop.py");
+        std::fs::write(&file, source).unwrap();
+        std::fs::write(
+            project.path().join("other.py"),
+            "def init_all():\n    pass\n",
+        )
+        .unwrap();
+        let find = |name: &str| {
+            let (from, stop) = (project.path().join("-"), AtomicBool::new(false));
+            files_defining(
+                project.path(),
+                &from,
+                &LanguageRegistry::bundled(),
+                name,
+                &stop,
+            )
+        };
+        for name in ["__init__", "init", "_tidy__up_", "tidy up", "Shop"] {
+            assert_eq!(find(name), [file.as_path()], "{name}");
+        }
+        assert!(find("tidy").is_empty());
     }
 }
