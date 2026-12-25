@@ -43,7 +43,6 @@ pub(super) struct FileVim {
     /// How often Escape repeats the running insertion.
     insertion_count: usize,
     insert_edits: insertion::InsertEdits,
-    typed: insertion::TypedText,
 }
 
 impl FileVim {
@@ -410,7 +409,6 @@ impl Editor {
             self.file_vim.from_block = self.mode == Mode::VisualBlock;
             self.file_vim.block_insertion = None;
             self.file_vim.note_insertion_count(&input);
-            self.file_vim.typed = insertion::TypedText::default();
         }
         let mut command = registers::CommandUse::new(
             &input,
@@ -515,11 +513,8 @@ impl Editor {
                 OperationKind::Host { command, .. } => vim.insert_edits.get(command.id),
                 _ => None,
             };
-            let (inserting, cursor) = (self.is_insert(), self.file_cursor_byte().0);
-            let text = RopeText(self.current_buffer().contents_snapshot());
-            vim.typed.correct_copies(&mut op.kind, &text, cursor);
-            let outcome = if let Some((edit, copies)) = &insert_edit {
-                let outcome = self.apply_recorded_insert_edit(edit, *copies);
+            let outcome = if let Some((edit, copies)) = insert_edit {
+                let outcome = self.apply_recorded_insert_edit(&edit, copies);
                 if self.file_version() != op.expected {
                     self.notify_change(runtime).await?;
                 }
@@ -555,9 +550,14 @@ impl Editor {
                 ))
                 .await?
             };
-            let edit = insert_edit.as_ref().map(|(edit, _)| edit);
-            vim.typed
-                .follow(&op.kind, edit, &outcome, inserting, cursor);
+            if let OperationKind::Edit {
+                transaction: vimlet::Transaction::BreakInsert,
+                ..
+            } = op.kind
+            {
+                // As in Neovim, what follows an arrow key isn't repeated.
+                vim.insertion_count = 1;
+            }
             let accepted = outcome != HostOutcome::Rejected;
             let rope = RopeText(self.current_buffer().contents_snapshot());
             let geometry = FileGeometry(self.active_tab_stops().clone());

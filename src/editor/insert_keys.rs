@@ -31,13 +31,8 @@ pub(super) enum Backwards {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InsertEdit {
     Delete(Backwards),
-    /// Takes back typed text.
-    TakeBack {
-        characters: usize,
-        /// Whether `Ctrl-u` went back to the start of the insertion, so that nothing is left
-        /// of it in this line.
-        restarts_line: bool,
-    },
+    /// Takes back this many typed characters at once.
+    TakeBack(usize),
     /// Whole lines, which go above the line of the cursor.
     Lines(String),
     /// The rows of a block, which go to the column of the cursor.
@@ -308,10 +303,7 @@ impl Editor {
         if self.file_insertion_is_running() {
             let start = self.typed_text_start();
             if start.is_some_and(|start| target >= start) {
-                let restarts_line = kind == Backwards::Line && stop == Some(target);
-                return self
-                    .take_back_typed_text(target, restarts_line, buffer, runtime)
-                    .await;
+                return self.take_back_typed_text(target, buffer, runtime).await;
             }
             return self
                 .run_insert_edit(InsertEdit::Delete(kind), buffer, runtime)
@@ -448,7 +440,7 @@ impl Editor {
                 self.replace_range(TextRange::new(target, cursor), "");
                 self.move_to_insert_text_position(target);
             }
-            InsertEdit::TakeBack { characters, .. } => {
+            InsertEdit::TakeBack(characters) => {
                 let cursor = self.cursor_text_position();
                 let end = self.current_buffer().position_to_char_idx(cursor);
                 let start = end.saturating_sub(*characters);
