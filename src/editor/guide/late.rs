@@ -10,8 +10,15 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{motion::Look, undo::latest_change};
-use crate::{buffer::BufferId, editor::Editor, ui::guide_light::Tone, window::WindowId};
+use super::{
+    commands::{Outcome, FORMAT},
+    motion::Look,
+    undo::latest_change,
+};
+use crate::{
+    buffer::BufferId, command_palette::Effect, editor::Editor, guide::reach::Command,
+    ui::guide_light::Tone, window::WindowId,
+};
 
 /// How long a language server may take to answer, or a menu to open.
 pub(super) const LATE: Duration = Duration::from_secs(4);
@@ -40,19 +47,19 @@ impl Drop for Search {
 /// A command whose result comes from a language server or another program.
 pub(super) struct Late {
     pub(super) until: Instant,
-    pub(super) before: String,
+    before: String,
     pub(super) window: WindowId,
     pub(super) buffer: BufferId,
-    pub(super) text: Option<String>,
-    pub(super) fact: usize,
+    text: Option<String>,
+    fact: usize,
     /// Whether the result is a place worth naming.
-    pub(super) place: bool,
+    place: bool,
     /// For a save, the files that have to be on disk afterwards.
     pub(super) saves: Option<Vec<BufferId>>,
     /// A formatter that finds nothing to change has done its work. This is the message
     /// from before, since a new one says that it failed.
-    pub(super) formats: Option<Option<String>>,
-    pub(super) look: Look,
+    formats: Option<Option<String>>,
+    look: Look,
 }
 
 impl Editor {
@@ -72,6 +79,28 @@ impl Editor {
         search.found = Some(found.unwrap_or_default());
         self.guide.dirty = true;
         false
+    }
+
+    /// Goes on when the result of a step has come. Its fact is the next one.
+    pub(super) fn wait_for_result(
+        &mut self,
+        command: &Command,
+        effect: Option<Effect>,
+        outcome: Outcome,
+    ) {
+        let Outcome { window, file, .. } = outcome;
+        self.guide.late = Some(Late {
+            until: Instant::now() + LATE,
+            before: self.late_print(window, file),
+            window,
+            buffer: file,
+            text: outcome.text,
+            fact: self.guide.layer.exchange.facts.len(),
+            place: matches!(effect, Some(Effect::Moves | Effect::Edits)),
+            saves: outcome.saves,
+            formats: (command.id == FORMAT).then(|| self.last_error.clone()),
+            look: self.guide_look(),
+        });
     }
 
     /// The user went on in the editor, so a change from now on can be theirs.
@@ -162,7 +191,7 @@ impl Editor {
     }
 
     /// The same for the one window and buffer that a late result can arrive in.
-    pub(super) fn late_print(&self, window: WindowId, buffer: BufferId) -> String {
+    fn late_print(&self, window: WindowId, buffer: BufferId) -> String {
         let shown = self.window_manager.window(window).map(|window| {
             let shows = self.buffer_manager.get(window.buffer_index);
             (

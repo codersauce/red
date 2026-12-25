@@ -1,16 +1,10 @@
 //! Runs one of red's commands as a step, and finds out what came of it.
 
-use std::{collections::HashSet, time::Instant};
+use std::collections::HashSet;
 
 use crossterm::event::Event;
 
-use super::{
-    keys::Away,
-    late::{Late, LATE},
-    refused,
-    undo::latest_change,
-    CLOSE, CLOSE_OTHERS,
-};
+use super::{done, keys::Away, refused, undo::latest_change, CLOSE, CLOSE_OTHERS};
 use crate::{
     buffer::BufferId,
     command_palette::{CommandPaletteEntry, Effect},
@@ -29,6 +23,41 @@ use crate::{
 
 pub(super) const FORMAT: &str = "lsp.format";
 const SAVE_AND_QUIT: &str = "file.save_and_quit";
+
+/// What a command left behind, for telling whether it worked.
+pub(super) struct Outcome {
+    /// Where it ran, and the buffer that was there.
+    pub(super) window: WindowId,
+    pub(super) file: BufferId,
+    /// The newest change in that buffer from before.
+    pub(super) text: Option<String>,
+    /// The line of the cursor afterwards.
+    line: usize,
+    /// Something is different, apart from going to its window.
+    acted: bool,
+    /// Something is different at all.
+    changed: bool,
+    /// The next step acts in another place.
+    arrived: bool,
+    /// For a save, the files that have to be on disk afterwards.
+    pub(super) saves: Option<Vec<BufferId>>,
+    /// What red said, and whether that is a problem.
+    message: Option<(bool, String)>,
+}
+
+impl Outcome {
+    fn has_problem(&self) -> bool {
+        self.message.as_ref().is_some_and(|(problem, _)| *problem)
+    }
+}
+
+/// Each text is for the user.
+enum StepResult {
+    Done(String),
+    /// A language server or another program still has to answer.
+    Later,
+    Failed(String),
+}
 
 impl Editor {
     /// What a command can change, for comparing before and after.
@@ -125,13 +154,13 @@ impl Editor {
         if changed {
             self.light_up_changes(&look, command.window, Tone::Ember);
         }
-        let waits = self.guide.late.is_some();
-        self.guide.undo.note_step(opened, changed, waits, earlier);
+        let late = self.guide.late.is_some();
+        self.guide.undo.note_step(opened, changed, late, earlier);
         self.note_guide_windows();
         self.tell_plugins_of_guide(before, runtime).await?;
         // For every command alike, so that none can be forgotten: a step that did not
         // work leaves the next one in a place that the model did not mean.
-        let waits = self.guide.late.is_some() || self.guide.search.is_some();
+        let waits = late || self.guide.search.is_some();
         self.guide.request.so_far.broken |= !fact.done && !fact.already && !waits;
         Ok(fact)
     }
@@ -200,108 +229,79 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
-        let target = match command.window.map(WindowId) {
-            Some(id) if self.window_manager.window(id).is_none() => {
-                return Ok(refused("That window is not open any more"));
-            }
-            target => target,
-        };
-        let before = self.guide_fingerprint();
-        let origin = self.current_focus_target();
-        let foreign = self.current_dialog.is_some() || self.keyboard_shortcuts.is_some();
-
-        if command.id == FOCUS {
-            let id = target.expect("parsing requires a window");
-            let key = self.guide_focus_key(id);
-            self.focus_target(&FocusTarget::Window(id));
-            self.render(buffer)?;
-            self.note_guide_windows();
-            let name = self.guide_window_name(id);
-            let arrived = self.current_focus_target() == Some(FocusTarget::Window(id));
-            self.note_guide_place();
-            return Ok(if !arrived {
-                refused(&format!("The focus cannot go to {name}"))
-            } else if self.guide_fingerprint() == before {
-                Fact {
-                    already: true,
-                    ..refused(&format!("The focus is already on {name}"))
-                }
-            } else {
-                Fact {
-                    done: true,
-                    already: false,
-                    text: format!("Focus on {name}"),
-                    told: None,
-                    key,
-                }
-            });
+        let named = command.window.map(WindowId);
+        if named.is_some_and(|id| self.window_manager.window(id).is_none()) {
+            return Ok(refused("That window is not open any more"));
         }
-
+        if command.id == FOCUS {
+            let window = named.expect("parsing requires a window");
+            return self.focus_for_guide(window, buffer);
+        }
         if command.id == GO_TO {
             return self.guide_go_to(command, buffer, runtime).await;
         }
-
         let Some(entry) = self.guide.catalog.command(&command.id).cloned() else {
             return Ok(refused("That command is not available here"));
         };
-        let focus = reach::focus_after(&command.id, entry.effect);
-        if focus == FocusAfter::Menu
-            && foreign
-            && !matches!(self.guide.keys.away, Some(Away::Menu(_)))
-        {
-            // Another menu would replace it, with what the user typed there.
-            return Ok(refused("Close what is open in the editor first"));
-        }
-        let target = target.or_else(|| {
-            acts_on_text(&command.id, entry.effect)
-                .then(|| self.guide_file_windows(None).first().map(|(id, _)| *id))
-                .flatten()
-        });
-        let was_deferred = std::mem::replace(&mut self.defer_motion_render, true);
-        if reach::takes(&command.id) != Takes::Nothing || command.id == "window.balance" {
-            // Window commands act on a focused pane when there is one.
-            self.panel_manager.focus_editor();
-            if let Some(index) = target.and_then(|id| self.window_manager.window_index(id)) {
-                self.set_active_window(index);
-            }
-        }
-        if focus == FocusAfter::Menu {
-            self.defer_motion_render = was_deferred;
-            return self.open_guide_menu(command, &entry, buffer, runtime).await;
-        }
-        let window = self.window().id;
-        let closing = self.guide_window_name(window);
-        let from = self.guide_spot();
-        let (acted_on, text) = (from.view.id, latest_change(self.current_buffer()));
-        let certain = self.guide.places.is_certain(window);
-        let action = if entry.effect == Some(Effect::Edits) && !command.whole && !certain {
-            self.defer_motion_render = was_deferred;
-            return Ok(refused(&format!(
-                "{}: not done, because the cursor or the text changed in the meantime",
-                entry.title
-            )));
-        } else if command.whole {
-            let Some(lines) = self.defined_lines() else {
-                self.defer_motion_render = was_deferred;
-                return Ok(refused("Go to a function or type first"));
-            };
-            let sized = Command {
-                cells: Some(lines),
-                ..command.clone()
-            };
-            sized.action(&entry)
+        if reach::focus_after(&command.id, entry.effect) == FocusAfter::Menu {
+            self.open_guide_menu(command, &entry, buffer, runtime).await
         } else {
-            match command.action(&entry) {
-                // "Comment these lines" means the selected ones.
-                Action::ToggleCommentLines(_) if command.cells.is_none() && self.is_visual() => {
-                    Action::ToggleCommentSelection
-                }
-                action => action,
+            self.act_for_guide(command, &entry, buffer, runtime).await
+        }
+    }
+
+    fn focus_for_guide(
+        &mut self,
+        window: WindowId,
+        buffer: &mut RenderBuffer,
+    ) -> anyhow::Result<Fact> {
+        let before = self.guide_fingerprint();
+        let key = self.guide_focus_key(window);
+        self.focus_target(&FocusTarget::Window(window));
+        self.render(buffer)?;
+        self.note_guide_windows();
+        let name = self.guide_window_name(window);
+        let arrived = self.current_focus_target() == Some(FocusTarget::Window(window));
+        self.note_guide_place();
+        Ok(if !arrived {
+            refused(format!("The focus cannot go to {name}"))
+        } else if self.guide_fingerprint() == before {
+            Fact {
+                already: true,
+                ..refused(format!("The focus is already on {name}"))
             }
+        } else {
+            Fact {
+                key,
+                ..done(format!("Focus on {name}"))
+            }
+        })
+    }
+
+    /// Runs a command in its window, as its key would, and compares before and after.
+    async fn act_for_guide(
+        &mut self,
+        command: &Command,
+        entry: &CommandPaletteEntry,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<Fact> {
+        let before = self.guide_fingerprint();
+        let origin = self.current_focus_target();
+        self.go_to_window_of(command, entry.effect);
+        let window = self.window().id;
+        let action = match self.action_for_guide(command, entry, window) {
+            Ok(action) => action,
+            Err(why) => return Ok(refused(why)),
         };
+        let title = self.title_of_step(command, entry, window);
+        let from = self.guide_spot();
+        let (file, text) = (from.view.id, latest_change(self.current_buffer()));
         // Going to the window that it acts on is not yet what the user asked for.
         let untouched = self.guide_fingerprint();
         let place = self.guide_place();
+
+        let was_deferred = std::mem::replace(&mut self.defer_motion_render, true);
         let earlier_message = self.last_error.take();
         let result = match command.side.filter(|_| command.id == NEW_TERMINAL) {
             Some(side) => {
@@ -318,17 +318,18 @@ impl Editor {
         }
         let acted = self.guide_fingerprint() != untouched;
         let arrived = self.guide_place() != place;
-        let focuses = entry.effect == Some(Effect::Focuses);
-        let leads = focuses || entry.effect == Some(Effect::Moves);
         let line = self.buffer_line() + 1;
         match entry.effect {
             Some(Effect::Toggles) => self.note_guide_toggle(window, &action),
             Some(Effect::Moves | Effect::Edits) => self.note_guide_jump(window, from),
             _ => {}
         }
-        let back = focus == FocusAfter::Kept || (focuses && !arrived);
-        if let (true, Some(origin)) = (back, &origin) {
-            self.focus_target(origin);
+
+        let focuses = entry.effect == Some(Effect::Focuses);
+        let leads = focuses || entry.effect == Some(Effect::Moves);
+        let stays = reach::focus_after(&command.id, entry.effect) == FocusAfter::Kept;
+        if let Some(origin) = origin.filter(|_| stays || (focuses && !arrived)) {
+            self.focus_target(&origin);
         }
         if focuses && ![NEW_TERMINAL, "terminal.toggle"].contains(&command.id.as_str()) {
             self.note_guide_place();
@@ -344,123 +345,212 @@ impl Editor {
             self.expect_guide_menu();
         }
 
-        let changed = self.guide_fingerprint() != before;
-        let saves = match command.id.as_str() {
-            "file.save" | SAVE_AND_QUIT => Some(vec![acted_on]),
-            "file.save_all" => Some(
-                self.buffer_manager
-                    .iter()
-                    .filter(|file| !file.terminal)
-                    .map(|file| file.id())
-                    .collect(),
-            ),
-            _ => None,
+        let outcome = Outcome {
+            window,
+            file,
+            text,
+            line,
+            acted,
+            arrived,
+            changed: self.guide_fingerprint() != before,
+            saves: self.files_saved_by(&command.id, file),
+            message,
         };
-        let problem = message.as_ref().is_some_and(|(problem, _)| *problem);
-        let save_waits = saves
-            .as_ref()
-            .is_some_and(|files| !problem && self.save_is_pending(files));
-        let mut key = entry.shortcuts.first().cloned().or_else(|| {
-            let colon = entry.colon.as_ref()?;
-            Some(format!(":{}", colon.trim_start_matches(':')))
-        });
-        let mut title = entry.title.clone();
-        if command.id == CLOSE {
-            title = format!("{title}: {closing}");
-        }
-        if let Some(side) = command.side {
-            let (place, mover) = match side {
-                Direction::Right => ("on the right", Some("window.move_to_right")),
-                Direction::Left => ("on the left", Some("window.move_to_left")),
-                Direction::Up => ("above", Some("window.move_to_top")),
-                Direction::Down => ("below", None),
-            };
-            title = format!("{title} {place}");
-            // With more windows the second key would move it along the whole edge.
-            let mover = mover.and_then(|id| self.guide.catalog.way(id));
-            key = match (key, mover) {
-                (Some(_), Some(_)) if self.window_manager.windows().len() != 2 => None,
-                (Some(open), Some(mover)) => Some(format!("{open}, {mover}")),
-                (key, _) => key,
-            };
-        }
-        let title = &title;
-        let formatted = command.id == FORMAT
-            && message
-                .as_ref()
-                .is_some_and(|(_, text)| text.starts_with(ALREADY_FORMATTED));
-        let said = |fallback: &str| {
-            let why = message.as_ref().map_or(fallback, |(_, text)| text);
-            format!("{title}: {why}")
-        };
-        let (done, text_shown) = match entry.effect {
-            Some(Effect::Moves | Effect::Edits) if acted => {
-                let name = self.guide_window_name(window);
-                (true, format!("{title}, line {line} of {name}"))
-            }
-            Some(Effect::Edits) if formatted => (true, said("")),
-            Some(Effect::Moves | Effect::Edits)
-                if message.is_none()
-                    && command.id.starts_with("lsp.")
-                    && (command.id != FORMAT || self.is_formatting(acted_on)) =>
-            {
-                (false, title.clone())
-            }
-            Some(Effect::Toggles) => (true, title.clone()),
-            Some(Effect::Focuses) if arrived => (true, title.clone()),
-            Some(Effect::Looks) if changed || command.id.starts_with("debug.") => {
-                (true, title.clone())
-            }
-            // These leave no other trace than the message.
-            Some(Effect::Looks) if message.as_ref().is_some_and(|(problem, _)| !problem) => {
-                (true, said(""))
-            }
-            Some(
-                Effect::Looks | Effect::Focuses | Effect::Moves | Effect::Edits | Effect::Opens,
-            ) => (false, said("nothing to change")),
-            Some(Effect::Lasts | Effect::Discards) | None => {
-                let unsaved = saves.as_ref().is_some_and(|files| self.has_unsaved(files));
-                let stays = matches!(action, Action::Quit(_)) || command.id == SAVE_AND_QUIT;
-                let failed = unsaved || (stays && !self.guide.quit) || problem;
-                match (&message, failed) {
-                    // Formatting before a save can take a moment.
-                    _ if save_waits => (false, title.clone()),
-                    (_, false) if acts_on_text(&command.id, entry.effect) => {
-                        (true, format!("{title}: {}", self.guide_window_name(window)))
-                    }
-                    (None, false) => (true, title.clone()),
-                    _ => (!failed, said("it did not work")),
-                }
-            }
+        let key = self.key_of_step(command, entry);
+        let result = self.what_came_of(command, entry, &action, &title, &outcome);
+        // A link can open in a split while the focus stays where it is.
+        self.guide.request.so_far.broken |=
+            matches!(result, StepResult::Done(_)) && leads && !arrived;
+        let problem = outcome.has_problem();
+        let (done, text) = match result {
+            StepResult::Done(text) => (true, text),
+            StepResult::Failed(text) => (false, text),
+            StepResult::Later => (false, title.clone()),
         };
         // The message can have paths and terminal titles in it. Those stay here.
-        let told = message
+        let told = outcome
+            .message
             .as_ref()
-            .filter(|(_, why)| text_shown.ends_with(why.as_str()))
+            .filter(|(_, why)| text.ends_with(why.as_str()))
             .map(|_| title.clone());
-        if !done && text_shown == *title {
-            self.guide.late = Some(Late {
-                until: Instant::now() + LATE,
-                before: self.late_print(window, acted_on),
-                window,
-                buffer: acted_on,
-                text,
-                fact: self.guide.layer.exchange.facts.len(),
-                place: matches!(entry.effect, Some(Effect::Moves | Effect::Edits)),
-                saves,
-                formats: (command.id == FORMAT).then(|| self.last_error.clone()),
-                look: self.guide_look(),
-            });
+        if !done && text == title {
+            self.wait_for_result(command, entry.effect, outcome);
         }
-        // A link can open in a split while the focus stays where it is.
-        self.guide.request.so_far.broken |= done && leads && !arrived;
         Ok(Fact {
             done,
             already: entry.effect == Some(Effect::Looks) && !problem,
-            text: text_shown,
+            text,
             told,
             key,
         })
+    }
+
+    /// Window commands act on the active window, so the one that is meant becomes that.
+    /// Without a named one, what acts on text goes to a file.
+    fn go_to_window_of(&mut self, command: &Command, effect: Option<Effect>) {
+        if reach::takes(&command.id) == Takes::Nothing && command.id != "window.balance" {
+            return;
+        }
+        let target = command.window.map(WindowId).or_else(|| {
+            let files = self.guide_file_windows(None);
+            let file = files.first().filter(|_| acts_on_text(&command.id, effect));
+            file.map(|(id, _)| *id)
+        });
+        let was_deferred = std::mem::replace(&mut self.defer_motion_render, true);
+        // They act on a focused pane when there is one.
+        self.panel_manager.focus_editor();
+        if let Some(index) = target.and_then(|id| self.window_manager.window_index(id)) {
+            self.set_active_window(index);
+        }
+        self.defer_motion_render = was_deferred;
+    }
+
+    /// What red has to run for a step, or why it must not run here.
+    fn action_for_guide(
+        &self,
+        command: &Command,
+        entry: &CommandPaletteEntry,
+        window: WindowId,
+    ) -> Result<Action, String> {
+        if command.whole {
+            let lines = self.defined_lines();
+            let sized = Command {
+                cells: Some(lines.ok_or("Go to a function or type first")?),
+                ..command.clone()
+            };
+            return Ok(sized.action(entry));
+        }
+        if entry.effect == Some(Effect::Edits) && !self.guide.places.is_certain(window) {
+            return Err(format!(
+                "{}: not done, because the cursor or the text changed in the meantime",
+                entry.title
+            ));
+        }
+        Ok(match command.action(entry) {
+            // "Comment these lines" means the selected ones.
+            Action::ToggleCommentLines(_) if command.cells.is_none() && self.is_visual() => {
+                Action::ToggleCommentSelection
+            }
+            action => action,
+        })
+    }
+
+    /// What the user reads that it did.
+    fn title_of_step(
+        &self,
+        command: &Command,
+        entry: &CommandPaletteEntry,
+        window: WindowId,
+    ) -> String {
+        let title = &entry.title;
+        if command.id == CLOSE {
+            return format!("{title}: {}", self.guide_window_name(window));
+        }
+        match command.side {
+            Some(Direction::Right) => format!("{title} on the right"),
+            Some(Direction::Left) => format!("{title} on the left"),
+            Some(Direction::Up) => format!("{title} above"),
+            Some(Direction::Down) => format!("{title} below"),
+            None => title.clone(),
+        }
+    }
+
+    /// The keys that would have done the same, after the step.
+    fn key_of_step(&self, command: &Command, entry: &CommandPaletteEntry) -> Option<String> {
+        let key = entry.shortcuts.first().cloned().or_else(|| {
+            let colon = entry.colon.as_ref()?;
+            Some(format!(":{}", colon.trim_start_matches(':')))
+        })?;
+        let mover = match command.side {
+            Some(Direction::Right) => "window.move_to_right",
+            Some(Direction::Left) => "window.move_to_left",
+            Some(Direction::Up) => "window.move_to_top",
+            Some(Direction::Down) | None => return Some(key),
+        };
+        let Some(mover) = self.guide.catalog.way(mover) else {
+            return Some(key);
+        };
+        // With more windows the second key would move it along the whole edge.
+        (self.window_manager.windows().len() == 2).then(|| format!("{key}, {mover}"))
+    }
+
+    /// The files that have to be on disk after a command.
+    fn files_saved_by(&self, id: &str, file: BufferId) -> Option<Vec<BufferId>> {
+        match id {
+            "file.save" | SAVE_AND_QUIT => Some(vec![file]),
+            "file.save_all" => {
+                let files = self.buffer_manager.iter().filter(|file| !file.terminal);
+                Some(files.map(|file| file.id()).collect())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a step did what it says, judged by what it left behind.
+    fn what_came_of(
+        &self,
+        command: &Command,
+        entry: &CommandPaletteEntry,
+        action: &Action,
+        title: &str,
+        outcome: &Outcome,
+    ) -> StepResult {
+        use StepResult::{Done, Failed, Later};
+        let id = command.id.as_str();
+        let message = outcome.message.as_ref();
+        let problem = outcome.has_problem();
+        let said = |fallback: &str| {
+            let why = message.map_or(fallback, |(_, text)| text);
+            format!("{title}: {why}")
+        };
+        match entry.effect {
+            Some(Effect::Moves | Effect::Edits) if outcome.acted => {
+                let name = self.guide_window_name(outcome.window);
+                Done(format!("{title}, line {} of {name}", outcome.line))
+            }
+            Some(Effect::Edits)
+                if id == FORMAT
+                    && message.is_some_and(|(_, text)| text.starts_with(ALREADY_FORMATTED)) =>
+            {
+                Done(said(""))
+            }
+            Some(Effect::Moves | Effect::Edits)
+                if message.is_none()
+                    && id.starts_with("lsp.")
+                    && (id != FORMAT || self.is_formatting(outcome.file)) =>
+            {
+                Later
+            }
+            Some(Effect::Toggles) => Done(title.into()),
+            Some(Effect::Focuses) if outcome.arrived => Done(title.into()),
+            Some(Effect::Looks) if outcome.changed || id.starts_with("debug.") => {
+                Done(title.into())
+            }
+            // These leave no other trace than the message.
+            Some(Effect::Looks) if message.is_some() && !problem => Done(said("")),
+            Some(
+                Effect::Looks | Effect::Focuses | Effect::Moves | Effect::Edits | Effect::Opens,
+            ) => Failed(said("nothing to change")),
+            Some(Effect::Lasts | Effect::Discards) | None => {
+                let saves = outcome.saves.as_deref().unwrap_or_default();
+                let stays = matches!(action, Action::Quit(_)) || id == SAVE_AND_QUIT;
+                if !problem && self.save_is_pending(saves) {
+                    // Formatting before a save can take a moment.
+                    Later
+                } else if self.has_unsaved(saves) || (stays && !self.guide.quit) || problem {
+                    Failed(said("it did not work"))
+                } else if acts_on_text(id, entry.effect) {
+                    Done(format!(
+                        "{title}: {}",
+                        self.guide_window_name(outcome.window)
+                    ))
+                } else if message.is_some() {
+                    Done(said(""))
+                } else {
+                    Done(title.into())
+                }
+            }
+        }
     }
 
     async fn open_guide_menu(
@@ -470,6 +560,12 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
+        let foreign = self.current_dialog.is_some() || self.keyboard_shortcuts.is_some();
+        if foreign && !matches!(self.guide.keys.away, Some(Away::Menu(_))) {
+            // Another menu would replace it, with what the user typed there.
+            return Ok(refused("Close what is open in the editor first"));
+        }
+        self.go_to_window_of(command, entry.effect);
         let topic = command.topic.clone().unwrap_or_default();
         let mode = self.mode;
         self.keyboard_shortcuts = None;

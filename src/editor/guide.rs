@@ -109,9 +109,16 @@ impl Editor {
     }
 }
 
-fn refused(text: &str) -> Fact {
+fn done(text: impl Into<String>) -> Fact {
     Fact {
-        text: text.to_string(),
+        done: true,
+        ..refused(text)
+    }
+}
+
+fn refused(text: impl Into<String>) -> Fact {
+    Fact {
+        text: text.into(),
         ..Fact::default()
     }
 }
