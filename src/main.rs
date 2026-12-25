@@ -524,10 +524,11 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
         }
         PluginCommand::List => {
             let plugins = manager.list()?;
-            if plugins.is_empty() {
+            let damaged = manager.damaged()?;
+            if plugins.is_empty() && damaged.is_empty() {
                 cli_style::print_line("No external plugins installed.");
             }
-            let rows: Vec<[String; 5]> = plugins
+            let mut rows: Vec<[String; 5]> = plugins
                 .into_iter()
                 .map(|plugin| {
                     let state = if plugin.enabled {
@@ -549,6 +550,11 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
                     ]
                 })
                 .collect();
+            rows.extend(
+                damaged.iter().map(|package| {
+                    [package.name.as_str(), "-", "-", "damaged", "-"].map(Into::into)
+                }),
+            );
             if !rows.is_empty() {
                 cli_style::print_table(
                     ["NAME", "VERSION", "STATE", "STATUS", "MODALITY"],
@@ -561,6 +567,9 @@ async fn run_plugin_command(command: &PluginCommand) -> anyhow::Result<()> {
                         cli_style::style_dim,
                     ],
                 );
+            }
+            for package in damaged {
+                eprintln!("{}: {:#}", package.name, package.error);
             }
         }
         PluginCommand::Update(arguments) if arguments.all => {
@@ -664,7 +673,7 @@ fn style_tier(cell: &str) -> Option<&'static str> {
 fn style_status(cell: &str) -> Option<&'static str> {
     match cell {
         "compatible" | "enabled" => Some(cli_style::GREEN),
-        "incompatible" => Some(cli_style::RED),
+        "incompatible" | "damaged" => Some(cli_style::RED),
         "disabled" => Some(cli_style::DIM),
         _ => None,
     }

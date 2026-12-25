@@ -18979,8 +18979,9 @@ impl Editor {
                 self.replace_range(range, &c.to_string());
                 drop(replace_span);
 
-                // Move cursor by one character position (not display width)
-                self.window_mut().cx += grapheme_len(&c.to_string());
+                // An accent or a skin tone joins the character before it.
+                let cx = self.char_to_grapheme_on_line(range.start.character + 1, line);
+                self.window_mut().cx = cx;
                 let language =
                     self.highlight_language_id_for_buffer_index(self.buffer_manager.active_index());
                 let should_reindent = self.current_line_contents().is_some_and(|contents| {
@@ -22245,7 +22246,13 @@ impl Editor {
                         .unwrap_or_else(|| TextRange::insertion(TextPosition::new(line, char_cx)));
                     self.replace_range(range, text);
                     self.notify_change(runtime).await?;
-                    self.window_mut().cx += grapheme_len(text);
+                    let cx = if text.contains('\n') {
+                        cx + grapheme_len(text)
+                    } else {
+                        let end = range.start.character + text.chars().count();
+                        self.char_to_grapheme_on_line(end, line)
+                    };
+                    self.window_mut().cx = cx;
                     if started_transaction {
                         self.commit_transaction(self.cursor_snapshot());
                     }
@@ -39411,6 +39418,57 @@ end)
                 "{keys:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn typing_an_accent_or_a_skin_tone_keeps_the_cursor_after_the_character() {
+        for typed in ["e\u{301}", "👍🏽", "é"] {
+            let mut harness = RenderedCursorHarness::new("one", (0, 0));
+            for key in format!("i{typed}X").chars() {
+                harness.press_char(key).await;
+            }
+            assert_eq!(
+                harness.editor.current_buffer().contents(),
+                format!("{typed}Xone")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suggestion_in_a_block_replaces_an_accented_letter_as_a_whole() {
+        let mut harness = RenderedCursorHarness::new("one\ntwo", (0, 0));
+        harness
+            .press(KeyCode::Char('v'), KeyModifiers::CONTROL, "selecting")
+            .await;
+        for key in "jIe\u{301}".chars() {
+            harness.press_char(key).await;
+        }
+        let mut item = completion_item("eclair ");
+        item.text_edit = serde_json::from_value(json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 2 },
+            },
+            "newText": "eclair ",
+        }))
+        .unwrap();
+        harness
+            .editor
+            .execute(
+                &Action::ApplyResolvedCompletion {
+                    item: Box::new(item),
+                    commit_character: None,
+                },
+                &mut harness.buffer,
+                &mut harness.runtime,
+            )
+            .await
+            .unwrap();
+        harness.escape().await;
+        assert_eq!(
+            harness.editor.current_buffer().contents(),
+            "eclair one\neclair two"
+        );
     }
 
     #[tokio::test]

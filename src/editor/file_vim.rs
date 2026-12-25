@@ -14,6 +14,7 @@ use crate::editing::RopeText;
 
 use super::{Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, TabStops, TextPosition};
 use std::ops::Range;
+use unicode_segmentation::UnicodeSegmentation as _;
 use vimlet::{
     Binding, ByteOffset, Command, DocumentVersion, DocumentView, EditTarget, EditingState,
     HostOperation, HostOutcome, HostResult, Input, Key, OperationKind, Operator, Session, Shape,
@@ -311,11 +312,13 @@ impl Editor {
             .take(cursor.character)
             .skip(range.start.character)
             .collect();
+        // Backspace removes whole characters, so an accent decides about its letter too.
         let kept = typed
-            .chars()
-            .zip(text.chars())
+            .graphemes(true)
+            .zip(text.graphemes(true))
             .take_while(|(old, new)| old == new)
-            .count();
+            .map(|(same, _)| same.chars().count())
+            .sum::<usize>();
         // Only what was typed since the start exists in every row.
         if start.line != cursor.line || range.start.character + kept < start.character {
             return Ok(false);
