@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Check a release build before it is published.
+
+    check_release.py program PROGRAM    the size of the program
+    check_release.py package DIRECTORY  the same, and the third-party notices beside it
+"""
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+# MAX_BINARY_BYTES in src/update.rs. Raising it there does not help the versions people
+# have installed: their updaters refuse a larger program.
+MAX_PROGRAM_BYTES = 128 * 1024 * 1024
+
+# The terminal engine that the notices below were copied for. After an update of
+# ghostty-vt, compare them with the sources that its GHOSTTY.lock names: `url` holds
+# Ghostty and simdutf, `deps` holds the rest.
+ENGINE = "0.9.0+ghostty-vt.1.0.1"
+ENGINE_NOTICES = [
+    "ghostty-MIT.txt",  # libghostty-vt 1.0.1
+    "highway-BSD-3-Clause.txt",  # 1.2.0
+    "simdutf-MIT.txt",  # 9.0.0
+    "uucode.txt",  # 0.2.0, with the two licenses its own repository keeps apart
+    "wuffs.txt",  # 0.4.0-alpha.10
+    "zig-MIT.txt",  # 0.17.1, the standard library and compiler_rt
+]
+NOTICES = [
+    "fff-MIT.txt",
+    "helix-MPL-2.0.txt",
+    "leaf-MIT.txt",
+    "lua-MIT.txt",
+    "mlua-MIT.txt",
+    "neovim.txt",
+    "tree-sitter-blood-MIT.txt",
+    *ENGINE_NOTICES,
+]
+
+
+def locked_engine(lock: str) -> str:
+    """The version of ghostty-vt-sys in the text of a Cargo.lock."""
+    lines = iter(lock.splitlines())
+    for line in lines:
+        if line == 'name = "ghostty-vt-sys"':
+            return next(lines).split('"')[1]
+    raise ValueError("Cargo.lock has no ghostty-vt-sys")
+
+
+def program_errors(program: Path) -> list[str]:
+    size = program.stat().st_size
+    print(f"{program}: {size / 2**20:.1f} of {MAX_PROGRAM_BYTES / 2**20:.0f} MiB")
+    if size <= MAX_PROGRAM_BYTES:
+        return []
+    return [
+        f"{program} has {size} bytes, and the updaters people have installed accept at "
+        f"most {MAX_PROGRAM_BYTES}. They could not update to this release. Make the "
+        "program smaller."
+    ]
+
+
+def notice_errors(package: Path, licenses: Path = ROOT / "licenses") -> list[str]:
+    errors = []
+    for name in sorted({*NOTICES, *(path.name for path in licenses.glob("*.txt"))}):
+        original, packaged = licenses / name, package / name
+        if not original.is_file() or not original.read_bytes().strip():
+            errors.append(f"licenses/{name} is missing or empty")
+        elif not packaged.is_file():
+            errors.append(f"{name} is missing from the package")
+        elif packaged.read_bytes() != original.read_bytes():
+            errors.append(f"{name} in the package differs from licenses/{name}")
+    return errors
+
+
+def engine_errors(lock: str) -> list[str]:
+    version = locked_engine(lock)
+    if version == ENGINE:
+        return []
+    return [
+        f"ghostty-vt-sys is {version}, but its notices in licenses/ are for {ENGINE}. "
+        "Compare them and update ENGINE in scripts/check_release.py."
+    ]
+
+
+def main() -> int:
+    if len(sys.argv) != 3 or sys.argv[1] not in ("program", "package"):
+        print(__doc__, file=sys.stderr)
+        return 2
+    path = Path(sys.argv[2])
+    if sys.argv[1] == "program":
+        errors = program_errors(path)
+    else:
+        program = path / ("red.exe" if (path / "red.exe").is_file() else "red")
+        lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
+        errors = program_errors(program) + notice_errors(path) + engine_errors(lock)
+    for error in errors:
+        print(f"::error::{error}")
+    return 1 if errors else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

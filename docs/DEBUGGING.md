@@ -31,7 +31,7 @@ Tests that launch a real configured language server are opt-in through `RED_RUN_
 
 ## Husk plugins
 
-Run `red --self-check` to parse themes, resolve bundled assets, seed production-equivalent snapshots, and activate every bundled plugin without entering the terminal. A single invalid plugin is quarantined and reported with its stage; it should not prevent unrelated plugins from activating.
+Run `red --self-check` to parse themes, resolve bundled assets, seed production-equivalent snapshots, and activate every bundled plugin without entering the terminal. It also runs a command in a terminal of its own and prints `terminal: active`, `terminal: failed (reason)` or `terminal: not in this build`. A failed terminal does not fail the self-check, because installers and the updater run it on systems where the rest of Red works. A single invalid plugin is quarantined and reported with its stage; it should not prevent unrelated plugins from activating.
 
 Search the log for `[PLUGIN:HUSK]` and the plugin name. `src/plugin/registry.rs` owns status, dependency ordering, quarantine, command routing, and hot reload. `src/plugin/runtime.rs` owns the Husk VM, host translation, callback instruction budget, snapshots, and staged reload effects. A reload error leaves the previous plugin active, so inspect `PluginStatus` rather than assuming the edited source is live.
 

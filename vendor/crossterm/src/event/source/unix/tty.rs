@@ -1,4 +1,4 @@
-use super::Parser;
+use crate::event::source::parser::Parser;
 use std::os::unix::prelude::AsRawFd;
 use std::{io, os::unix::net::UnixStream, time::Duration};
 
@@ -183,10 +183,8 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
-    fn unread(&mut self, bytes: &[u8]) {
-        // The other reader may have stopped inside a sequence, so an Esc at the end waits
-        // a moment for the rest.
-        self.parser.advance(bytes, true);
+    fn unread(&mut self, bytes: &[u8], more: bool) {
+        self.parser.advance(bytes, more);
     }
 
     #[cfg(feature = "event-stream")]

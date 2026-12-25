@@ -58,6 +58,10 @@ async fn type_keys(editor: &mut Editor, keys: &str) {
                     "Tab" => KeyCode::Tab,
                     "Del" => KeyCode::Delete,
                     "Left" => KeyCode::Left,
+                    "Up" => KeyCode::Up,
+                    "Down" => KeyCode::Down,
+                    "Home" => KeyCode::Home,
+                    "End" => KeyCode::End,
                     "Right" => KeyCode::Right,
                     name => KeyCode::Char(name.chars().next().unwrap()),
                 };
@@ -579,5 +583,46 @@ async fn the_keys_replace_a_selected_snippet_placeholder() {
         editor.move_to_insert_text_position(TextPosition::new(0, 5));
         type_keys(&mut editor, keys).await;
         assert_eq!(outcome(&editor).0, expected, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn arrow_keys_in_a_new_indented_line_treat_the_indentation_like_neovim() {
+    let text = "    foo bar\nbelow\n";
+    for (keys, expected, at) in [
+        ("o<Left><Esc>", "    foo bar|    |below", (1, 2)),
+        ("o<Right><Esc>", "    foo bar||below", (1, 0)),
+        ("o<Left><Right><Esc>", "    foo bar|    |below", (1, 3)),
+        ("o<Home><Esc>", "    foo bar|    |below", (1, 0)),
+        ("o<Up><Esc>", "    foo bar||below", (0, 3)),
+        ("o<Down><Esc>", "    foo bar||below", (2, 3)),
+        ("o<Up>x<Esc>", "    xfoo bar||below", (0, 4)),
+        ("O<Left><Esc>", "    |    foo bar|below", (0, 2)),
+        ("A<CR><Left><Esc>", "    foo bar|    |below", (1, 2)),
+        ("A<CR><Right><Esc>", "    foo bar||below", (1, 0)),
+        ("oab<Right>X<Esc>u", "    foo bar|below", (0, 5)),
+        ("o<Left><Del><Esc>", "    foo bar|   |below", (1, 2)),
+        ("o<Right><C-u>X<Esc>", "    foo bar|X|below", (1, 0)),
+    ] {
+        let mut editor = editor(text, (0, 5));
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor), (expected.to_string(), at), "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn removed_indentation_belongs_to_the_undo_step_of_its_insertion() {
+    let text = "    foo bar\nbelow\n";
+    for keys in [
+        "o<Right><Esc>",
+        "o<Up><Esc>",
+        "o<Down><Esc>",
+        "o<Left><Esc>",
+    ] {
+        let mut editor = editor(text, (0, 5));
+        type_keys(&mut editor, keys).await;
+        assert!(!editor.transaction_active(), "{keys}");
+        type_keys(&mut editor, "u").await;
+        assert_eq!(editor.current_buffer().contents(), text, "{keys}");
     }
 }

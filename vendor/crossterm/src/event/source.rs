@@ -4,6 +4,7 @@ use std::{io, time::Duration};
 use super::sys::Waker;
 use super::InternalEvent;
 
+mod parser;
 #[cfg(unix)]
 pub(crate) mod unix;
 #[cfg(windows)]
@@ -21,9 +22,9 @@ pub(crate) trait EventSource: Sync + Send {
     /// Returns `Ok(None)` if there's no event available and timeout expires.
     fn try_read(&mut self, timeout: Option<Duration>) -> io::Result<Option<InternalEvent>>;
 
-    /// Parses `bytes` before anything else that is read.
-    #[cfg(unix)]
-    fn unread(&mut self, _bytes: &[u8]) {}
+    /// Parses `bytes` before anything else that is read. `more` says that the last read
+    /// may have gone on.
+    fn unread(&mut self, _bytes: &[u8], _more: bool) {}
 
     /// Returns a `Waker` allowing to wake/force the `try_read` method to return `Ok(None)`.
     #[cfg(feature = "event-stream")]

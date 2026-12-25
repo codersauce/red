@@ -114,4 +114,5 @@ pub use lsp::{LspManager, RealLspClient};
 #[doc(hidden)]
 pub use self_check::{
     run as run_self_check, run_with_typecheck as run_self_check_with_typecheck, SelfCheckReport,
+    TerminalStatus,
 };
