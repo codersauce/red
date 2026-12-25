@@ -101,6 +101,8 @@ pub(super) struct TerminalPane {
     /// The conversation the user shares it with.
     pub(super) share: Option<Share>,
     pub(super) job: Option<Job>,
+    /// The agent ran the last command here, and what it left behind can still print.
+    pub(super) agent_ran: bool,
     /// Says how the command ended, in place of its exit code.
     ending: Option<String>,
     pub(super) session: TerminalSession,
@@ -150,6 +152,7 @@ impl TerminalPane {
             handle: String::new(),
             share: None,
             job: None,
+            agent_ran: false,
             ending: None,
             session,
             command,
@@ -399,12 +402,16 @@ impl Editor {
                 self.waiting_key_action = None;
                 self.waiting_command = None;
                 self.clear_keymap_hints();
-                let session = &mut self.terminals.pane_mut(id)?.session;
-                if session.is_read_only() {
+                let pane = self.terminals.pane_mut(id)?;
+                if pane.session.is_read_only() {
                     self.explain_read_only();
                     return Some(Some(KeyAction::Single(Action::Refresh)));
                 }
-                session.paste(text);
+                // Otherwise the shell only puts it into its line.
+                if text.contains(['\r', '\n']) && !pane.session.brackets_pastes() {
+                    pane.note_enter();
+                }
+                pane.session.paste(text);
                 Some(None)
             }
             Event::Key(key) => {
@@ -431,7 +438,14 @@ impl Editor {
                 if self.terminals.pane(id)?.session.is_read_only() {
                     return Some(self.read_only_key(key, &name.unwrap_or_default()));
                 }
-                self.terminals.pane_mut(id)?.session.send_key(key);
+                let pane = self.terminals.pane_mut(id)?;
+                let is_control = key.modifiers == KeyModifiers::CONTROL;
+                if key.code == KeyCode::Enter
+                    || is_control && matches!(key.code, KeyCode::Char('j' | 'm'))
+                {
+                    pane.note_enter();
+                }
+                pane.session.send_key(key);
                 Some(None)
             }
             _ => None,
@@ -1426,10 +1440,7 @@ impl Editor {
                 });
             }
             // The user's clipboard is not the agent's to write.
-            clipboard = pumped
-                .clipboard
-                .filter(|_| pane.agent.is_none())
-                .or(clipboard);
+            clipboard = pumped.clipboard.filter(|_| pane.may_copy()).or(clipboard);
         }
         if let Some(text) = clipboard {
             self.write_system_clipboard(&text);

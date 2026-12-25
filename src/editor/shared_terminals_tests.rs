@@ -5,6 +5,7 @@ use super::{
     },
     *,
 };
+use crate::clipboard::MemoryClipboardProvider;
 
 const WIDTH: usize = 130;
 
@@ -585,4 +586,79 @@ async fn a_program_that_replaced_the_shell_never_gets_the_agents_line() {
     assert!(error.is_ok_and(|error| error.contains("busy")));
     // Closing it would end a program, so Red asks first.
     assert!(s.pane().session.is_busy());
+}
+
+/// Programs copy with OSC 52.
+#[tokio::test]
+async fn the_agents_commands_never_write_the_users_clipboard() {
+    const COPY: &str = r"printf '\033]52;c;YWdlbnQ=\007'";
+    let mut s = Shell::new().await;
+    let clipboard = Arc::new(std::sync::Mutex::new(None));
+    s.h.editor.config.clipboard.enabled = true;
+    s.h.editor.clipboard = Box::new(MemoryClipboardProvider::from(Arc::clone(&clipboard)));
+    let nothing_copied = || clipboard.lock().unwrap().is_none();
+
+    // While the agent has the terminal.
+    s.hand_over();
+    let reply = s.run(&format!("{COPY}; echo sho''wn"));
+    s.reply(reply).await.unwrap();
+    assert!(s.text().contains("\nshown"));
+    assert!(nothing_copied());
+
+    // Taken back while the command waits for an answer: the user's Enter starts nothing
+    // new, whether the agent can still read the terminal or not.
+    for (answer, taken) in [("one", 1), ("two", 2)] {
+        let reply = s.run(&format!(
+            "printf '{answer}? '; read -r x; {COPY}; echo \"got-$x\""
+        ));
+        s.until(|s| s.text().contains(&format!("\n{answer}? ")))
+            .await;
+        for _ in 0..taken {
+            s.take_back().await;
+        }
+        assert_eq!(s.reply(reply).await.is_ok(), taken == 1);
+        s.type_text(&format!("{answer}\n"));
+        s.until(|s| s.text().contains(&format!("\ngot-{answer}")))
+            .await;
+        assert!(nothing_copied(), "{answer}");
+        s.until(|s| s.pane().is_idle()).await;
+        s.hand_over();
+    }
+
+    // After the command ended, from something it left in the background.
+    let folder = tempfile::tempdir().unwrap();
+    let go = folder.path().join("go");
+    let reply = s.run(&format!(
+        "(until [ -e '{}' ]; do sleep 0.05; done; {COPY}; echo la''te) &",
+        go.display()
+    ));
+    s.reply(reply).await.unwrap();
+    s.take_back().await;
+    s.take_back().await;
+    assert!(s.pane().share.is_none() && s.pane().job.is_none());
+    std::fs::write(&go, "").unwrap();
+    s.until(|s| s.text().contains("late\n")).await;
+    assert!(nothing_copied());
+
+    // The user's own command copies as before.
+    s.type_text("printf '\\033]52;c;bWluZQ==\\007'; echo mi''ne\n");
+    s.until(|s| s.text().contains("\nmine")).await;
+    assert_eq!(clipboard.lock().unwrap().as_deref(), Some("mine"));
+}
+
+#[tokio::test]
+async fn a_paste_is_a_command_of_the_users_only_if_it_runs() {
+    let mut s = Shell::new().await;
+    let paste = Event::Paste("true\ntrue\n".to_string());
+    s.pane().agent_ran = true;
+    s.h.editor.terminal_key_event(&paste);
+    assert!(s.pane().may_copy());
+
+    // What a shell prints that takes a paste as text. It runs nothing before Enter.
+    s.pane().agent_ran = true;
+    s.pane().session.feed("\u{1b}[?2004h");
+    s.h.editor.terminal_key_event(&paste);
+    assert!(!s.pane().may_copy());
+    s.type_text("\n");
+    assert!(s.pane().may_copy());
 }

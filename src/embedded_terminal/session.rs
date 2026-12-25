@@ -1034,8 +1034,14 @@ impl TerminalSession {
         }
     }
 
+    /// Whether the program can tell a paste from typing. A shell then runs nothing of it
+    /// before Enter.
+    pub fn brackets_pastes(&self) -> bool {
+        self.mode(Mode::BRACKETED_PASTE)
+    }
+
     pub fn paste(&mut self, text: &str) {
-        let bracketed = self.mode(Mode::BRACKETED_PASTE);
+        let bracketed = self.brackets_pastes();
         let mut text = text.as_bytes().to_vec();
         // Room for the brackets around text that is encoded in place.
         let mut encoded = vec![0; text.len() + 32];

@@ -63,6 +63,8 @@ The end of a command comes from the shell's own marks (OSC 133). Without them Re
 
 Taking the terminal back is one key, does not stop what runs, and leaves reading. A command that is still being typed is dropped. The same key again ends that.
 
+Programs cannot write the user's clipboard (OSC 52) from the agent's windows, nor from a shell that is handed over. After it is taken back that stays so until the user starts a command at the prompt, because something the agent's command left in the background can still print. From then on Red cannot tell the two apart. This prevents accidents. It is no barrier, since a command that runs as the user can reach the clipboard in other ways.
+
 ### Lifetime
 
 Stopping a turn stops the command it waits for, unless the user has control. Other commands keep running between turns, are listed in the statusline message, and hold back quitting. They end with the conversation. When Red quits, programs get half a second to end before they are killed, so a server cannot keep its port. What an agent's command leaves in the background may outlive the command, but not its terminal. The user's own may, as with `nohup` in any terminal. Saved workspaces leave terminals and their windows out.
