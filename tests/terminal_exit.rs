@@ -153,6 +153,38 @@ impl Terminal {
         });
     }
 
+    /// Writes to the terminal until it takes no more. How much it takes depends on the system.
+    fn fill(&self) {
+        use std::os::{fd::AsRawFd as _, unix::fs::OpenOptionsExt as _};
+        let mut name = [0; 256];
+        // SAFETY: the descriptor is open and the length is that of the buffer.
+        let result =
+            unsafe { libc::ttyname_r(self.screen.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+        assert_eq!(result, 0);
+        // SAFETY: ttyname_r has ended the name with a zero.
+        let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+        // The editor's own descriptors must keep waiting, so this needs one of its own.
+        let mut screen = File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(name.to_str().unwrap())
+            .unwrap();
+        // The system may still move what it has taken, which makes room again.
+        let mut full = 0;
+        let start = Instant::now();
+        while full < 5 {
+            assert!(start.elapsed() < PATIENCE, "the terminal doesn't fill up");
+            match screen.write(b" ") {
+                Ok(_) => full = 0,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    full += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
     fn end(&mut self) -> ExitStatus {
         let start = Instant::now();
         loop {
@@ -270,16 +302,14 @@ fn a_signal_ends_the_editor_when_the_terminal_takes_no_output() {
     for (signals, limit) in [(1, 12), (2, 5)] {
         let home = tempfile::tempdir().unwrap();
         let folder = tempfile::tempdir().unwrap();
-        let line = "some text that fills the whole screen with every page\n";
-        std::fs::write(folder.path().join("a.txt"), line.repeat(3000)).unwrap();
+        std::fs::write(folder.path().join("a.txt"), "some text\n".repeat(300)).unwrap();
         let mut terminal = Terminal::start(home.path(), folder.path(), &["a.txt"]);
 
         // The thread that reads the screen stops when it can't store what it has read.
         let output = terminal.output.clone();
         let stopped = output.lock().unwrap();
-        for _ in 0..12 {
-            terminal.keys("\x06");
-        }
+        terminal.fill();
+        terminal.keys("\x06");
         let start = Instant::now();
         for _ in 0..signals {
             assert!(
