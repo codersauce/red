@@ -4,7 +4,11 @@ use std::collections::HashMap;
 
 use ropey::Rope;
 
-use super::places::{line_after_changes, Spot};
+use super::{
+    done,
+    places::{line_after_changes, Spot},
+    refused,
+};
 use crate::{
     buffer::BufferId,
     editor::{
@@ -182,11 +186,7 @@ impl Editor {
         text: Option<String>,
     ) {
         self.note_guide_edit(buffer, text);
-        let shows = self
-            .window_manager
-            .window(window)
-            .and_then(|window| self.buffer_manager.get(window.buffer_index))
-            .map(|buffer| buffer.id());
+        let shows = self.buffer_in(Some(window.0));
         self.note_guide_windows();
         if let Some(checkpoint) = &mut self.guide.undo.checkpoint {
             checkpoint.changed = true;
@@ -363,11 +363,8 @@ impl Editor {
         let fact = restored.unwrap_or_else(|error| {
             log!("guide: undo failed: {error:#}");
             Fact {
-                done: false,
-                already: false,
-                text: format!("Could not take back everything: {error:#}"),
                 told: Some("Undo".into()),
-                key: None,
+                ..refused(format!("Could not take back everything: {error:#}"))
             }
         });
         if fact.done {
@@ -387,11 +384,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         for edit in edits {
-            let Some(index) = self
-                .buffer_manager
-                .iter()
-                .position(|file| file.id() == edit.buffer)
-            else {
+            let Some(index) = self.preview_buffer_index(edit.buffer) else {
                 continue;
             };
             // Undo moves the cursor of its window to the change. That window gets its
@@ -453,15 +446,38 @@ impl Editor {
     ) -> anyhow::Result<Fact> {
         let can_undo = self.guide_can_undo();
         let Some(mut checkpoint) = self.guide.undo.checkpoint.take().filter(|_| can_undo) else {
-            return Ok(Fact {
-                done: false,
-                text: "There is nothing of mine to undo".into(),
-                ..Fact::default()
-            });
+            return Ok(refused("There is nothing of mine to undo"));
         };
         self.close_guide_menu();
         let now = self.guide_layout();
-        for toggled in checkpoint.toggled.iter().rev() {
+        self.switch_back(&checkpoint.toggled, buffer, runtime)
+            .await?;
+        let edited = std::mem::take(&mut checkpoint.edited);
+        self.revert_guide_edits(edited, &checkpoint.jumped, buffer, runtime)
+            .await?;
+        let jumped = std::mem::take(&mut checkpoint.jumped);
+        self.return_from_jumps(jumped, buffer).await?;
+        self.restore_windows(&checkpoint, &now);
+        let kept = self.end_opened(&checkpoint.opened);
+        self.restore_display(&checkpoint, &now);
+        self.layout_cache.borrow_mut().clear();
+        self.force_full_redraw = true;
+        self.render(buffer)?;
+        Ok(done(if kept {
+            "Back as before. The busy terminal keeps running"
+        } else {
+            "Back as before"
+        }))
+    }
+
+    /// Switches display options again, unless the user did that since.
+    async fn switch_back(
+        &mut self,
+        toggled: &[Toggled],
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        for toggled in toggled.iter().rev() {
             if !self.is_as_toggled(toggled) {
                 continue;
             }
@@ -471,30 +487,38 @@ impl Editor {
                     .await?;
             }
         }
-        let edited = std::mem::take(&mut checkpoint.edited);
-        self.revert_guide_edits(edited, &checkpoint.jumped, buffer, runtime)
-            .await?;
-        for jump in std::mem::take(&mut checkpoint.jumped) {
-            if let Some(index) = self.window_manager.window_index(jump.window) {
-                self.panel_manager.focus_editor();
-                self.set_active_window(index);
-                // If the user opened another file there since, leave that alone.
-                if [jump.from.view.id, jump.landed].contains(&self.current_buffer().id()) {
-                    // An ordinary switch first, so that plugins and the language
-                    // server hear about it.
-                    let index = self
-                        .buffer_manager
-                        .iter()
-                        .position(|file| file.id() == jump.from.view.id);
-                    if let Some(index) = index {
-                        if index != self.buffer_manager.active_index() {
-                            self.set_current_buffer(buffer, index).await?;
-                        }
-                    }
-                    self.return_to_guide_spot(jump.from);
+        Ok(())
+    }
+
+    async fn return_from_jumps(
+        &mut self,
+        jumped: Vec<Jumped>,
+        buffer: &mut RenderBuffer,
+    ) -> anyhow::Result<()> {
+        for jump in jumped {
+            let Some(window) = self.window_manager.window_index(jump.window) else {
+                continue;
+            };
+            self.panel_manager.focus_editor();
+            self.set_active_window(window);
+            // If the user opened another file there since, leave that alone.
+            if ![jump.from.view.id, jump.landed].contains(&self.current_buffer().id()) {
+                continue;
+            }
+            // An ordinary switch first, so that plugins and the language server hear
+            // about it.
+            if let Some(index) = self.preview_buffer_index(jump.from.view.id) {
+                if index != self.buffer_manager.active_index() {
+                    self.set_current_buffer(buffer, index).await?;
                 }
             }
+            self.return_to_guide_spot(jump.from);
         }
+        Ok(())
+    }
+
+    /// Brings back windows that were closed, and terminals that another one replaced.
+    fn restore_windows(&mut self, checkpoint: &Checkpoint, now: &Layout) {
         let closed: HashMap<WindowId, usize> = checkpoint
             .shown
             .iter()
@@ -515,14 +539,17 @@ impl Editor {
             self.update_window_layout(|windows| {
                 windows.restore_arrangement(&checkpoint.arrangement, &closed)
             });
-            self.correct_reopened_windows(&checkpoint, &open);
+            self.correct_reopened_windows(checkpoint, &open);
         }
-        // Terminals and empty buffers that the request opened go too, unless something
-        // runs in them.
+    }
+
+    /// Ends the terminals and empty buffers that the request opened, unless something
+    /// runs in them. Returns whether one of them stays.
+    fn end_opened(&mut self, opened: &[BufferId]) -> bool {
         let opened: Vec<BufferId> = self
             .buffer_manager
             .iter()
-            .filter(|buffer| checkpoint.opened.contains(&buffer.id()))
+            .filter(|buffer| opened.contains(&buffer.id()))
             // Neither what the agent took over nor what the user wrote into since.
             .filter(|buffer| {
                 let pane = self.terminals.pane(buffer.id());
@@ -532,11 +559,7 @@ impl Editor {
             .collect();
         let mut kept = false;
         for id in opened {
-            let shown = self.window_manager.windows().iter().any(|window| {
-                self.buffer_manager
-                    .get(window.buffer_index)
-                    .is_some_and(|buffer| buffer.id() == id)
-            });
+            let shown = self.shown_buffers().iter().any(|(_, buffer)| *buffer == id);
             if shown || self.terminal_is_busy(id) {
                 kept = true;
             } else {
@@ -544,7 +567,13 @@ impl Editor {
                 self.drop_hidden_buffer(id);
             }
         }
-        // Of the rest, only what the request changed and the user has not touched since.
+        kept
+    }
+
+    /// Focus, zoom and line numbers, if the request changed them and the user has not
+    /// touched them since.
+    fn restore_display(&mut self, checkpoint: &Checkpoint, now: &Layout) {
+        let (was, left) = (&checkpoint.was, &checkpoint.left);
         let focus = if now.focus == left.focus {
             &was.focus
         } else {
@@ -563,18 +592,6 @@ impl Editor {
         if now.relative_line_numbers == left.relative_line_numbers {
             self.config.relative_line_numbers = was.relative_line_numbers;
         }
-        self.layout_cache.borrow_mut().clear();
-        self.force_full_redraw = true;
-        self.render(buffer)?;
-        Ok(Fact {
-            done: true,
-            text: if kept {
-                "Back as before. The busy terminal keeps running".into()
-            } else {
-                "Back as before".into()
-            },
-            ..Fact::default()
-        })
     }
 }
 
