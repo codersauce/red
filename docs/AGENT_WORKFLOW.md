@@ -33,7 +33,8 @@ or inherited API credentials. Claude Code loads its usual settings,
 tools, hooks, and MCP servers. Configure these in Claude Code. Red passes
 through Claude's tool questions and does not set a permission mode. When
 a project needs trust, Claude opens its own setup screen in the terminal.
-Declining stops the session before Red sends the prompt.
+Declining stops the session before Red sends the prompt. The worktrees of a
+repository share the trust of its main checkout.
 
 Follow shows edits made through Red. Native tools see saved files, and
 their changes are outside Red's undo history. Save pending changes before

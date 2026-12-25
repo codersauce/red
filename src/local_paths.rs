@@ -31,7 +31,7 @@ pub(crate) fn local_path(path: &Path, base: &Path) -> Option<PathBuf> {
 /// `\\?\C:\x` as `C:\x`, and `\\?\UNC\server\share` as `\\server\share`. Windows writes
 /// the real place of a file like the first, and takes other slashes there, too. Both
 /// ways to write a place count as the same.
-fn plain(path: &Path) -> Cow<'_, Path> {
+pub(crate) fn plain(path: &Path) -> Cow<'_, Path> {
     let is_slash = |byte: &u8| matches!(byte, b'/' | b'\\');
     let rest = path.to_str().and_then(|text| match text.as_bytes() {
         [a, b, b'?', c, ..] if [a, b, c].into_iter().all(is_slash) => Some(&text[4..]),
