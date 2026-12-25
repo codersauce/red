@@ -1971,9 +1971,9 @@ fn review(owned: bool) -> bool {
         use std::time::{Duration, Instant};
 
         let directory = tempfile::tempdir().unwrap();
-        let body = "fn item() { let value = 1; value }\n".repeat(4_000);
+        let body = "fn item() { let value = 1; value }\n";
         for index in 0..6 {
-            std::fs::write(directory.path().join(format!("file{index}.rs")), &body).unwrap();
+            std::fs::write(directory.path().join(format!("file{index}.rs")), body).unwrap();
         }
         let config = Config::default();
         let lsp = Box::new(LspManager::new(config.lsp.clone()));
@@ -1996,17 +1996,22 @@ fn review(owned: bool) -> bool {
         let (release, pause) = std::sync::mpsc::channel();
         editor.explore_index_pause = Some(pause);
 
-        let started = Instant::now();
         editor
             .execute_explore_command("index", &mut screen, &mut runtime)
             .await
             .unwrap();
-        let blocked = started.elapsed();
-        assert!(
-            blocked < Duration::from_millis(200),
-            "index command blocked the editor for {blocked:?}"
-        );
         assert_eq!(editor.last_error.as_deref(), Some("Indexing project."));
+        // Now the index starts, and waits until it's released. The editor doesn't.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !editor.service_explore_background() {
+            assert!(Instant::now() < deadline, "index did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            editor.explore_index.is_some(),
+            "the editor waited until the index was done"
+        );
+        assert_eq!(editor.last_error.as_deref(), Some("Indexing project · 0/6"));
         editor
             .execute_explore_command("index", &mut screen, &mut runtime)
             .await
@@ -2026,8 +2031,11 @@ fn review(owned: bool) -> bool {
             .execute(&Action::DeleteBuffer(true), &mut screen, &mut runtime)
             .await
             .unwrap();
+        assert!(
+            !editor.service_explore_background(),
+            "the index went on without a release"
+        );
         release.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
         while editor.explore_index.is_some() {
             assert!(Instant::now() < deadline, "index did not finish");
             editor.service_explore_background();
