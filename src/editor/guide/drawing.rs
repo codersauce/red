@@ -69,50 +69,7 @@ impl Editor {
                 Some((arrow, pointer.since))
             })
             .collect();
-        // Weights per hidden cell: the cursor first, then what an arrow points at,
-        // then an open menu.
-        // Of a menu, only what is written in it: it can be bigger than any free corner.
-        let mut avoid: Vec<(ScreenRect, usize)> = buffer
-            .overlay_rects
-            .iter()
-            .flat_map(|menu| {
-                (menu.y..menu.y + menu.height)
-                    .flat_map(|y| (menu.x..menu.x + menu.width).map(move |x| (x, y)))
-            })
-            .filter(|(x, y)| {
-                buffer
-                    .cells
-                    .get(y * buffer.width + x)
-                    .is_some_and(|cell| !cell.text.trim().is_empty())
-            })
-            .map(|(x, y)| {
-                let cell = ScreenRect {
-                    x,
-                    y,
-                    width: 1,
-                    height: 1,
-                };
-                (cell, 1)
-            })
-            .collect();
-        avoid.extend(
-            arrows
-                .iter()
-                .map(|(arrow, _)| arrow.target)
-                .filter(|target| target.width.min(target.height) <= 1)
-                .map(|target| (target, 20)),
-        );
-        if let Some((x, y)) = self.surface_cursor_position() {
-            avoid.push((
-                ScreenRect {
-                    x: x.saturating_sub(10),
-                    y: y.saturating_sub(1),
-                    width: 20,
-                    height: 3,
-                },
-                50,
-            ));
-        }
+        let avoid = self.better_uncovered(buffer, &arrows);
         self.guide.layer.exchange.can_undo = self.guide_can_undo();
         self.guide.layer.has_keyboard = self.guide.keys.away.is_none();
         let light = &self.guide.motion.light;
@@ -142,6 +99,57 @@ impl Editor {
         }
         self.guide_has_keyboard()
             .then(|| self.guide_cursor_position())
+    }
+
+    /// What the layer should not cover, with a weight per cell: the cursor first, then
+    /// what an arrow points at, then an open menu.
+    fn better_uncovered(
+        &self,
+        buffer: &RenderBuffer,
+        arrows: &[(Arrow, Instant)],
+    ) -> Vec<(ScreenRect, usize)> {
+        // Of a menu, only what is written in it: it can be bigger than any free corner.
+        let written = |(x, y): &(usize, usize)| {
+            let cell = buffer.cells.get(y * buffer.width + x);
+            cell.is_some_and(|cell| !cell.text.trim().is_empty())
+        };
+        let mut avoid: Vec<(ScreenRect, usize)> = buffer
+            .overlay_rects
+            .iter()
+            .flat_map(|menu| {
+                (menu.y..menu.y + menu.height)
+                    .flat_map(|y| (menu.x..menu.x + menu.width).map(move |x| (x, y)))
+            })
+            .filter(written)
+            .map(|(x, y)| {
+                let cell = ScreenRect {
+                    x,
+                    y,
+                    width: 1,
+                    height: 1,
+                };
+                (cell, 1)
+            })
+            .collect();
+        avoid.extend(
+            arrows
+                .iter()
+                .map(|(arrow, _)| arrow.target)
+                .filter(|target| target.width.min(target.height) <= 1)
+                .map(|target| (target, 20)),
+        );
+        if let Some((x, y)) = self.surface_cursor_position() {
+            avoid.push((
+                ScreenRect {
+                    x: x.saturating_sub(10),
+                    y: y.saturating_sub(1),
+                    width: 20,
+                    height: 3,
+                },
+                50,
+            ));
+        }
+        avoid
     }
 
     /// Where a target is in this frame. `None` when it is not on the screen.

@@ -3,6 +3,7 @@
 use crate::{
     buffer::BufferId,
     command_palette,
+    config::Config,
     editor::{terminal_windows::default_shell, Editor, FocusTarget},
     guide::sight::{Catalog, SeenWindow, Sight},
     plugin::Runtime,
@@ -29,16 +30,50 @@ impl Editor {
     /// Everything the assistant learns about the editor. No text from a buffer or a
     /// terminal, and no setting that is not named here.
     pub(super) fn guide_sight(&self) -> Sight {
+        let windows = self.seen_windows();
+        let is_shown = |name: &String| windows.iter().any(|window| window.name == *name);
+        let hidden_terminals: Vec<_> = self
+            .terminals
+            .own_terminals()
+            .map(|pane| pane.name())
+            .filter(|name| !is_shown(name))
+            .collect();
+        let has_shell = self.terminals.own_terminals().any(|pane| pane.is_shell());
+        let span = |start: fn(&SeenWindow) -> usize, end: fn(&SeenWindow) -> usize| {
+            let first = windows.iter().map(start).min().unwrap_or(0);
+            windows.iter().map(end).max().unwrap_or(0) - first
+        };
+        let in_terminal =
+            self.active_live_terminal().is_some() && !self.panel_manager.has_focused_panel();
+        Sight {
+            width: span(|w| w.x, |w| w.x + w.width),
+            height: span(|w| w.y, |w| w.y + w.height),
+            mode: if in_terminal {
+                "Terminal".to_string()
+            } else {
+                format!("{:?}", self.mode)
+            },
+            windows,
+            hidden_terminals,
+            shell: if has_shell {
+                file_name(&default_shell())
+            } else {
+                String::new()
+            },
+            panels: self.seen_panels(),
+            menu: if self.keyboard_shortcuts.is_some() {
+                Some("the list of shortcuts (F1)")
+            } else {
+                self.current_dialog.as_ref().map(|_| "a menu or a dialog")
+            },
+            settings: harmless_settings(&self.config),
+        }
+    }
+
+    fn seen_windows(&self) -> Vec<SeenWindow> {
         let panel_focused = self.panel_manager.has_focused_panel();
         let active = self.window_manager.active_stable_window_id();
-        let file_name = |path: &str| {
-            std::path::Path::new(path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
-        let windows = self
-            .window_manager
+        self.window_manager
             .windows()
             .into_iter()
             .filter_map(|window| {
@@ -67,88 +102,21 @@ impl Editor {
                     wrap: window.wrap,
                 })
             })
-            .collect::<Vec<_>>();
-        let is_shown = |name: &String| windows.iter().any(|window| window.name == *name);
-        let hidden_terminals: Vec<_> = self
-            .terminals
-            .own_terminals()
-            .map(|pane| pane.name())
-            .filter(|name| !is_shown(name))
-            .collect();
-        let has_shell = self.terminals.own_terminals().any(|pane| pane.is_shell());
-        let span = |start: fn(&SeenWindow) -> usize, end: fn(&SeenWindow) -> usize| {
-            let first = windows.iter().map(start).min().unwrap_or(0);
-            windows.iter().map(end).max().unwrap_or(0) - first
-        };
-        let config = &self.config;
-        let on = |value: Option<bool>, default: bool| {
-            if value.unwrap_or(default) {
-                "on"
-            } else {
-                "off"
-            }
-            .to_string()
-        };
+            .collect()
+    }
+
+    /// The side panes: the name, the side and whether it has the focus.
+    fn seen_panels(&self) -> Vec<(String, String, bool)> {
         let focused_panel = self.panel_manager.focused_panel_id();
-        let menu = if self.keyboard_shortcuts.is_some() {
-            Some("the list of shortcuts (F1)")
-        } else {
-            self.current_dialog.as_ref().map(|_| "a menu or a dialog")
-        };
-        Sight {
-            width: span(|w| w.x, |w| w.x + w.width),
-            height: span(|w| w.y, |w| w.y + w.height),
-            mode: if self.active_live_terminal().is_some() && !panel_focused {
-                "Terminal".to_string()
-            } else {
-                format!("{:?}", self.mode)
-            },
-            windows,
-            hidden_terminals,
-            shell: if has_shell {
-                file_name(&default_shell())
-            } else {
-                String::new()
-            },
-            panels: self
-                .panel_manager
-                .panel_placements(usize::from(self.size.0), usize::from(self.size.1))
-                .into_iter()
-                .filter_map(|placement| {
-                    let (side, _) = self.panel_manager.panel_layout(&placement.id)?;
-                    let focused = focused_panel == Some(placement.id.as_str());
-                    Some((placement.id, format!("{side:?}").to_lowercase(), focused))
-                })
-                .collect(),
-            menu,
-            settings: vec![
-                ("theme", file_name(&config.theme)),
-                (
-                    "editing_model",
-                    format!("{:?}", config.editing_model).to_lowercase(),
-                ),
-                ("wrap", on(config.wrap, true)),
-                (
-                    "relative_line_numbers",
-                    on(config.relative_line_numbers, false),
-                ),
-                (
-                    "mouse_scroll_lines",
-                    config.mouse_scroll_lines.unwrap_or(3).to_string(),
-                ),
-                ("scrolloff", config.scrolloff.unwrap_or(0).to_string()),
-                (
-                    "wrap_window_navigation",
-                    on(config.wrap_window_navigation, false),
-                ),
-                ("show_diagnostics", on(Some(config.show_diagnostics), true)),
-                ("terminal.prefix", config.terminal.prefix.clone()),
-                (
-                    "terminal.scrollback_lines",
-                    config.terminal.scrollback_lines.to_string(),
-                ),
-            ],
-        }
+        self.panel_manager
+            .panel_placements(usize::from(self.size.0), usize::from(self.size.1))
+            .into_iter()
+            .filter_map(|placement| {
+                let (side, _) = self.panel_manager.panel_layout(&placement.id)?;
+                let focused = focused_panel == Some(placement.id.as_str());
+                Some((placement.id, format!("{side:?}").to_lowercase(), focused))
+            })
+            .collect()
     }
 
     /// What the model is told of it. Some file names are secret already.
@@ -227,8 +195,7 @@ impl Editor {
     }
 
     pub(super) fn guide_window_name(&self, id: WindowId) -> String {
-        self.guide_sight()
-            .windows
+        self.seen_windows()
             .into_iter()
             .find(|window| window.handle == id.0)
             .map(|window| match window.kind {
@@ -249,4 +216,50 @@ impl Editor {
             })
             .collect()
     }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Settings that cannot hold a secret. The others stay here.
+fn harmless_settings(config: &Config) -> Vec<(&'static str, String)> {
+    let on = |value: Option<bool>, default: bool| {
+        if value.unwrap_or(default) {
+            "on"
+        } else {
+            "off"
+        }
+        .to_string()
+    };
+    vec![
+        ("theme", file_name(&config.theme)),
+        (
+            "editing_model",
+            format!("{:?}", config.editing_model).to_lowercase(),
+        ),
+        ("wrap", on(config.wrap, true)),
+        (
+            "relative_line_numbers",
+            on(config.relative_line_numbers, false),
+        ),
+        (
+            "mouse_scroll_lines",
+            config.mouse_scroll_lines.unwrap_or(3).to_string(),
+        ),
+        ("scrolloff", config.scrolloff.unwrap_or(0).to_string()),
+        (
+            "wrap_window_navigation",
+            on(config.wrap_window_navigation, false),
+        ),
+        ("show_diagnostics", on(Some(config.show_diagnostics), true)),
+        ("terminal.prefix", config.terminal.prefix.clone()),
+        (
+            "terminal.scrollback_lines",
+            config.terminal.scrollback_lines.to_string(),
+        ),
+    ]
 }
