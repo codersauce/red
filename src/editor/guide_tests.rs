@@ -2526,7 +2526,7 @@ async fn a_foreign_change_does_not_hide_behind_an_approved_step() {
     h.editor.pending_lsp_edit_requests.insert(7, pending);
     h.ask("x").await;
     h.answer(&format!(
-        ">do file.save\n>do edit.join w{left} 2\n>do file.force_quit\nBye."
+        ">do file.save\n>do cursor.go_to w{left} | 1\n>do edit.join 2\n>do file.force_quit\nBye."
     ))
     .await;
     h.choose_yes().await;
@@ -2755,4 +2755,158 @@ async fn an_edit_after_a_split_acts_at_the_cursor() {
     assert_eq!(h.text(window), "one\ntwo\nthree four\nfive\n");
     h.short_key('u').await;
     assert_eq!(h.editor.guide_place(), place);
+}
+
+/// The first edit makes the function shorter, so the second one must not go on with its
+/// old length into the code below it.
+#[tokio::test]
+async fn a_second_edit_of_a_definition_takes_the_lines_that_it_has_now() {
+    let code = "fn main() {\n    a();\n}\nfn after() {}\nfn last() {}\n";
+    let joined = "fn main() { a(); }\nfn after() {}\nfn last() {}\n";
+    let twice = format!("{code}mod other {{\n    fn main() {{}}\n}}\n");
+    let joined_twice = twice.replace(code, joined);
+    for (code, steps, wanted, refused) in [
+        // It is looked up again, however often.
+        (
+            code,
+            "edit.join all\n>do edit.comment all",
+            joined.replace("fn main", "// fn main"),
+            false,
+        ),
+        // It is a comment now, so there is no definition any more.
+        (
+            code,
+            "edit.comment all\n>do edit.join all",
+            "// fn main() {\n//     a();\n// }\nfn after() {}\nfn last() {}\n".into(),
+            true,
+        ),
+        // With two of that name, it is not certain which one this is.
+        (
+            &twice,
+            "edit.join all\n>do edit.comment all",
+            joined_twice,
+            true,
+        ),
+    ] {
+        let mut h = Harness::new();
+        h.show("/private/place/code.rs", code).await;
+        let file = h.active();
+        h.ask("x").await;
+        h.answer(&format!(">do cursor.go_to | main\n>do {steps}\nDone."))
+            .await;
+        assert_eq!(h.text(file), wanted, "{steps}");
+        assert_eq!(h.shows("Go to a function or type first"), refused);
+        h.short_key('u').await;
+        assert_eq!(h.text(file), code, "{steps}");
+    }
+}
+
+/// An edit is meant for the place where the step before it left the cursor.
+#[tokio::test]
+async fn an_edit_stops_if_someone_else_changed_its_place() {
+    for (meanwhile, added) in [
+        (None, 0),
+        (Some(Action::InsertString("new\n".into())), 1),
+        (Some(Action::MoveDown), 0),
+    ] {
+        for (steps, asks) in [
+            ("edit.join 2", false),
+            // The change can also come while red asks.
+            ("panel.layout_reset\n>do edit.join 2", true),
+            // A split shows the same uncertain place.
+            ("window.split_vertical\n>do edit.join 2", false),
+        ] {
+            for goes_again in [false, true] {
+                let mut h = Harness::new();
+                h.show("/private/place/a.txt", "one\ntwo\nthree\nfour\nfive\n")
+                    .await;
+                let file = h.active();
+                h.ask("x").await;
+                let turn = h.editor.guide.turn;
+                h.stream(turn, ">do cursor.go_to | 2\n").await;
+                assert_eq!(h.editor.buffer_line(), 1);
+                if let Some(action) = meanwhile.clone().filter(|_| !asks) {
+                    h.run(action).await;
+                }
+                let steps = match goes_again {
+                    true => steps.replace("edit.join", "cursor.go_to | 2\n>do edit.join"),
+                    false => steps.to_string(),
+                };
+                h.answer(&format!(">do {steps}\nDone.")).await;
+                assert_eq!(h.editor.guide.asking.is_some(), asks);
+                if asks {
+                    if let Some(action) = meanwhile.clone() {
+                        h.run(action).await;
+                    }
+                    h.say_yes().await;
+                }
+                let joined = h.text(file).lines().count() == 4 + added;
+                let wanted = meanwhile.is_none() || goes_again;
+                assert_eq!(joined, wanted, "{meanwhile:?} {steps} {:#?}", h.rows());
+                assert_eq!(h.shows("in the meantime"), !wanted, "{:#?}", h.rows());
+            }
+        }
+    }
+}
+
+/// Someone else added lines above since. Going back means the line and not its number.
+#[tokio::test]
+async fn undo_finds_the_line_again_that_the_user_left() {
+    let text = "one\ntwo\nthree\nfour\nfive\nsix\n";
+    let mut h = Harness::new();
+    h.show("/private/place/a.txt", text).await;
+    let file = h.active();
+    h.run(Action::MoveTo(2, 4)).await;
+    h.ask("x").await;
+    h.answer(">do cursor.go_to | 1\nDone.").await;
+    h.run(Action::InsertString("a\nb\n".into())).await;
+    h.short_key('u').await;
+    assert_eq!(h.editor.current_line_contents().unwrap(), "four\n");
+    assert_eq!(h.editor.window().cx, 2);
+    assert!(h.text(file).starts_with("a\nb\n"));
+
+    // The same for a window that was closed in between.
+    h.run(Action::SplitVertical).await;
+    let other = h.active();
+    h.show("/private/place/b.txt", "other\n").await;
+    h.ask("x").await;
+    h.answer(&format!(">do window.close w{file}\nDone.")).await;
+    assert_eq!(h.active(), other);
+    let index = h
+        .editor
+        .buffer_manager
+        .iter()
+        .position(|b| b.name().ends_with("a.txt"));
+    h.editor.buffer_manager[index.unwrap()].insert_str(0, 0, "c\nd\n");
+    h.short_key('u').await;
+    let window = h.editor.window_manager.window(WindowId(file)).unwrap();
+    let back = h.editor.buffer_manager[window.buffer_index].get(window.cursor_line());
+    assert_eq!(back.unwrap(), "four\n", "{:#?}", h.rows());
+}
+
+#[test]
+fn a_line_is_found_again_only_if_that_is_certain() {
+    let old = Rope::from_str("one\n}\ntwo\n}\n\nthree\n");
+    let find = |line, new: &str| line_after_changes(&old, line, &Rope::from_str(new));
+    assert_eq!(find(3, "one\n}\ntwo\n}\n\nthree\n"), Some(3));
+    assert_eq!(find(3, "one\n}\ntwo\n}\n\nmore\nthree\n"), Some(3));
+    assert_eq!(find(2, "new\none\n}\ntwo\n}\n"), Some(3));
+    assert_eq!(find(3, "new\none\n}\ntwo\n}\n"), None);
+    assert_eq!(find(4, "new\none\n\n"), None);
+    assert_eq!(find(2, "new\ntwo\ntwo\n"), None);
+    assert_eq!(find(2, "gone\n"), None);
+    assert_eq!(find(2, ""), None);
+}
+
+/// It could use the number again after an edit that made it wrong.
+#[tokio::test]
+async fn the_model_hears_no_line_numbers() {
+    let (mut h, _) = with_code().await;
+    h.ask("comment out main").await;
+    h.answer(">do cursor.go_to | main\n>do edit.comment all\nDone.")
+        .await;
+    assert!(h.shows("main, line 63 of code.rs"), "{:#?}", h.rows());
+    let told = h.ask("and now?").await;
+    assert!(told.contains("main of code.rs"), "{told}");
+    assert!(!told.contains("line 63"), "{told}");
 }

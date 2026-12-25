@@ -48,6 +48,7 @@ use crate::{
     undo::HistoryDirection,
     window::{Direction, WindowArrangement, WindowId},
 };
+use ropey::Rope;
 
 #[path = "guide_motion.rs"]
 mod motion;
@@ -76,6 +77,18 @@ const SEARCH: Duration = Duration::from_secs(10);
 /// They can open the browser.
 const LINKS: [&str; 2] = ["editor.follow_link", "editor.follow_link_in_split"];
 const SAVE_AND_QUIT: &str = "file.save_and_quit";
+
+/// A definition, for as long as its buffer has this revision.
+struct Definition {
+    file: BufferId,
+    revision: u64,
+    name: String,
+    line: usize,
+    lines: usize,
+}
+
+/// A buffer, its revision, and the line and column of the cursor.
+type TextPlace = (BufferId, u64, usize, usize);
 
 /// Who has the keyboard while the layer is open but does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +143,12 @@ pub(super) struct GuideState {
     off_file: bool,
     /// This request opened a menu. Which file or place comes next is the user's choice.
     chooses: bool,
-    /// Lines of the definition that this request went to last, and where it starts.
-    definition: Option<(BufferId, usize, usize)>,
+    /// The definition that this request went to last.
+    definition: Option<Definition>,
+    /// Where the cursor of each window with a file is, as the last step left it. `None`
+    /// after someone else moved it or changed the text: then nobody knows which lines
+    /// the next edit was meant for, until a step goes to a place again.
+    places: HashMap<WindowId, Option<TextPlace>>,
     late: Option<Late>,
     /// Until when a menu that a command asked for may still appear.
     opening: Option<Instant>,
@@ -219,6 +236,8 @@ struct Checkpoint {
     arrangement: WindowArrangement,
     /// What each window showed. A closed one needs it to come back.
     shown: Vec<(WindowId, BufferId)>,
+    /// The text of each of these windows and the line of its cursor.
+    texts: HashMap<WindowId, (Rope, usize)>,
     /// Terminals and empty buffers that the request opened.
     opened: Vec<BufferId>,
     /// Where the cursor was in windows that the request moved it in.
@@ -270,9 +289,12 @@ struct Jumped {
 /// A place to come back to.
 struct Spot {
     view: ActiveBufferView,
-    /// Helix keeps its selections apart from the cursor. They count for this text only.
+    /// The place counts for this text only.
+    text: Rope,
+    line: usize,
+    /// Helix keeps its selections apart from the cursor.
     #[cfg(feature = "helix")]
-    selected: Option<(ropey::Rope, felix_core::Selections)>,
+    selected: Option<felix_core::Selections>,
 }
 
 // Keys and drawing -------------------------------------------------------------
@@ -970,6 +992,7 @@ impl Editor {
                     self.guide.broken = false;
                     self.guide.off_file = false;
                     self.guide.chooses = false;
+                    self.guide.places = self.text_places();
                     self.settle_lasting();
                     let exchange = &mut self.guide.layer.exchange;
                     exchange.answer.clear();
@@ -1021,6 +1044,7 @@ impl Editor {
         self.guide.outdated = false;
         self.guide.steps = (0, 0);
         self.guide.definition = None;
+        self.guide.places = self.text_places();
         self.guide.layer.exchange = Exchange {
             asked: question.clone(),
             phase: Phase::Waiting,
@@ -1447,6 +1471,16 @@ impl Editor {
         }
         let late = self.guide.late.take().expect("checked above");
         self.guide.dirty = true;
+        // Red refuses the answer of a language server if someone else changed the text in
+        // the meantime, so this is the work of the step.
+        let now = self.text_places();
+        for (window, place) in &mut self.guide.places {
+            let new = now.get(window).copied().flatten();
+            let ours = |id| id == late.buffer || late.saves.iter().flatten().any(|one| *one == id);
+            if place.is_some() && new.is_some_and(|new| *window == late.window || ours(new.0)) {
+                *place = new;
+            }
+        }
         if changed {
             self.note_guide_change(late.window, late.buffer, late.text);
             self.light_up_changes(&late.look, None, Tone::Ember);
@@ -2058,6 +2092,32 @@ fn names_its_window(entry: &CommandPaletteEntry) -> bool {
     ["Window", "Buffer"].contains(&entry.category.as_str()) || acts_on_text(&entry.id, entry.effect)
 }
 
+/// Where a line is after the text changed, if that is certain: everything up to it is as
+/// before, or it is the only line with that text, then and now.
+fn line_after_changes(before: &Rope, line: usize, after: &Rope) -> Option<usize> {
+    if before == after {
+        return Some(line);
+    }
+    let end = before.line_to_char(before.len_lines().min(line + 1));
+    if line + 1 < before.len_lines()
+        && end <= after.len_chars()
+        && before.slice(..end) == after.slice(..end)
+    {
+        return Some(line);
+    }
+    let text = before.get_line(line)?;
+    let only = |rope: &Rope| {
+        let mut same = rope.lines().enumerate().filter(|(_, one)| *one == text);
+        let first = same.next().map(|(at, _)| at);
+        first.filter(|_| same.next().is_none())
+    };
+    if text.chars().all(char::is_whitespace) {
+        return None;
+    }
+    only(before)?;
+    only(after)
+}
+
 /// The newest change in a buffer's undo history. `None` is the text as it was opened.
 fn latest_change(buffer: &crate::buffer::Buffer) -> Option<String> {
     let latest = buffer.undo_history.latest_transaction()?;
@@ -2148,12 +2208,93 @@ impl Editor {
             .collect()
     }
 
+    fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
+        let files = self.guide_file_windows(None).into_iter();
+        files
+            .filter_map(|(id, index)| {
+                let window = self.window_manager.window(id)?;
+                let file = &self.buffer_manager[index];
+                let place = (file.id(), file.revision(), window.cursor_line(), window.cx);
+                Some((id, Some(place)))
+            })
+            .collect()
+    }
+
+    /// Before a step: whatever is not as the last one left it was someone else's doing.
+    fn check_places(&mut self) {
+        let mut now = self.text_places();
+        for (window, place) in &mut now {
+            if self.guide.places.get(window) != Some(place) {
+                *place = None;
+            }
+        }
+        self.guide.places = now;
+    }
+
+    /// After a step: what changed is its work, but it does not make a place certain again
+    /// unless it went to one.
+    fn note_places(&mut self, went_to_one: bool) {
+        let active = self.window_manager.active_stable_window_id();
+        let now = self.text_places();
+        let before = std::mem::replace(&mut self.guide.places, now);
+        let shown = self.shown_buffers();
+        for (window, place) in &mut self.guide.places {
+            let file = place.map(|place| place.0);
+            // A new window shows the place of the one that it was split from.
+            let lost = match before.get(window) {
+                Some(known) => known.is_none(),
+                None => shown.iter().any(|(other, buffer)| {
+                    Some(*buffer) == file && before.get(other).is_some_and(Option::is_none)
+                }),
+            };
+            if lost && !(went_to_one && Some(*window) == active) {
+                *place = None;
+            }
+        }
+    }
+
+    /// How many lines the definition has that the cursor is on, if that is certain.
+    fn defined_lines(&self) -> Option<u16> {
+        let known = self.guide.definition.as_ref()?;
+        let file = self.current_buffer();
+        if file.id() != known.file {
+            return None;
+        }
+        let (line, lines) = if file.revision() == known.revision {
+            (known.line, known.lines)
+        } else {
+            // An edit can make it longer or shorter, or take it away.
+            let index = self.buffer_manager.active_index();
+            let mut found = self.definitions_in_buffer(index, &known.name);
+            found.retain(|one| one.exact);
+            let [one] = found.as_slice() else {
+                return None;
+            };
+            (one.line, one.lines)
+        };
+        u16::try_from(lines)
+            .ok()
+            .filter(|_| line == self.buffer_line())
+    }
+
+    fn remember_definition(&mut self, found: &crate::explore::NamedDefinition) {
+        let file = self.current_buffer();
+        self.guide.definition = Some(Definition {
+            file: file.id(),
+            revision: file.revision(),
+            name: found.name.clone(),
+            line: found.line,
+            lines: found.lines,
+        });
+    }
+
     async fn run_guide_command(
         &mut self,
         command: &Command,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
+        self.check_places();
         let turn = self.guide.turn;
         // Something that changed nothing must not replace what `u` takes back.
         let earlier = self
@@ -2179,6 +2320,7 @@ impl Editor {
         let result = Box::pin(self.try_guide_command(command, buffer, runtime)).await;
         self.defer_motion_render = was_deferred;
         let fact = result.unwrap_or_else(|error| self.guide_command_failed(command, &error));
+        self.note_places(command.id == GO_TO && fact.done);
         let opened = self.buffers_opened_since(&known);
         for (id, text) in texts {
             self.note_guide_edit(id, text);
@@ -2410,14 +2552,15 @@ impl Editor {
         let closing = self.guide_window_name(window);
         let from = self.guide_spot();
         let (acted_on, text) = (from.view.id, latest_change(self.current_buffer()));
-        let action = if command.whole {
-            let here = (from.view.id, self.buffer_line());
-            let lines = self
-                .guide
-                .definition
-                .filter(|(file, line, _)| (*file, *line) == here)
-                .and_then(|(_, _, lines)| u16::try_from(lines).ok());
-            let Some(lines) = lines else {
+        let certain = self.guide.places.get(&window).is_some_and(Option::is_some);
+        let action = if entry.effect == Some(Effect::Edits) && !command.whole && !certain {
+            self.defer_motion_render = was_deferred;
+            return Ok(refused(&format!(
+                "{}: not done, because the cursor or the text changed in the meantime",
+                entry.title
+            )));
+        } else if command.whole {
+            let Some(lines) = self.defined_lines() else {
                 self.defer_motion_render = was_deferred;
                 return Ok(refused("Go to a function or type first"));
             };
@@ -2667,8 +2810,7 @@ impl Editor {
                     Some(one) if one.exact => {
                         self.guide_land(window, None, one.line + 1, one.column, buffer, runtime)
                             .await?;
-                        self.guide.definition =
-                            Some((self.current_buffer().id(), one.line, one.lines));
+                        self.remember_definition(one);
                         return Ok(self.guide_landed(&one.name, found.len()));
                     }
                     _ => similar.extend(found.into_iter().map(|one| (window, one.name))),
@@ -2775,7 +2917,7 @@ impl Editor {
         let line = found.line + 1;
         self.guide_land(first, None, line, found.column, buffer, runtime)
             .await?;
-        self.guide.definition = Some((self.current_buffer().id(), found.line, found.lines));
+        self.remember_definition(&found);
         for other in paths.iter().skip(1).take(3) {
             let other = local(other);
             self.offer_guide_place(
@@ -2868,20 +3010,32 @@ impl Editor {
     fn guide_spot(&self) -> Spot {
         Spot {
             view: self.active_buffer_view(),
+            text: self.current_buffer().contents_snapshot(),
+            line: self.buffer_line(),
             #[cfg(feature = "helix")]
-            selected: self
-                .felix_active_selection()
-                .map(|selected| (self.current_buffer().contents_snapshot(), selected.clone())),
+            selected: self.felix_active_selection().cloned(),
         }
     }
 
     fn return_to_guide_spot(&mut self, spot: Spot) {
+        let text = self.current_buffer().contents_snapshot();
+        if self.current_buffer().id() != spot.view.id {
+            return;
+        }
+        // Without a certain place, the cursor stays where it is.
+        let Some(line) = line_after_changes(&spot.text, spot.line, &text) else {
+            return;
+        };
         self.restore_active_view(spot.view);
+        if line != spot.line {
+            let window = self.window_mut();
+            window.vtop = line.saturating_sub(window.cy);
+            window.cy = line - window.vtop;
+            self.check_bounds();
+        }
         #[cfg(feature = "helix")]
-        if let Some((text, selected)) = spot.selected {
-            if self.current_buffer().contents_snapshot() == text {
-                self.set_felix_active_selection(selected);
-            }
+        if let Some(selected) = spot.selected.filter(|_| text == spot.text) {
+            self.set_felix_active_selection(selected);
         }
     }
 
@@ -3042,6 +3196,7 @@ impl Editor {
             turn: self.guide.turn,
             arrangement: self.window_manager.arrangement(),
             shown: self.shown_buffers(),
+            texts: self.shown_texts(),
             opened: Vec::new(),
             jumped: Vec::new(),
             toggled: Vec::new(),
@@ -3050,6 +3205,44 @@ impl Editor {
             was: self.guide_layout(),
             left: self.guide_layout(),
         });
+    }
+
+    fn shown_texts(&self) -> HashMap<WindowId, (Rope, usize)> {
+        let files = self.guide_file_windows(None).into_iter();
+        files
+            .filter_map(|(id, index)| {
+                let line = self.window_manager.window(id)?.cursor_line();
+                let text = self.buffer_manager[index].contents_snapshot();
+                Some((id, (text, line)))
+            })
+            .collect()
+    }
+
+    /// Windows that came back show the place from before. The text can have changed
+    /// while they were closed.
+    fn correct_reopened_windows(&mut self, checkpoint: &Checkpoint, open: &[WindowId]) {
+        for (id, index) in self.guide_file_windows(None) {
+            let Some((before, line)) = checkpoint.texts.get(&id).filter(|_| !open.contains(&id))
+            else {
+                continue;
+            };
+            let file = &self.buffer_manager[index];
+            let line = line_after_changes(before, *line, &file.contents_snapshot());
+            let (pos, top) = (file.pos, file.vtop);
+            let at = self.window_manager.window_index(id);
+            let mut windows = self.window_manager.windows_mut();
+            let Some(window) = at.and_then(|at| windows.get_mut(at)) else {
+                continue;
+            };
+            if let Some(line) = line {
+                window.vtop = line.saturating_sub(window.cy);
+                window.cy = line - window.vtop;
+            } else {
+                // As for any file that a window shows again.
+                let vx = window.vx;
+                window.show_buffer(index, pos, top, vx);
+            }
+        }
     }
 
     fn shown_buffers(&self) -> Vec<(WindowId, BufferId)> {
@@ -3288,7 +3481,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
         let can_undo = self.guide_can_undo();
-        let Some(checkpoint) = self.guide.checkpoint.take().filter(|_| can_undo) else {
+        let Some(mut checkpoint) = self.guide.checkpoint.take().filter(|_| can_undo) else {
             return Ok(Fact {
                 done: false,
                 text: "There is nothing of mine to undo".into(),
@@ -3307,9 +3500,10 @@ impl Editor {
                     .await?;
             }
         }
-        self.revert_guide_edits(checkpoint.edited, &checkpoint.jumped, buffer, runtime)
+        let edited = std::mem::take(&mut checkpoint.edited);
+        self.revert_guide_edits(edited, &checkpoint.jumped, buffer, runtime)
             .await?;
-        for jump in checkpoint.jumped {
+        for jump in std::mem::take(&mut checkpoint.jumped) {
             if let Some(index) = self.window_manager.window_index(jump.window) {
                 self.panel_manager.focus_editor();
                 self.set_active_window(index);
@@ -3346,9 +3540,11 @@ impl Editor {
             }
         }
         if was.splits != left.splits {
+            let open: Vec<_> = self.shown_buffers().into_iter().map(|one| one.0).collect();
             self.update_window_layout(|windows| {
                 windows.restore_arrangement(&checkpoint.arrangement, &closed)
             });
+            self.correct_reopened_windows(&checkpoint, &open);
         }
         // Terminals and empty buffers that the request opened go too, unless something
         // runs in them.

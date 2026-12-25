@@ -74,8 +74,16 @@ pub(crate) struct Fact {
 impl Fact {
     pub fn for_model(&self) -> String {
         let text = self.told.as_ref().unwrap_or(&self.text);
+        // The next edit makes a line number wrong, and the model could use it again.
+        let text = match text.split_once(", line ") {
+            Some((what, line)) => {
+                let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+                format!("{what}{rest}")
+            }
+            None => text.clone(),
+        };
         match self.done {
-            true => text.clone(),
+            true => text,
             false => format!("{text} (this did not happen)"),
         }
     }

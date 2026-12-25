@@ -29,6 +29,8 @@ An answer has at most 20 steps and opens at most three terminals.
 
 Any step that did not work holds back the changes after it, whatever its command. Otherwise "comment out `parse`" would edit whatever is under the cursor when `parse` was not found, and a move to a window that does not exist would edit the wrong file. Only a step that found everything as asked, such as wrapping that is on already, lets the next one go on. A command that moves the focus or the cursor declares that as its `Effect`, and counts as done only if the place changed. An edit after the focus went to a pane without a file has to name its window. When a question holds several steps, each acts where the one before it went. A command that returns an error is a failed step too, never an error of the main loop.
 
+A place in the text counts only for the text that it was found in. If the length of a definition may have changed, Red looks the name up again. If someone else moved the cursor or changed the text between two steps or while a question was open, edits there stop until a step goes to a place again. `u` returns to the line that the user left, wherever it is now, and leaves the cursor alone if that is not certain. The model hears no line numbers from Red, because the next edit makes them wrong.
+
 When a step opens a menu, edits after it are withheld too, because the file or the place is the user's choice. The same goes for a menu of places that has nothing to choose. After a step that only shows a message, the next one runs. A formatter that finds nothing to change has done its work.
 
 While the user works in the editor, the remaining steps wait until they are back in the layer. Searches through the project run in the background and end after ten seconds.
