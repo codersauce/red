@@ -266,13 +266,32 @@ impl Editor {
             }
         }
         if *transaction == Transaction::BreakInsert {
-            self.commit_transaction(self.cursor_snapshot());
+            let from = self.cursor_text_position();
+            let mut end_of_edit = self.cursor_snapshot();
             if let Some(action) = native {
                 self.execute(action, buffer, runtime).await?;
             } else if let Some(pos) = self.current_buffer().byte_idx_to_position(cursor.0) {
                 self.move_to_insert_text_position(pos);
                 self.finish_cursor_motion(buffer, false)?;
             }
+            let to = self.cursor_text_position();
+            if to == from {
+                // The key had nowhere to go, so the insertion goes on.
+                return Ok(HostOutcome::Applied {
+                    edits: vec![],
+                    changed: false,
+                });
+            }
+            if to.line == from.line {
+                // Moving inside a new line's indentation keeps it.
+                self.generated_indent = None;
+            } else if self.cleanup_generated_indent() {
+                self.notify_change(runtime).await?;
+                self.render(buffer)?;
+            }
+            // Only now, because removing the indentation belongs to the same undo step.
+            end_of_edit.x = end_of_edit.x.min(self.length_for_line(from.line));
+            self.commit_transaction(end_of_edit);
             self.insertion_cursor_moved();
             return Ok(HostOutcome::Applied {
                 edits: vec![],

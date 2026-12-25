@@ -18460,8 +18460,8 @@ impl Editor {
         });
     }
 
-    /// Removes untouched auto-indent whitespace. Callers must already own the
-    /// active insert transaction so cleanup remains part of the user's change.
+    /// Removes untouched auto-indent whitespace as part of the insert transaction. If that
+    /// has ended already, this starts one, which the caller commits.
     fn cleanup_generated_indent(&mut self) -> bool {
         let Some(generated) = self.generated_indent.take() else {
             return false;
@@ -18477,6 +18477,7 @@ impl Editor {
             return false;
         }
 
+        self.begin_transaction("insert");
         self.replace_range(
             TextRange::new(
                 TextPosition::new(generated.line, 0),
