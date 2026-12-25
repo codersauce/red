@@ -502,6 +502,11 @@ impl ImageFrame {
         }
     }
 
+    /// Where the images of this frame are, for every protocol.
+    pub(super) fn rects(&self) -> impl Iterator<Item = ScreenRect> + '_ {
+        self.staged.iter().map(StagedImage::rect)
+    }
+
     pub(super) fn native_images(&self) -> Vec<NativeImage> {
         self.pending
             .iter()

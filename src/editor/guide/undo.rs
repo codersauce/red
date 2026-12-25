@@ -304,6 +304,7 @@ impl Editor {
             Action::ToggleMarkdownMermaid => window.markdown_mermaid,
             Action::ToggleMarkdownFrontmatter => window.markdown_frontmatter,
             Action::ToggleMarkdownMath => window.markdown_math,
+            Action::ToggleBloodMode => Some(self.wears_blood()),
             _ => None,
         }
     }

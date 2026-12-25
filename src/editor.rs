@@ -41,6 +41,7 @@ pub(crate) mod agent_payloads;
 use agent_callbacks::CallbackKind;
 pub(crate) mod agent_pane;
 pub(crate) mod agent_pane_host;
+mod blood_mode;
 mod buffer_actions;
 mod buffer_do;
 mod buffer_manager;
@@ -1859,6 +1860,7 @@ pub struct Editor {
     markdown_block_cache: RefCell<HashMap<BufferId, markdown_blocks::CachedBlocks>>,
     /// Bumps when the theme changes so rendered blocks can be cached against it.
     theme_generation: u64,
+    blood: blood_mode::BloodMode,
     /// Bumps when a test installs blocks, so the layout cache cannot reuse rows.
     markdown_block_generation: u64,
     #[cfg(test)]
@@ -3951,6 +3953,7 @@ impl Editor {
             images: RefCell::new(image_frame::EditorImages::new()),
             markdown_block_cache: RefCell::new(HashMap::new()),
             theme_generation: 0,
+            blood: Default::default(),
             markdown_block_generation: 0,
             #[cfg(test)]
             markdown_block_override: None,
@@ -9700,7 +9703,8 @@ impl Editor {
             // plugin requests are still serviced on a steady tick. Unlike an
             // unconditional sleep, this wakes the moment a key arrives.
             if pending_events.is_empty() {
-                event::poll(Duration::from_millis(10))?;
+                let wait = if self.blood_is_moving() { 3 } else { 10 };
+                event::poll(Duration::from_millis(wait))?;
             }
 
             let input_started = Instant::now();
@@ -10007,6 +10011,7 @@ impl Editor {
         }
         self.service_terminals(buffer).await?;
         self.service_agent_terminals();
+        self.service_blood(buffer)?;
         self.service_guide(buffer, runtime).await?;
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
         for event in std::mem::take(&mut self.pending_panel_events) {
@@ -16603,6 +16608,10 @@ impl Editor {
                 actions.push(Action::ClearSearchHighlight);
             }
 
+            if cmd == "blood" {
+                actions.push(Action::ToggleBloodMode);
+            }
+
             if cmd == "wrap" {
                 actions.push(Action::SetWrap(true));
             }
@@ -21265,6 +21274,14 @@ impl Editor {
                 }
                 Action::ToggleMarkdownMath => {
                     self.toggle_markdown_math();
+                    self.render(buffer)?;
+                }
+                Action::ToggleBloodMode => {
+                    add_to_history = false;
+                    match self.toggle_blood_mode() {
+                        Ok(name) => self.notify_theme_change(runtime, &name, false).await?,
+                        Err(error) => self.set_legacy_message(Some(error.to_string())),
+                    }
                     self.render(buffer)?;
                 }
                 Action::SetWrap(wrap) => {
