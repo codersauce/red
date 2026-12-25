@@ -91,7 +91,7 @@ python3 scripts/felix/input_bench.py --binary target/release/red --model helix \
   --scenario horizontal --events 40 --warmup 4 --burst --burst-ms 10
 ```
 
-To reproduce the image-rendering regression, copy the README screenshot alongside the disposable document. This check requires a Kitty pixel upload before the measured keys, then fails if an unchanged image is encoded again. A PTY is sufficient. Run it with either `--scenario typing` or `--scenario vertical`.
+To reproduce the image-rendering regression, copy the README screenshot alongside the disposable document. This check waits for the Kitty pixel upload before the measured keys, then fails if an unchanged image is encoded again. `image` in the result says how long the upload, the decoding and the encoding took. A PTY is sufficient. Run it with either `--scenario typing` or `--scenario vertical`.
 
 ```sh
 python3 scripts/felix/input_bench.py --binary target/debug/red --model helix \

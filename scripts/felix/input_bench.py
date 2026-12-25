@@ -23,6 +23,7 @@ BEGIN = b"\x1b[?2026h"
 END = b"\x1b[?2026l"
 TOKEN = re.compile(rb"\x1b\[(\d+);(\d+)H|\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x1b\x07]*(?:\x07|\x1b\\)|[^\x1b]+")
 POSITION = re.compile(rb"\b(\d+):(\d+)\b")
+IMAGE_UPLOAD = b"a=t,f=32"
 NORMAL_MODE = re.compile(rb"\b(?:NOR|NORMAL)\b")
 
 
@@ -34,6 +35,7 @@ class InputDriver(Driver):
         self.changed = threading.Condition()
         self.frames = []
         self.last_normal_frame = 0
+        self.image_uploaded = None
         super().__init__(args)
 
     def drain(self):
@@ -49,6 +51,8 @@ class InputDriver(Driver):
             observed = time.monotonic_ns()
             self.bytes += len(chunk)
             self.capture.extend(chunk)
+            if self.image_uploaded is None and IMAGE_UPLOAD in self.capture[-len(chunk) - len(IMAGE_UPLOAD):]:
+                self.image_uploaded = observed
             pending.extend(chunk)
             while (end := pending.find(END)) >= 0:
                 frame = pending[:end]
@@ -86,6 +90,21 @@ class InputDriver(Driver):
                 if remaining <= 0:
                     raise TimeoutError(f"expected {pos}; last frames: {self.frames[-4:]}")
                 self.changed.wait(remaining)
+
+
+def wait_for_image(driver):
+    """Red prepares an image in the background, so it can come after the warmup.
+
+    Report how long that took, because the wait would otherwise hide a slower Red.
+    """
+    def spans():
+        return {match[1]: int(match[3]) for match in TIMING.finditer(driver.read_log())}
+
+    driver.wait_for(lambda: driver.image_uploaded and "markdown_images:encode" in spans(), 60,
+                    "a traced image encode and Kitty upload before measurement")
+    ready = spans()
+    return dict(launch_to_upload_us=(driver.image_uploaded - driver.launched) // 1000,
+                decode_us=ready.get("images:decode"), encode_us=ready["markdown_images:encode"])
 
 
 def workload(args):
@@ -151,6 +170,7 @@ def workload(args):
             col = 1
             latencies = []
             bytes_before = offset = 0
+            image = None
             for index in range(args.warmup + args.events):
                 if index == args.warmup:
                     # The frame can precede its enclosing event's trace record.
@@ -163,10 +183,7 @@ def workload(args):
                                                     "-file", str(args.sample.resolve())],
                                                    stdout=subprocess.DEVNULL)
                     if args.verify_image_reuse:
-                        initial_encode = any(match[1] == "markdown_images:encode"
-                                             for match in TIMING.finditer(driver.read_log()))
-                        if not initial_encode or b"a=t,f=32" not in driver.capture:
-                            raise ValueError("expected a traced image encode and Kitty upload before measurement")
+                        image = wait_for_image(driver)
                     frame_start = len(driver.frames)
                     bytes_before = driver.bytes
                     offset = driver.log.stat().st_size if driver.log.exists() else 0
@@ -250,7 +267,7 @@ def workload(args):
                         binary_sha256=binary_hash, config_overrides=args.config_override,
                         frames_with_position=frame_count,
                         launch_to_first_status_us=(driver.frames[0][0] - driver.launched) // 1000,
-                        source_file=file.name, source_assets=[str(p) for p in args.source_asset],
+                        image=image, source_file=file.name, source_assets=[str(p) for p in args.source_asset],
                         source_sha256=hashlib.sha256(source).hexdigest(),
                         output_bytes=output_bytes, burst=burst, latency=stats(latencies), latency_us=latencies,
                         spans={key: stats(values) for key, values in spans.items()})
