@@ -301,3 +301,30 @@ fn a_line_is_found_again_only_if_that_is_certain() {
     assert_eq!(find(2, "gone\n"), None);
     assert_eq!(find(2, ""), None);
 }
+
+/// Its lines are looked up again, but that is no answer to what someone else wrote there.
+#[tokio::test]
+async fn a_whole_definition_that_an_agent_changed_is_left_alone() {
+    for agent in [false, true] {
+        let mut h = Harness::new();
+        let code = "fn main() {\n    a();\n}\n";
+        h.show("/private/place/code.rs", code).await;
+        let file = h.active();
+        h.ask("comment out main").await;
+        let turn = h.editor.guide.request.turn;
+        h.stream(turn, ">do cursor.go_to | main\n").await;
+        if agent {
+            // Below the first line, so the cursor is still on the definition.
+            let changed = code.replace("a();", "a();\n    b();");
+            let hunks = crate::editing::line_hunks(code, &changed);
+            h.editor.begin_transaction("agent edit");
+            h.editor.replace_with_line_hunks(&hunks);
+            h.editor.commit_transaction_id().expect("a change");
+            assert_eq!(h.editor.buffer_line(), 0);
+        }
+        let text = h.text(file);
+        h.answer(">do edit.comment all\nDone.").await;
+        assert_eq!(h.text(file) == text, agent, "{:#?}", h.rows());
+        assert_eq!(h.shows("changed in the meantime"), agent, "{:#?}", h.rows());
+    }
+}

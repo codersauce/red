@@ -414,6 +414,12 @@ impl Editor {
         entry: &CommandPaletteEntry,
         window: WindowId,
     ) -> Result<Action, String> {
+        if entry.effect == Some(Effect::Edits) && !self.guide.places.is_certain(window) {
+            return Err(format!(
+                "{}: not done, because the cursor or the text changed in the meantime",
+                entry.title
+            ));
+        }
         if command.whole {
             let lines = self.defined_lines();
             let sized = Command {
@@ -421,12 +427,6 @@ impl Editor {
                 ..command.clone()
             };
             return Ok(sized.action(entry));
-        }
-        if entry.effect == Some(Effect::Edits) && !self.guide.places.is_certain(window) {
-            return Err(format!(
-                "{}: not done, because the cursor or the text changed in the meantime",
-                entry.title
-            ));
         }
         Ok(match command.action(entry) {
             // "Comment these lines" means the selected ones.
