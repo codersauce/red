@@ -138,6 +138,8 @@ pub enum Action {
         finish: bool,
     },
     Quit(bool),
+    /// Quits even from a terminal or a preview, which `Quit` only closes.
+    QuitAll(bool),
     Save,
     /// Overwrites the backing file after an explicit `:w!` or conflict confirmation.
     ForceSave,

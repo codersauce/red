@@ -142,6 +142,15 @@ impl Harness {
         .await;
     }
 
+    /// Whether a command ends Red.
+    async fn quits(&mut self, command: &str) -> bool {
+        let command = Action::Command(command.into());
+        self.editor
+            .execute(&command, &mut self.screen, &mut self.runtime)
+            .await
+            .unwrap()
+    }
+
     fn windows(&self) -> usize {
         self.editor.window_manager.window_count()
     }
@@ -390,6 +399,28 @@ async fn running_programs_guard_quit_and_delete() {
     })
     .await;
     assert!(!red.editor.buffer_manager.iter().any(|b| b.terminal));
+}
+
+#[tokio::test]
+async fn quitting_all_from_a_terminal_quits_red() {
+    let mut red = Harness::new();
+    red.open_shell().await;
+    red.run(Action::Quit(false)).await;
+    assert_eq!((red.windows(), red.in_terminal()), (1, false));
+    red.run(Action::ToggleTerminal).await;
+    assert!(red.in_terminal());
+    for command in ["qa", "wqa"] {
+        assert!(red.quits(command).await, "{command}");
+    }
+
+    // The usual guards stay, and leave the windows alone.
+    red.run(Action::RunInTerminal("exec cat".into())).await;
+    let windows = red.windows();
+    assert!(!red.quits("qa").await);
+    assert!(red.message().contains("exec cat"), "{}", red.message());
+    assert!(red.in_terminal());
+    assert_eq!(red.windows(), windows);
+    assert!(red.quits("qa!").await);
 }
 
 #[tokio::test]

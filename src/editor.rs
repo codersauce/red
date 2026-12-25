@@ -7633,6 +7633,7 @@ impl Editor {
                 | Action::Command(_)
                 | Action::PluginCommand(_)
                 | Action::Quit(_)
+                | Action::QuitAll(_)
                 | Action::Save
                 | Action::ForceSave
                 | Action::SaveAll
@@ -16307,9 +16308,11 @@ impl Editor {
                 actions.push(Action::MoveToBottom);
             }
 
-            // Red has one editor process, so quitting "all" is the same quit.
-            if cmd == "quit" || cmd == "qall" || cmd == "quitall" {
+            if cmd == "quit" {
                 actions.push(Action::Quit(parsed.is_forced()));
+            }
+            if cmd == "qall" || cmd == "quitall" {
+                actions.push(Action::QuitAll(parsed.is_forced()));
             }
 
             // `:x` writes only a modified buffer; the "all" forms write every
@@ -16334,7 +16337,7 @@ impl Editor {
                 } else {
                     Action::SaveAll
                 });
-                actions.push(Action::Quit(false));
+                actions.push(Action::QuitAll(false));
             }
 
             if cmd == "write" {
@@ -18758,16 +18761,22 @@ impl Editor {
                 self.execute_mouse_drag(*column, *row, *finish, buffer, runtime)
                     .await?;
             }
-            Action::Quit(force) => {
+            Action::Quit(force) | Action::QuitAll(force) => {
+                let all = matches!(action, Action::QuitAll(_));
                 self.reconcile_readonly_previews();
-                if self.focus_preview_for_quit() {
+                // A preview can stand in for the user's workspace, so it closes first.
+                let mut previews = self.window_manager.window_count() + self.buffer_manager.len();
+                while previews > 0 && self.focus_preview_for_quit(all) {
+                    previews -= 1;
                     *add_to_history = false;
                     if !self.update_window_layout(WindowManager::close_window) {
                         self.delete_current_buffer(buffer, true).await?;
-                        self.reconcile_readonly_previews();
                     }
-                    self.render(buffer)?;
-                    return Ok(Some((true, false)));
+                    self.reconcile_readonly_previews();
+                    if !all {
+                        self.render(buffer)?;
+                        return Ok(Some((true, false)));
+                    }
                 }
                 let scratch_command = self
                     .scratch_buffers
@@ -20492,7 +20501,7 @@ impl Editor {
                     // after terminal restoration. Rejected/failed quits flush here.
                     let deferred_history = if actions
                         .iter()
-                        .any(|action| matches!(action, Action::Quit(_)))
+                        .any(|action| matches!(action, Action::Quit(_) | Action::QuitAll(_)))
                     {
                         self.preferences.record_command_deferred(cmd)
                     } else {
@@ -35822,28 +35831,28 @@ red.command { name = "CloseNAME", run = function(ctx) ctx.buffers.close_scratch(
         for command in ["qa", "qal", "qall", "quita", "quitall"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::Quit(false)],
+                vec![Action::QuitAll(false)],
                 "{command}"
             );
         }
         for command in ["qa!", "qall!", "quitall!"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::Quit(true)],
+                vec![Action::QuitAll(true)],
                 "{command}"
             );
         }
         for command in ["wqa", "wqall", "xa", "xall"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::SaveAll, Action::Quit(false)],
+                vec![Action::SaveAll, Action::QuitAll(false)],
                 "{command}"
             );
         }
         for command in ["wqa!", "wqall!", "xa!", "xall!"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::ForceSaveAll, Action::Quit(false)],
+                vec![Action::ForceSaveAll, Action::QuitAll(false)],
                 "{command}"
             );
         }

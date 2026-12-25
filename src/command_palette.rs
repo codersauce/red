@@ -1721,6 +1721,7 @@ fn action_label(action: &Action) -> String {
         Action::NewBuffer => "New buffer".to_string(),
         Action::ListBuffers => "List buffers".to_string(),
         Action::Quit(_) => "Quit".to_string(),
+        Action::QuitAll(_) => "Quit all".to_string(),
         Action::Undo => "Undo".to_string(),
         Action::Redo => "Redo".to_string(),
         Action::StartCommentOperator(_) => "Comment with motion".to_string(),

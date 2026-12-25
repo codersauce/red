@@ -424,8 +424,9 @@ A focused terminal is live: every key goes to the program, except `Ctrl-w`.
 The mouse wheel scrolls back, and typing returns to the prompt. Dragging selects
 output. Hold `Shift` to do either when a program uses the mouse itself.
 
-`:q` hides a terminal and leaves its program running. `:bd!` ends it. Red asks for
-`:q!` before quitting while a terminal is running something.
+`:q` hides a terminal and leaves its program running. `:bd!` ends the program,
+and `:qa` quits Red. Red asks for `:qa!` before quitting while a terminal is
+running something.
 
 The statusline shows a name such as `@shell`. Use it in a message to
 [share the terminal with an agent](AGENT_WORKFLOW.md#share-your-own-terminal).
