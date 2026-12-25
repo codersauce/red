@@ -499,7 +499,7 @@ impl Editor {
             self.note_skipped(std::iter::once(held).chain(rest));
         } else {
             let effect = self.guide.catalog.effect(&command.id);
-            self.guide.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
+            self.guide.undo.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
             let before = self.unsaved(None);
             let fact = self.run_guide_command(command, buffer, runtime).await?;
             // The user agreed to this step, so they know what it changed. But not what

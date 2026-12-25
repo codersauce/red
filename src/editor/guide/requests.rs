@@ -5,7 +5,7 @@
 
 use std::{collections::VecDeque, time::Instant};
 
-use super::{drawing::Pointer, keys::Away, CLOSE, CLOSE_OTHERS};
+use super::{drawing::Pointer, keys::Away, places::Places, CLOSE, CLOSE_OTHERS};
 use crate::{
     command_palette::Effect,
     editor::{
@@ -105,8 +105,8 @@ impl Editor {
             turn: self.guide.request.turn,
             ..Request::default()
         };
-        self.guide.definition = None;
-        self.guide.places = self.text_places();
+        self.guide.places = Places::default();
+        self.trust_places();
         self.guide.layer.exchange = Exchange {
             asked: question.clone(),
             phase: Phase::Waiting,
@@ -183,7 +183,7 @@ impl Editor {
         };
         self.guide.arrows.clear();
         self.guide.request.so_far = SoFar::default();
-        self.guide.places = self.text_places();
+        self.trust_places();
         self.settle_lasting();
         let exchange = &mut self.guide.layer.exchange;
         exchange.answer.clear();

@@ -17,7 +17,7 @@ mod sight;
 mod undo;
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     time::{Duration, Instant},
 };
 
@@ -26,9 +26,9 @@ use drawing::Pointer;
 use keys::{Away, HeldKey, KEY_OR_WORD};
 use late::{Late, Search};
 use motion::Motion;
-use places::{Definition, TextPlace};
+use places::Places;
 use requests::Request;
-use undo::Checkpoint;
+use undo::Undo;
 
 use crate::{
     editor::{render_buffer::RenderBuffer, Editor},
@@ -36,7 +36,6 @@ use crate::{
     log,
     plugin::Runtime,
     ui::guide::{Fact, GuideKey, GuideLayer, Phase},
-    window::WindowId,
 };
 
 /// Streamed text can arrive faster than it is worth painting.
@@ -61,24 +60,17 @@ pub(super) struct GuideState {
     catalog: Catalog,
     request: Request,
     consent: Consent,
-    /// One of them lasts, so nothing of this request can be taken back.
-    lasting: bool,
     search: Option<Search>,
     /// The model could not be reached. The next question or opening tries again.
     lost: bool,
-    /// The definition that this request went to last.
-    definition: Option<Definition>,
-    /// Where the cursor of each window with a file is, as the last step left it. `None`
-    /// after someone else moved it or changed the text: then nobody knows which lines
-    /// the next edit was meant for, until a step goes to a place again.
-    places: HashMap<WindowId, Option<TextPlace>>,
+    places: Places,
     late: Option<Late>,
     /// Until when a menu that a command asked for may still appear.
     opening: Option<Instant>,
     quit: bool,
     arrows: Vec<Pointer>,
     motion: Motion,
-    checkpoint: Option<Checkpoint>,
+    undo: Undo,
     last_effect: Option<String>,
     conversation: VecDeque<(String, String)>,
     dirty: bool,

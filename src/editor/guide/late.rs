@@ -111,16 +111,7 @@ impl Editor {
         }
         let late = self.guide.late.take().expect("checked above");
         self.guide.dirty = true;
-        // Red refuses the answer of a language server if someone else changed the text in
-        // the meantime, so this is the work of the step.
-        let now = self.text_places();
-        for (window, place) in &mut self.guide.places {
-            let new = now.get(window).copied().flatten();
-            let ours = |id| id == late.buffer || late.saves.iter().flatten().any(|one| *one == id);
-            if place.is_some() && new.is_some_and(|new| *window == late.window || ours(new.0)) {
-                *place = new;
-            }
-        }
+        self.note_late_places(&late);
         if changed {
             self.note_guide_change(late.window, late.buffer, late.text);
             self.light_up_changes(&late.look, None, Tone::Ember);

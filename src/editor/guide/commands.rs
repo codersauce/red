@@ -8,7 +8,7 @@ use super::{
     keys::Away,
     late::{Late, LATE},
     refused,
-    undo::{latest_change, Jumped, Toggled},
+    undo::latest_change,
     CLOSE, CLOSE_OTHERS,
 };
 use crate::{
@@ -96,10 +96,7 @@ impl Editor {
         self.check_places();
         let turn = self.guide.request.turn;
         // Something that changed nothing must not replace what `u` takes back.
-        let earlier = self
-            .guide
-            .checkpoint
-            .take_if(|checkpoint| checkpoint.turn != turn);
+        let earlier = self.guide.undo.take_earlier(turn);
         let effect = self.guide.catalog.command(&command.id).map(|c| c.effect);
         let display_only =
             effect.is_none_or(|e| matches!(e, Some(Effect::Looks | Effect::Toggles)));
@@ -128,14 +125,8 @@ impl Editor {
         if changed {
             self.light_up_changes(&look, command.window, Tone::Ember);
         }
-        if let Some(checkpoint) = &mut self.guide.checkpoint {
-            checkpoint.opened.extend(opened);
-            checkpoint.changed |= changed;
-            let nothing = !checkpoint.changed && checkpoint.toggled.is_empty();
-            if nothing && self.guide.late.is_none() && earlier.is_some() {
-                self.guide.checkpoint = earlier;
-            }
-        }
+        let waits = self.guide.late.is_some();
+        self.guide.undo.note_step(opened, changed, waits, earlier);
         self.note_guide_windows();
         self.tell_plugins_of_guide(before, runtime).await?;
         // For every command alike, so that none can be forgotten: a step that did not
@@ -279,7 +270,7 @@ impl Editor {
         let closing = self.guide_window_name(window);
         let from = self.guide_spot();
         let (acted_on, text) = (from.view.id, latest_change(self.current_buffer()));
-        let certain = self.guide.places.get(&window).is_some_and(Option::is_some);
+        let certain = self.guide.places.is_certain(window);
         let action = if entry.effect == Some(Effect::Edits) && !command.whole && !certain {
             self.defer_motion_render = was_deferred;
             return Ok(refused(&format!(
@@ -326,27 +317,11 @@ impl Editor {
         let arrived = self.guide_place() != place;
         let focuses = entry.effect == Some(Effect::Focuses);
         let leads = focuses || entry.effect == Some(Effect::Moves);
-        let landed = self.current_buffer().id();
         let line = self.buffer_line() + 1;
-        let switched_to = self.toggle_state(window, &action);
-        if let Some(checkpoint) = &mut self.guide.checkpoint {
-            if entry.effect == Some(Effect::Toggles) {
-                checkpoint.toggled.push(Toggled {
-                    window,
-                    action: action.clone(),
-                    left: switched_to,
-                });
-            }
-            if matches!(entry.effect, Some(Effect::Moves | Effect::Edits)) {
-                match checkpoint.jumped.iter_mut().find(|j| j.window == window) {
-                    Some(jump) => jump.landed = landed,
-                    None => checkpoint.jumped.push(Jumped {
-                        window,
-                        from,
-                        landed,
-                    }),
-                }
-            }
+        match entry.effect {
+            Some(Effect::Toggles) => self.note_guide_toggle(window, &action),
+            Some(Effect::Moves | Effect::Edits) => self.note_guide_jump(window, from),
+            _ => {}
         }
         let back = focus == FocusAfter::Kept || (focuses && !arrived);
         if let (true, Some(origin)) = (back, &origin) {

@@ -15,9 +15,8 @@ use std::{
 use ropey::Rope;
 
 use super::{
-    late::{Search, SEARCH},
+    late::{Late, Search, SEARCH},
     refused,
-    undo::Jumped,
 };
 use crate::{
     buffer::BufferId,
@@ -28,8 +27,26 @@ use crate::{
     window::WindowId,
 };
 
+/// What a request knows about places in the text.
+#[derive(Default)]
+pub(super) struct Places {
+    /// The definition that it went to last.
+    definition: Option<Definition>,
+    /// Where the cursor of each window with a file is, as the last step left it. `None`
+    /// after someone else moved it or changed the text: then nobody knows which lines
+    /// the next edit was meant for, until a step goes to a place again.
+    cursors: HashMap<WindowId, Option<TextPlace>>,
+}
+
+impl Places {
+    /// Whether the cursor of a window is where the last step left it.
+    pub(super) fn is_certain(&self, window: WindowId) -> bool {
+        self.cursors.get(&window).is_some_and(Option::is_some)
+    }
+}
+
 /// A definition, for as long as its buffer has this revision.
-pub(super) struct Definition {
+struct Definition {
     file: BufferId,
     revision: u64,
     name: String,
@@ -38,7 +55,7 @@ pub(super) struct Definition {
 }
 
 /// A buffer, its revision, and the line and column of the cursor.
-pub(super) type TextPlace = (BufferId, u64, usize, usize);
+type TextPlace = (BufferId, u64, usize, usize);
 
 /// A place to come back to.
 pub(super) struct Spot {
@@ -52,7 +69,13 @@ pub(super) struct Spot {
 }
 
 impl Editor {
-    pub(super) fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
+    /// Something begins that the user just asked for, so the cursors are where they want
+    /// them.
+    pub(super) fn trust_places(&mut self) {
+        self.guide.places.cursors = self.text_places();
+    }
+
+    fn text_places(&self) -> HashMap<WindowId, Option<TextPlace>> {
         let files = self.guide_file_windows(None).into_iter();
         files
             .filter_map(|(id, index)| {
@@ -64,15 +87,28 @@ impl Editor {
             .collect()
     }
 
+    /// A result came late. Red refuses the answer of a language server if someone else
+    /// changed the text in the meantime, so what changed is the work of the step.
+    pub(super) fn note_late_places(&mut self, late: &Late) {
+        let now = self.text_places();
+        let ours = |id| id == late.buffer || late.saves.iter().flatten().any(|one| *one == id);
+        for (window, place) in &mut self.guide.places.cursors {
+            let new = now.get(window).copied().flatten();
+            if place.is_some() && new.is_some_and(|new| *window == late.window || ours(new.0)) {
+                *place = new;
+            }
+        }
+    }
+
     /// Before a step: whatever is not as the last one left it was someone else's doing.
     pub(super) fn check_places(&mut self) {
         let mut now = self.text_places();
         for (window, place) in &mut now {
-            if self.guide.places.get(window) != Some(place) {
+            if self.guide.places.cursors.get(window) != Some(place) {
                 *place = None;
             }
         }
-        self.guide.places = now;
+        self.guide.places.cursors = now;
     }
 
     /// After a step: what changed is its work, but it does not make a place certain again
@@ -80,9 +116,9 @@ impl Editor {
     pub(super) fn note_places(&mut self, went_to_one: bool) {
         let active = self.window_manager.active_stable_window_id();
         let now = self.text_places();
-        let before = std::mem::replace(&mut self.guide.places, now);
+        let before = std::mem::replace(&mut self.guide.places.cursors, now);
         let shown = self.shown_buffers();
-        for (window, place) in &mut self.guide.places {
+        for (window, place) in &mut self.guide.places.cursors {
             let file = place.map(|place| place.0);
             // A new window shows the place of the one that it was split from.
             let lost = match before.get(window) {
@@ -99,7 +135,7 @@ impl Editor {
 
     /// How many lines the definition has that the cursor is on, if that is certain.
     pub(super) fn defined_lines(&self) -> Option<u16> {
-        let known = self.guide.definition.as_ref()?;
+        let known = self.guide.places.definition.as_ref()?;
         let file = self.current_buffer();
         if file.id() != known.file {
             return None;
@@ -123,7 +159,7 @@ impl Editor {
 
     fn remember_definition(&mut self, found: &crate::explore::NamedDefinition) {
         let file = self.current_buffer();
-        self.guide.definition = Some(Definition {
+        self.guide.places.definition = Some(Definition {
             file: file.id(),
             revision: file.revision(),
             name: found.name.clone(),
@@ -362,21 +398,7 @@ impl Editor {
             self.execute(&Action::MoveTo(column, line), buffer, runtime)
                 .await?;
         }
-        let landed = self.current_buffer().id();
-        if let Some(checkpoint) = &mut self.guide.checkpoint {
-            match checkpoint
-                .jumped
-                .iter_mut()
-                .find(|jump| jump.window == window)
-            {
-                Some(jump) => jump.landed = landed,
-                None => checkpoint.jumped.push(Jumped {
-                    window,
-                    from,
-                    landed,
-                }),
-            }
-        }
+        self.note_guide_jump(window, from);
         self.note_guide_windows();
         Ok(())
     }

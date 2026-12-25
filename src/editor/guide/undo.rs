@@ -18,34 +18,71 @@ use crate::{
     window::{WindowArrangement, WindowId},
 };
 
+/// What `u` can take back.
+#[derive(Default)]
+pub(super) struct Undo {
+    checkpoint: Option<Checkpoint>,
+    /// The user agreed to something that lasts, so nothing of its request can be taken
+    /// back.
+    pub(super) lasting: bool,
+}
+
+impl Undo {
+    /// The checkpoint of an earlier request, before this one makes its own.
+    pub(super) fn take_earlier(&mut self, turn: u64) -> Option<Checkpoint> {
+        self.checkpoint
+            .take_if(|checkpoint| checkpoint.turn != turn)
+    }
+
+    /// After a step. As long as the request changed nothing, `u` still takes back the
+    /// earlier one.
+    pub(super) fn note_step(
+        &mut self,
+        opened: Vec<BufferId>,
+        changed: bool,
+        waits: bool,
+        earlier: Option<Checkpoint>,
+    ) {
+        let Some(checkpoint) = &mut self.checkpoint else {
+            return;
+        };
+        checkpoint.opened.extend(opened);
+        checkpoint.changed |= changed;
+        let nothing = !checkpoint.changed && checkpoint.toggled.is_empty();
+        if nothing && !waits && earlier.is_some() {
+            self.checkpoint = earlier;
+        }
+    }
+}
+
 /// How things were before a request changed them.
 pub(super) struct Checkpoint {
-    pub(super) turn: u64,
+    turn: u64,
     arrangement: WindowArrangement,
     /// What each window showed. A closed one needs it to come back.
     shown: Vec<(WindowId, BufferId)>,
     /// The text of each of these windows and the line of its cursor.
     texts: HashMap<WindowId, (Rope, usize)>,
     /// Terminals and empty buffers that the request opened.
-    pub(super) opened: Vec<BufferId>,
+    opened: Vec<BufferId>,
     /// Where the cursor was in windows that the request moved it in.
-    pub(super) jumped: Vec<Jumped>,
+    jumped: Vec<Jumped>,
     /// Commands that undo themselves when they run again.
-    pub(super) toggled: Vec<Toggled>,
+    toggled: Vec<Toggled>,
     edited: Vec<Edited>,
     /// False until something changed that can be taken back.
-    pub(super) changed: bool,
+    changed: bool,
     /// The layout before the request, and as it left it. What it did not change is not
     /// taken back, and what the user changed since is theirs.
     was: Layout,
     left: Layout,
 }
 
-pub(super) struct Toggled {
-    pub(super) window: WindowId,
-    pub(super) action: Action,
+struct Toggled {
+    window: WindowId,
+    action: Action,
     /// What it was switched to. If it is something else now, the user did that.
-    pub(super) left: Option<bool>,
+    left: Option<bool>,
 }
 
 /// What `u` takes back besides text and cursors.
@@ -67,18 +104,18 @@ struct Edited {
 }
 
 /// A window in which a request moved the cursor.
-pub(super) struct Jumped {
-    pub(super) window: WindowId,
-    pub(super) from: Spot,
+struct Jumped {
+    window: WindowId,
+    from: Spot,
     /// What it showed afterwards.
-    pub(super) landed: BufferId,
+    landed: BufferId,
 }
 
 impl Editor {
     /// `u` must not promise to take back something that lasts.
     pub(super) fn settle_lasting(&mut self) {
-        if std::mem::take(&mut self.guide.lasting) {
-            self.guide.checkpoint = None;
+        if std::mem::take(&mut self.guide.undo.lasting) {
+            self.guide.undo.checkpoint = None;
         }
     }
 
@@ -92,7 +129,7 @@ impl Editor {
         else {
             return;
         };
-        let Some(checkpoint) = &mut self.guide.checkpoint else {
+        let Some(checkpoint) = &mut self.guide.undo.checkpoint else {
             return;
         };
         if after == before {
@@ -110,6 +147,33 @@ impl Editor {
         }
     }
 
+    /// A step moved the cursor of a window, or opened another file in it.
+    pub(super) fn note_guide_jump(&mut self, window: WindowId, from: Spot) {
+        let landed = self.current_buffer().id();
+        let Some(checkpoint) = &mut self.guide.undo.checkpoint else {
+            return;
+        };
+        match checkpoint.jumped.iter_mut().find(|j| j.window == window) {
+            Some(jump) => jump.landed = landed,
+            None => checkpoint.jumped.push(Jumped {
+                window,
+                from,
+                landed,
+            }),
+        }
+    }
+
+    pub(super) fn note_guide_toggle(&mut self, window: WindowId, action: &Action) {
+        let left = self.toggle_state(window, action);
+        if let Some(checkpoint) = &mut self.guide.undo.checkpoint {
+            checkpoint.toggled.push(Toggled {
+                window,
+                action: action.clone(),
+                left,
+            });
+        }
+    }
+
     /// Takes over a change that arrived after its command.
     pub(super) fn note_guide_change(
         &mut self,
@@ -124,7 +188,7 @@ impl Editor {
             .and_then(|window| self.buffer_manager.get(window.buffer_index))
             .map(|buffer| buffer.id());
         self.note_guide_windows();
-        if let Some(checkpoint) = &mut self.guide.checkpoint {
+        if let Some(checkpoint) = &mut self.guide.undo.checkpoint {
             checkpoint.changed = true;
             let jump = checkpoint
                 .jumped
@@ -140,13 +204,14 @@ impl Editor {
     pub(super) fn remember_for_guide(&mut self) {
         if self
             .guide
+            .undo
             .checkpoint
             .as_ref()
             .is_some_and(|checkpoint| checkpoint.turn == self.guide.request.turn)
         {
             return;
         }
-        self.guide.checkpoint = Some(Checkpoint {
+        self.guide.undo.checkpoint = Some(Checkpoint {
             turn: self.guide.request.turn,
             arrangement: self.window_manager.arrangement(),
             shown: self.shown_buffers(),
@@ -201,9 +266,13 @@ impl Editor {
 
     /// Whether `u` would show this buffer again, so it has to stay.
     pub(in crate::editor) fn guide_can_bring_back(&self, id: BufferId) -> bool {
-        self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
-            checkpoint.shown.iter().any(|(_, buffer)| *buffer == id) && self.guide_can_undo()
-        })
+        self.guide
+            .undo
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| {
+                checkpoint.shown.iter().any(|(_, buffer)| *buffer == id) && self.guide_can_undo()
+            })
     }
 
     fn guide_layout(&self) -> Layout {
@@ -222,7 +291,7 @@ impl Editor {
 
     pub(super) fn note_guide_windows(&mut self) {
         let left = self.guide_layout();
-        if let Some(checkpoint) = &mut self.guide.checkpoint {
+        if let Some(checkpoint) = &mut self.guide.undo.checkpoint {
             checkpoint.left = left;
         }
     }
@@ -247,10 +316,14 @@ impl Editor {
     }
 
     pub(super) fn guide_can_undo(&self) -> bool {
-        self.guide.checkpoint.as_ref().is_some_and(|checkpoint| {
-            let (was, left) = (&checkpoint.was, &checkpoint.left);
-            (checkpoint.changed || checkpoint.toggled.iter().any(|one| self.is_as_toggled(one)))
-                    && !self.guide.lasting
+        self.guide
+            .undo
+            .checkpoint
+            .as_ref()
+            .is_some_and(|checkpoint| {
+                let (was, left) = (&checkpoint.was, &checkpoint.left);
+                (checkpoint.changed || checkpoint.toggled.iter().any(|one| self.is_as_toggled(one)))
+                    && !self.guide.undo.lasting
                     && self.guide.late.is_none()
                     // If the user changed the splits again, going back would undo that too.
                     && (was.splits == left.splits || left.splits == self.window_manager.shape())
@@ -265,7 +338,7 @@ impl Editor {
                                     && buffer.undo_history.way_to(edit.before.as_deref()).is_some()
                             })
                     })
-        })
+            })
     }
 
     /// Focus, layout and undo change without an action, so plugins would miss them.
@@ -379,7 +452,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
         let can_undo = self.guide_can_undo();
-        let Some(mut checkpoint) = self.guide.checkpoint.take().filter(|_| can_undo) else {
+        let Some(mut checkpoint) = self.guide.undo.checkpoint.take().filter(|_| can_undo) else {
             return Ok(Fact {
                 done: false,
                 text: "There is nothing of mine to undo".into(),
