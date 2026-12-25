@@ -146,8 +146,22 @@ pub(crate) fn outbound_message_size(message: &OutboundMessage) -> usize {
 }
 
 /// What a message counts in the writer's queue. A single one can fill it, but not overflow it.
+/// Every message is counted here, so this only adds up lengths and doesn't read the text.
 fn queued_size(message: &OutboundMessage) -> usize {
-    outbound_message_size(message).min(MAX_PENDING_LSP_BYTES)
+    fn text_len(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len(),
+            Value::Array(values) => values.iter().map(text_len).sum(),
+            Value::Object(values) => values.values().map(text_len).sum(),
+            _ => 0,
+        }
+    }
+    let content = match message {
+        OutboundMessage::Request(request) => Some(&request.params),
+        OutboundMessage::Notification(notification) => Some(&notification.params),
+        OutboundMessage::Response(response) => response.result.as_ref(),
+    };
+    content.map_or(0, text_len).min(MAX_PENDING_LSP_BYTES)
 }
 
 /// What a message counts in the backlog. One above the limit counts nothing, or a large
