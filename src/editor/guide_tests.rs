@@ -984,6 +984,7 @@ async fn a_result_that_comes_late_counts_and_the_next_step_waits_for_it() {
     let commands = &mut h.editor.guide.catalog.commands;
     let format = commands.iter_mut().find(|c| c.id == "lsp.format").unwrap();
     format.action = Action::Refresh;
+    h.expect_formatting(7);
     h.ask("format this and turn wrapping off").await;
     h.answer(">do lsp.format\n>do view.disable_wrap\nFormatted.")
         .await;
@@ -992,6 +993,7 @@ async fn a_result_that_comes_late_counts_and_the_next_step_waits_for_it() {
     assert!(!h.shows("Formatted."));
 
     // Stands in for the edits that the language server sends.
+    h.editor.pending_lsp_edit_requests.clear();
     h.run(Action::JoinLines(2)).await;
     h.settle().await;
     assert!(!h.editor.window().wrap);
@@ -1477,6 +1479,7 @@ async fn the_users_own_move_is_not_a_late_result() {
     let commands = &mut h.editor.guide.catalog.commands;
     let format = commands.iter_mut().find(|c| c.id == "lsp.format").unwrap();
     format.action = Action::Refresh;
+    h.expect_formatting(7);
     h.ask("format this").await;
     h.answer(">do lsp.format\nFormatted.").await;
     assert!(h.editor.guide.late.is_some());
@@ -2277,7 +2280,10 @@ async fn an_approved_edit_acts_where_the_step_before_it_went() {
             ">do panel.layout_reset\n>do {step}\n>do edit.join 2\nDone."
         ))
         .await;
-        assert!(h.shows("in the file that it goes to"), "{:#?}", h.rows());
+        // To the right there is no window, so nobody can say which file that would be.
+        let named = h.shows("Join lines: left.txt, 2 lines");
+        assert_eq!(named, works, "{:#?}", h.rows());
+        assert_eq!(h.shows("in the file that it goes to"), !works);
         h.say_yes().await;
         assert_eq!(h.text(right), before.1, "{:#?}", h.rows());
         assert_eq!(h.text(left) != before.0, works, "{:#?}", h.rows());
@@ -2424,7 +2430,29 @@ async fn pasted_keys_do_not_select_and_accept() {
         h.settle().await;
         assert!(!quits && !h.editor.take_deferred_quit(), "{first:?}");
         assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        // It says why nothing happened, and then it works.
+        assert!(h.shows("Press Enter again"), "{:#?}", h.rows());
+        h.pause(Duration::from_millis(300)).await;
+        assert!(h.quits_on(KeyCode::Enter).await, "{:#?}", h.rows());
     }
+}
+
+/// Saving can be repeated, so nobody has to slow down for it.
+#[tokio::test]
+async fn a_quick_arrow_and_enter_accept_what_loses_nothing() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("notes.txt");
+    std::fs::write(&path, "one\ntwo\n").unwrap();
+    let mut h = Harness::new();
+    h.run(Action::OpenFile(path.to_string_lossy().into_owned()))
+        .await;
+    h.run(Action::JoinLines(2)).await;
+    h.ask("save").await;
+    h.answer(">do file.save\nSaved.").await;
+    h.pause(Duration::from_millis(400)).await;
+    h.press(KeyCode::Right, KeyModifiers::NONE).await;
+    h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "one two\n");
 }
 
 /// A busy editor reads the letters of a word later than they were typed.
@@ -2507,4 +2535,193 @@ async fn a_foreign_change_does_not_hide_behind_an_approved_step() {
     h.answer(">do file.force_quit\nBye.").await;
     assert!(h.editor.guide.asking.is_some());
     assert!(!h.shows("changed since you were asked"));
+}
+
+impl Harness {
+    /// As after a request to a language server to format the file that is in sight.
+    fn expect_formatting(&mut self, request: i64) {
+        let index = self.editor.guide_file_windows(None)[0].1;
+        let file = &self.editor.buffer_manager[index];
+        let uri = file.uri().unwrap().unwrap_or_default();
+        let pending = PendingLspEdit::new(file.id(), file.revision(), uri);
+        self.editor
+            .pending_lsp_edit_requests
+            .insert(request, pending);
+    }
+
+    fn set_action(&mut self, id: &str, action: Action) {
+        let commands = &mut self.editor.guide.catalog.commands;
+        let entry = commands.iter_mut().find(|entry| entry.id == id).unwrap();
+        entry.action = action;
+    }
+}
+
+/// A formatter that finds nothing to change has done its work.
+#[tokio::test]
+async fn a_formatted_file_is_saved_after_formatting_it() {
+    let nothing = serde_json::json!([]);
+    for (server, answer, saves) in [
+        (true, Some(nothing.clone()), true),
+        (true, Some(serde_json::Value::Null), true),
+        // It never answers.
+        (true, None, false),
+        // It answers with nonsense.
+        (true, Some(serde_json::json!("nonsense")), false),
+        (
+            false,
+            Some(serde_json::json!("already formatted with rustfmt")),
+            true,
+        ),
+        (
+            false,
+            Some(serde_json::json!(
+                "formatter rustfmt is not installed or not executable"
+            )),
+            false,
+        ),
+        // Nothing was asked and nothing was said.
+        (false, None, false),
+    ] {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("notes.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let mut h = Harness::new();
+        h.run(Action::OpenFile(path.to_string_lossy().into_owned()))
+            .await;
+        h.run(Action::JoinLines(2)).await;
+        let said = answer.as_ref().and_then(|answer| answer.as_str());
+        h.set_action(
+            FORMAT,
+            match said.filter(|_| !server) {
+                Some(text) => Action::Print(text.into()),
+                None => Action::Refresh,
+            },
+        );
+        if server {
+            h.expect_formatting(7);
+        }
+        h.ask("format and save").await;
+        h.answer(">do lsp.format\n>do file.save\nDone.").await;
+        assert_eq!(h.editor.guide.late.is_some(), server, "{answer:?}");
+        assert!(h.editor.guide.asking.is_none() || !server);
+        if server {
+            if let Some(result) = &answer {
+                let response = crate::lsp::ResponseMessage {
+                    id: 7,
+                    result: result.clone(),
+                    request: None,
+                };
+                assert!(h.editor.formatting_action(&response).is_none());
+            }
+            h.settle().await;
+            h.give_up_waiting().await;
+        }
+        if saves {
+            assert!(h.shows("✓ Format document"), "{answer:?} {:#?}", h.rows());
+            h.say_yes().await;
+        } else {
+            assert!(h.editor.guide.asking.is_none(), "{answer:?}");
+            assert!(!h.shows("✓ Format document"), "{answer:?}");
+            assert!(h.shows("because of the step"), "{answer:?} {:#?}", h.rows());
+        }
+        let saved = std::fs::read_to_string(&path).unwrap() == "one two\n";
+        assert_eq!(saved, saves, "{answer:?}: {:#?}", h.rows());
+    }
+}
+
+/// The edit can happen in a new window, which is gone afterwards.
+#[tokio::test]
+async fn undo_returns_to_the_place_that_the_user_left() {
+    for steps in [
+        ">do window.split_vertical\n>do edit.join 2",
+        ">do window.split_vertical\n>do cursor.go_to | 5\n>do edit.join 2",
+        ">do window.split_horizontal\n>do cursor.go_to | 1\n>do edit.join 2",
+        ">do cursor.go_to | 1\n>do edit.join 2",
+    ] {
+        let mut h = Harness::new();
+        let text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\n";
+        h.show("/private/place/a.txt", text).await;
+        h.run(Action::MoveTo(3, 3)).await;
+        let (window, before) = (h.active(), h.geometry());
+        let place = h.editor.guide_place();
+        assert_eq!((place.2, place.3), (2, 3));
+        h.ask("x").await;
+        h.answer(&format!("{steps}\nDone.")).await;
+        assert_ne!(h.text(window), text, "{:#?}", h.rows());
+        h.short_key('u').await;
+        assert_eq!(h.text(window), text, "{steps}: {:#?}", h.rows());
+        assert_eq!(h.geometry(), before, "{steps}");
+        assert_eq!(h.editor.guide_place(), place, "{steps}");
+    }
+}
+
+/// The question comes before the focus moves, so it says where that will lead.
+#[tokio::test]
+async fn closing_a_window_after_a_move_names_it_and_what_runs_in_it() {
+    // `window.next` can also lead to a pane, so that shows only when it runs.
+    for (step, certain) in [
+        ("window.right", true),
+        ("window.focus w{}", true),
+        ("window.next", false),
+    ] {
+        let (mut h, file) = with_code().await;
+        let terminal = h.terminal().handle;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        h.chars("sleep 30").await;
+        h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        h.run(Action::MoveWindowToRight).await;
+        h.editor
+            .focus_target(&FocusTarget::Window(WindowId(terminal)));
+        h.run(Action::MoveWindowToRight).await;
+        h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+        let step = step.replace("{}", &terminal.to_string());
+        h.ask("x").await;
+        h.answer(&format!(
+            ">do panel.layout_reset\n>do {step}\n>do window.close\nDone."
+        ))
+        .await;
+        if !certain {
+            assert!(h.shows("the one that it goes to"), "{:#?}", h.rows());
+            assert!(!h.shows("Still running"), "{:#?}", h.rows());
+            h.say_yes().await;
+            h.settle().await;
+        }
+        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.shows("Close window: @"), "{:#?}", h.rows());
+        assert!(h.shows("Still running"), "{:#?}", h.rows());
+        assert_eq!(h.geometry().len(), 2);
+        h.say_yes().await;
+        assert_eq!(h.geometry().len(), 1, "{:#?}", h.rows());
+        assert_eq!(h.active(), file);
+    }
+}
+
+/// A check mark and a step that is withheld because of it do not go together.
+#[tokio::test]
+async fn an_edit_runs_after_a_step_that_only_shows_a_message() {
+    let mut messages = 0;
+    for entry in Harness::new().commands() {
+        if entry.effect != Some(Effect::Opens) || entry.id == sight::OWN_COMMAND {
+            continue;
+        }
+        for (action, problem) in [
+            (Action::Print("Only words".into()), false),
+            (Action::PrintWarning("It failed".into()), true),
+        ] {
+            let mut h = Harness::new();
+            let file = h.active();
+            let before = h.text(file);
+            h.set_action(&entry.id, action);
+            h.ask("x").await;
+            h.answer(&format!(">do {}\n>do edit.join 2\nDone.", entry.id))
+                .await;
+            let fact = h.editor.guide.layer.exchange.facts[0].clone();
+            let failed = problem || reach::is_a_choice(&entry.id);
+            assert_eq!(fact.done, !failed, "{}: {fact:?}", entry.id);
+            assert_eq!(h.text(file) == before, failed, "{}", entry.id);
+        }
+        messages += 1;
+    }
+    assert!(messages > 25, "{messages}");
 }

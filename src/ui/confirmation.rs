@@ -324,8 +324,12 @@ pub struct Confirmation {
     /// A key that was pressed too early, and when it came last. Holding it down does
     /// not make it an answer.
     early_key: Option<EarlyKey>,
+    /// Accepting cannot be undone, so pasted keys must not be able to do it.
+    needs_a_pause: bool,
     /// When the selection moved last, or Enter came too soon after that.
     moved_at: Option<Instant>,
+    /// Enter came too soon, so the dialog asks for it again.
+    asks_again: bool,
 }
 
 impl Confirmation {
@@ -502,7 +506,9 @@ impl Confirmation {
             armed_at,
             default: selected,
             early_key: None,
+            needs_a_pause: false,
             moved_at: None,
+            asks_again: false,
         };
         confirmation.scroll_to(0);
         confirmation
@@ -520,6 +526,14 @@ impl Confirmation {
     #[must_use]
     pub(crate) fn destructive(mut self) -> Self {
         self.destructive = true;
+        self
+    }
+
+    /// Lets Enter count only a moment after the selection moved, and says so if it came
+    /// sooner. For an answer that loses work or cannot be taken back.
+    #[must_use]
+    pub(crate) fn needs_a_pause(mut self) -> Self {
+        self.needs_a_pause = true;
         self
     }
 
@@ -571,11 +585,17 @@ impl Confirmation {
         is_held || unarmed
     }
 
-    /// Whether Enter belongs to the same pasted text as the key that chose the option.
+    /// Whether Enter may belong to the same pasted text as the key that chose the option.
     fn came_with_the_move(&self) -> bool {
-        matches!(self.target, ConfirmationTarget::Choices { .. })
+        self.needs_a_pause
             && self.selected != self.cancel_index()
             && self.moved_at.is_some_and(|at| at.elapsed() < PRESSED_APART)
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index;
+        self.moved_at = Some(Instant::now());
+        self.asks_again = false;
     }
 
     fn cancel_index(&self) -> usize {
@@ -654,21 +674,41 @@ impl Confirmation {
         self.terminal_action(index)
     }
 
-    /// Says on the line below the message how much of it is out of sight.
-    fn draw_rows_below(&self, buffer: &mut RenderBuffer) {
+    /// Says on the line below the message why Enter did nothing, or how much of the
+    /// message is out of sight.
+    fn draw_note(&self, buffer: &mut RenderBuffer) {
         let below = self.max_scroll() - self.scroll;
-        if below == 0 || self.layout.buttons.is_empty() {
+        if self.layout.buttons.is_empty() {
             return;
         }
+        let texts = if self.asks_again && !self.is_unread() {
+            [" Press Enter again to confirm ", " Enter again "].map(String::from)
+        } else if below > 0 {
+            let lines = if below == 1 { "line" } else { "lines" };
+            let brief = format!(" ↓ {below} more {lines} ");
+            let full = format!(" ↓ {below} more {lines} to read before you can allow it ");
+            [
+                if self.is_unread() {
+                    full
+                } else {
+                    brief.clone()
+                },
+                brief,
+            ]
+        } else {
+            return;
+        };
         let dialog = &self.layout.dialog;
-        let lines = if below == 1 { "line" } else { "lines" };
-        let brief = format!(" ↓ {below} more {lines} ");
-        let full = format!(" ↓ {below} more {lines} to read before you can allow it ");
-        let text = [full, brief]
+        let text = texts
             .into_iter()
-            .skip(usize::from(!self.is_unread()))
             .find(|text| display_width(text) + 2 <= dialog.width)
-            .unwrap_or_else(|| format!("↓{below}"));
+            .unwrap_or_else(|| {
+                if self.asks_again {
+                    "Enter".into()
+                } else {
+                    format!("↓{below}")
+                }
+            });
         let surface = &self.theme.ui_style.dialog;
         let surface = surface.with_concrete_bg(self.theme.concrete_popup_bg());
         let style = Style {
@@ -774,7 +814,7 @@ impl Component for Confirmation {
             &self.rows,
             self.scroll,
         );
-        self.draw_rows_below(buffer);
+        self.draw_note(buffer);
         Ok(())
     }
 
@@ -789,6 +829,7 @@ impl Component for Confirmation {
                 self.selected = index;
                 // Nobody can paste a click.
                 self.moved_at = None;
+                self.asks_again = false;
             }
             return Some(KeyAction::Single(Action::Refresh));
         }
@@ -831,12 +872,12 @@ impl Component for Confirmation {
             _ if !armed => Some(KeyAction::Single(Action::Refresh)),
             (KeyCode::Enter, _) if self.came_with_the_move() => {
                 self.moved_at = Some(Instant::now());
+                self.asks_again = true;
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Enter, _) => Some(self.choose(self.selected)),
             (KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('k'), _) => {
-                self.selected = self.selected.saturating_sub(1);
-                self.moved_at = Some(Instant::now());
+                self.select(self.selected.saturating_sub(1));
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') | KeyCode::Char('l'), _) => {
@@ -844,8 +885,7 @@ impl Component for Confirmation {
                     ConfirmationTarget::Choices { choices, .. } => choices.len() - 1,
                     _ => 1,
                 };
-                self.selected = (self.selected + 1).min(last);
-                self.moved_at = Some(Instant::now());
+                self.select((self.selected + 1).min(last));
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Char(typed), _) => match &self.target {
@@ -856,6 +896,7 @@ impl Component for Confirmation {
                     let Some(index) = chosen else {
                         // Words, so the letters before and after it are no answer either.
                         let moved = std::mem::replace(&mut self.selected, self.default);
+                        self.asks_again = false;
                         self.armed_at = Some(Instant::now() + TYPING_GAP);
                         return (moved != self.default)
                             .then_some(KeyAction::Single(Action::Refresh));
@@ -1104,7 +1145,6 @@ mod tests {
             chose("skip")
         );
         confirmation.handle_event(&key(KeyCode::Tab));
-        confirmation.moved_at = None;
         assert_eq!(
             confirmation.handle_event(&key(KeyCode::Enter)),
             chose("save")
@@ -1267,7 +1307,6 @@ mod tests {
             assert!(drawn(&dialog).contains("more lines"), "{}", drawn(&dialog));
             dialog.handle_event(&key(KeyCode::Tab));
             assert_eq!(dialog.handle_event(&key(KeyCode::Esc)), chose("no"));
-            dialog.moved_at = None;
             let mut presses = 0;
             while dialog.handle_event(&key(KeyCode::Enter)) != chose("yes") {
                 assert!(!drawn(&dialog).contains("Without a sandbox."));
@@ -1328,12 +1367,6 @@ mod tests {
         dialog.arm_now();
         dialog.handle_event(&key(KeyCode::Right));
         assert_eq!(dialog.selected, 1);
-
-        // Enter in the same instant was pasted, and so was the next one after it.
-        for _ in 0..3 {
-            assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), ignored);
-        }
-        *dialog.moved_at.as_mut().unwrap() -= PRESSED_APART;
         assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), yes);
 
         // Someone who starts to write over the dialog: "l" moves and Enter accepts.
@@ -1419,5 +1452,70 @@ mod tests {
             .cells
             .iter()
             .any(|cell| cell.c == 'm' && cell.style.fg == Some(accent)));
+    }
+
+    /// Pasted text can arrive as keys, one right after another. Only an answer that
+    /// cannot be taken back waits for a pause, and then it says so.
+    #[test]
+    fn a_quick_enter_counts_except_for_an_answer_that_cannot_be_taken_back() {
+        let refresh = Some(KeyAction::Single(Action::Refresh));
+        let yes = Some(KeyAction::Multiple(vec![
+            Action::CloseDialog,
+            Action::Print("yes".into()),
+        ]));
+        for (width, note) in [
+            (80, "Press Enter again to confirm"),
+            (30, "Enter again"),
+            (22, "Enter"),
+        ] {
+            let new = || {
+                let mut dialog = Confirmation::new_choices(
+                    &SurfaceView::test_terminal(width, 20),
+                    "Quit",
+                    "Lose it?",
+                    vec![
+                        ConfirmationChoice::new("No", Some('n'), Action::Print("no".into())),
+                        ConfirmationChoice::new("Yes", None, Action::Print("yes".into())),
+                    ],
+                    0,
+                    0,
+                );
+                dialog.arm_now();
+                dialog
+            };
+            let mut dialog = new();
+            assert_eq!(dialog.handle_event(&key(KeyCode::Tab)), refresh);
+            assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), yes);
+
+            let mut dialog = new().needs_a_pause();
+            // The row between the message and the buttons, and whether it stands out.
+            let below = |dialog: &Confirmation| {
+                let mut buffer = RenderBuffer::new(width, 20, &Style::default());
+                dialog.draw(&mut buffer).unwrap();
+                let y = dialog.layout.divider.unwrap();
+                let row = &buffer.cells[y * width..(y + 1) * width];
+                let text: String = row.iter().map(|cell| cell.c).collect();
+                let bold = row.iter().any(|cell| cell.c == 'E' && cell.style.bold);
+                (text, bold)
+            };
+            assert_eq!(dialog.handle_event(&key(KeyCode::Tab)), refresh);
+            assert!(!below(&dialog).0.contains("Enter"));
+            for _ in 0..3 {
+                assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), refresh);
+                let (text, _) = below(&dialog);
+                assert!(text.contains(note), "{width}: {text}");
+            }
+            assert!(below(&dialog).1 || width == 80, "{width}");
+            // Moving on makes it an ordinary question again.
+            dialog.handle_event(&key(KeyCode::Left));
+            assert!(!below(&dialog).0.contains("Enter"));
+            dialog.handle_event(&key(KeyCode::Right));
+            assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), refresh);
+            *dialog.moved_at.as_mut().unwrap() -= PRESSED_APART;
+            assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), yes);
+            // The safe answer never waits.
+            let mut dialog = new().needs_a_pause();
+            assert!(dialog.handle_event(&key(KeyCode::Enter)) != refresh);
+        }
     }
 }

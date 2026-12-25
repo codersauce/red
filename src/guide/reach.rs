@@ -149,6 +149,23 @@ pub(crate) fn leads_elsewhere(id: &str, effect: Option<Effect>) -> bool {
         || [FOCUS, GO_TO, "window.only", "window.toggle_zoom"].contains(&id)
 }
 
+/// Whether a command opens a menu in order to choose where to go or what to change. When
+/// there is nothing to choose, the steps after it have no place.
+pub(crate) fn is_a_choice(id: &str) -> bool {
+    [
+        "file.picker",
+        "buffer.list",
+        "search.forward",
+        "search.backward",
+        "view.markdown_outline",
+        "lsp.diagnostics",
+        "lsp.errors",
+        "lsp.rename",
+        "lsp.code_action",
+    ]
+    .contains(&id)
+}
+
 /// One command the assistant asked for. The editor looks it up in the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Command {
