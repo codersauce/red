@@ -192,7 +192,8 @@ async fn helix_keys_drive_terminals_too() {
     red.press(KeyCode::Char('T'), KeyModifiers::SHIFT).await;
     assert!(red.in_terminal());
     red.until("an idle prompt", |red| {
-        red.editor.busy_terminals().is_empty()
+        let has_prompt = |row: &String| row.ends_with(['$', '#']);
+        red.editor.busy_terminals().is_empty() && red.rows().iter().any(has_prompt)
     })
     .await;
     red.line("echo a$((1+1))b").await;

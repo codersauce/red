@@ -334,7 +334,14 @@ impl Buffer {
     }
 
     /// Replaces generated preview text without an undo step or a disk write.
+    ///
+    /// Does nothing to a buffer the user can edit, because this forgets unsaved changes
+    /// and their history.
     pub(crate) fn replace_generated_text(&mut self, text: &str) {
+        if !self.is_read_only() {
+            crate::log!("refused to replace the text of a buffer that is not generated");
+            return;
+        }
         self.content = Rope::from_str(text);
         self.saved_content = Some(self.content.clone());
         self.undo_history = UndoHistory::default();

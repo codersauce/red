@@ -665,6 +665,65 @@ async fn a_split_types_its_command_and_points_at_the_first_error() {
     assert_eq!(rows[0].1, plain);
 }
 
+/// The next command returns a frozen terminal to its program, wherever the user is.
+#[tokio::test]
+async fn a_command_in_a_frozen_terminal_leaves_the_users_file_alone() {
+    let mut h = follow(60);
+    let mut screen = RenderBuffer::new(130, 60, &Style::default());
+    let mut runtime = Runtime::new();
+    let file = h.editor.window().clone();
+    let index = file.buffer_index;
+    h.editor.panel_manager.focus_editor();
+    let saved = h.editor.current_buffer().contents();
+    let edit = Action::InsertString("unsaved ".into());
+    h.editor
+        .execute(&edit, &mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert!(h.editor.current_buffer().is_dirty());
+    let before = |h: &Harness| {
+        let buffer = &h.editor.buffer_manager[index];
+        let window = h.editor.window_manager.window(file.id).unwrap();
+        (
+            buffer.contents(),
+            buffer.is_dirty(),
+            buffer.revision(),
+            (window.cx, window.cy, window.vtop, window.wrap),
+        )
+    };
+    h.editor
+        .test_focus_text_panel_composer("agent-conversation");
+    let users = before(&h);
+    let (_reply, process) = watch(&mut h, "tests");
+    finish(&mut h, process, 0);
+    h.editor.service_terminals(&mut screen).await.unwrap();
+    h.wait(1);
+    h.editor.handle_watch_key(KeyCode::Char('t'));
+    let terminal = h.editor.current_buffer().id();
+    h.editor
+        .freeze_terminal(&mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert!(h.editor.current_buffer().contents().contains("from tests"));
+    h.editor.focus_target(&FocusTarget::Window(file.id));
+    assert_eq!(
+        h.editor.current_buffer().id(),
+        h.editor.buffer_manager[index].id()
+    );
+    let users = (users.0, users.1, users.2, before(&h).3);
+
+    let _again = watch(&mut h, "tests");
+    assert_eq!(before(&h), users);
+    assert!(!h.editor.terminals.pane(terminal).unwrap().is_frozen());
+    let at = h.editor.preview_buffer_index(terminal).unwrap();
+    assert_eq!(h.editor.buffer_manager[at].contents().trim(), "");
+    h.editor
+        .execute(&Action::Undo, &mut screen, &mut runtime)
+        .await
+        .unwrap();
+    assert_eq!(h.editor.current_buffer().contents(), saved);
+}
+
 #[tokio::test]
 async fn reduced_motion_keeps_a_split_still() {
     let mut h = follow(60);

@@ -1152,8 +1152,12 @@ impl Editor {
         }
     }
 
-    /// Drops the frozen copy in the current buffer. Returns whether there was one.
+    /// Drops the frozen copy in the buffer of a terminal, which need not be the active
+    /// one. Returns whether there was one.
     pub(super) fn thaw(&mut self, id: BufferId) -> bool {
+        let Some(index) = self.preview_buffer_index(id) else {
+            return false;
+        };
         let frozen = self
             .terminals
             .pane_mut(id)
@@ -1161,8 +1165,7 @@ impl Editor {
         let Some(frozen) = frozen else {
             return false;
         };
-        self.current_buffer_mut().replace_generated_text("");
-        let index = self.buffer_manager.active_index();
+        self.buffer_manager[index].replace_generated_text("");
         for window in self.window_manager.windows_mut() {
             if let Some(wrap) = frozen.previous_wrap.get(&window.id) {
                 window.wrap = *wrap;
@@ -1173,7 +1176,9 @@ impl Editor {
             }
         }
         self.layout_cache.borrow_mut().clear();
-        self.refresh_cursor_goal();
+        if self.current_buffer().id() == id {
+            self.refresh_cursor_goal();
+        }
         true
     }
 
