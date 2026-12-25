@@ -8,11 +8,11 @@ use red::{
 };
 use std::time::Duration;
 
-use crate::effects::{CursorSettings, Effects};
+use crate::effects::{self, Body, CursorSettings, Effect, Effects, Jump, Page, Pulse};
 use crate::scene::pacing;
 use red::editing::Mode;
 
-fn eased(elapsed: f64, duration: f64) -> f32 {
+pub(crate) fn eased(elapsed: f64, duration: f64) -> f32 {
     if duration <= 0. {
         return 1.;
     }
@@ -104,9 +104,30 @@ impl Cursor {
         }
     }
     pub fn reset(&mut self) {
-        self.effects = Effects::default();
+        self.effects.clear();
         self.last = None;
         self.from = None;
+    }
+
+    /// Only one effect compares screens. Don't keep the old one for the rest.
+    pub fn watches_edits(&self) -> bool {
+        self.settings.has(Effect::Shatter)
+            && self.settings.vfx_opacity > 0.
+            && self.settings.vfx_particle_lifetime > 0.
+    }
+
+    pub fn edited(&mut self, before: &Page, after: &Page, mode: Mode, now: f64) {
+        if self.animates(mode) {
+            self.effects.edited(before, after, now);
+        }
+    }
+
+    fn animates(&self, mode: Mode) -> bool {
+        match mode {
+            Mode::Insert => self.settings.animate_in_insert_mode,
+            Mode::Command | Mode::Search => self.settings.animate_command_line,
+            _ => true,
+        }
     }
 
     fn position(&self, target: Pos2, now: f64) -> Pos2 {
@@ -116,15 +137,11 @@ impl Cursor {
     }
 
     fn advance(&mut self, target: Target, now: f64, motion: bool) {
-        let enabled = |mode| match mode {
-            Mode::Insert => self.settings.animate_in_insert_mode,
-            Mode::Command | Mode::Search => self.settings.animate_command_line,
-            _ => true,
-        };
-        let motion = motion && enabled(target.mode) && self.last.is_none_or(|t| enabled(t.mode));
+        let motion =
+            motion && self.animates(target.mode) && self.last.is_none_or(|t| self.animates(t.mode));
         if !motion {
             self.from = None;
-            self.effects = Effects::default();
+            self.effects.clear();
         }
         if self.last == Some(target) {
             return;
@@ -141,8 +158,17 @@ impl Cursor {
                     && old.cell == target.cell
             })
             .map(|old| self.position(old.at, now));
-        if self.from.is_none() {
-            self.effects = Effects::default();
+        // A new mode or a waiting key changes only the shape. Let the effects
+        // of the last move finish under it.
+        let stays = self.last.is_some_and(|old| {
+            Target {
+                shape: target.shape,
+                mode: target.mode,
+                ..old
+            } == target
+        });
+        if self.from.is_none() && !stays {
+            self.effects.settle();
         }
         let short = self.from.is_some_and(|from| {
             (target.at.y - from.y).abs() < 0.1
@@ -169,6 +195,7 @@ impl Cursor {
         grid: &Grid,
         caret: Option<&Caret>,
         preedit: &str,
+        page: Option<Page>,
         motion: bool,
     ) {
         let ctx = painter.ctx();
@@ -186,7 +213,7 @@ impl Cursor {
         } else {
             &caret.style
         };
-        let color = rgb(style.bg, Color32::LIGHT_GRAY);
+        let color = self.settings.ink(rgb(style.bg, Color32::LIGHT_GRAY));
         if !focused {
             self.reset();
             let outline = self.settings.unfocused_outline_width as f32 * grid.cell.y;
@@ -225,18 +252,23 @@ impl Cursor {
             if let Some(from) = self.from {
                 self.effects.jump(
                     &self.settings,
-                    from + cell.size() * 0.5,
-                    cell.center(),
-                    grid.cell.y,
-                    color,
-                    now,
+                    Jump {
+                        from: from + cell.size() * 0.5,
+                        to: cell.center(),
+                        cell: grid.cell,
+                        color,
+                        now,
+                        duration: self.duration,
+                    },
                 );
             }
         }
-        if self
+        let moving =
+            page.is_some_and(|page| self.effects.paint_text(painter, &self.settings, &page, now));
+        let painted = self
             .effects
-            .paint(painter, &self.settings, grid.cell, color, now)
-        {
+            .paint(painter, &self.settings, grid.cell, color, now);
+        if moving || painted {
             pacing::animate(ctx);
         }
         let elapsed = (now - self.changed_at).max(0.);
@@ -248,8 +280,24 @@ impl Cursor {
             }
             _ => cell,
         };
+        let mut shaped = false;
+        match self.effects.body(painter, &self.settings, rect, now) {
+            Body::Plain => {}
+            Body::Arrived => self.from = None,
+            Body::Drawn => {
+                pacing::animate(ctx);
+                return;
+            }
+            Body::Shaped(shape) => {
+                rect = shape;
+                shaped = true;
+                pacing::animate(ctx);
+            }
+        }
         if let Some(from) = self.from {
-            if elapsed < self.duration {
+            if shaped {
+                self.from = None;
+            } else if elapsed < self.duration {
                 rect = paint_trail(
                     painter,
                     &self.settings,
@@ -268,8 +316,25 @@ impl Cursor {
                 self.from = None;
             }
         }
+        let mut beating = false;
+        if motion && self.settings.has(Effect::Blood) && self.settings.vfx_opacity > 0. {
+            match effects::pulse(elapsed) {
+                Pulse::Waiting(rest) => pacing::after(ctx, Duration::from_secs_f64(rest)),
+                Pulse::Beating(open) => {
+                    beating = true;
+                    pacing::animate(ctx);
+                    let halo = rect.expand(grid.cell.x * 0.42 * open);
+                    painter.rect_filled(halo, grid.cell.x * 0.2, color.gamma_multiply(0.3));
+                    rect = rect.expand(grid.cell.x * 0.14 * open);
+                    shaped = true;
+                }
+                Pulse::Resting => {}
+            }
+        }
         let mut opacity = 1.;
+        // A blink in the middle of a beat would read as a dropped frame.
         if motion
+            && !beating
             && matches!(
                 caret.shape,
                 BlinkingBlock | BlinkingBar | BlinkingUnderscore
@@ -287,7 +352,20 @@ impl Cursor {
         }
         let ink = color.gamma_multiply(opacity);
         painter.rect_filled(rect, 0., ink);
-        if rect == cell {
+        let block = !matches!(
+            caret.shape,
+            SteadyBar | BlinkingBar | SteadyUnderscore | BlinkingUnderscore
+        );
+        if rect == cell || shaped && block {
+            let style = if self.settings.has(Effect::Blood) {
+                let [r, g, b, _] = effects::CREAM.to_array();
+                &red::theme::Style {
+                    fg: Some(red::color::Color::Rgb { r, g, b }),
+                    ..style.clone()
+                }
+            } else {
+                style
+            };
             grid.paint_cursor_glyph(painter, cell, &caret.text, style, opacity);
         }
     }
@@ -340,6 +418,7 @@ mod tests {
             &grid,
             c,
             "",
+            None,
             motion,
         );
         ctx.end_pass()
@@ -465,5 +544,52 @@ mod tests {
         t.at = pos2(90., 42.);
         cursor.advance(t, 1.03, true);
         assert!(cursor.from.is_none());
+    }
+
+    #[test]
+    fn a_new_shape_keeps_the_effects_of_the_last_move() {
+        let mut cursor = Cursor::default();
+        let mut c = caret();
+        let mut render = |c: &Caret, t| frame(&mut cursor, Some(c), t, true, Effect::Ripple);
+        render(&c, 0.);
+        c.position = (20, 9);
+        assert!(ring(&render(&c, 1.)).is_some());
+        c.shape = CursorShape::SteadyUnderscore;
+        assert!(ring(&render(&c, 1.05)).is_some());
+        c.mode = Mode::Insert;
+        assert!(ring(&render(&c, 1.1)).is_some());
+        // Another pane has nothing to do with that move.
+        c.navigation = None;
+        assert!(ring(&render(&c, 1.12)).is_none());
+    }
+
+    #[test]
+    fn a_heart_beats_a_few_times_and_then_sleeps() {
+        let ctx = Context::default();
+        let mut cursor = Cursor::default();
+        cursor.settings.vfx_mode = vec![Effect::Blood];
+        let mut c = caret();
+        c.shape = CursorShape::SteadyBlock;
+        let mut cursor_at = |time: f64| {
+            let frame = paint(&ctx, &mut cursor, Some(&c), time, true);
+            let block = frame.shapes.iter().rev().find_map(|s| match &s.shape {
+                Shape::Rect(r) => Some((r.rect.width(), r.fill)),
+                _ => None,
+            });
+            let delay = frame.viewport_output[&ViewportId::ROOT].repaint_delay;
+            (block.unwrap(), delay)
+        };
+        for n in 0..4 {
+            cursor_at(f64::from(n) * 0.01);
+        }
+        let ((rest, color), wait) = cursor_at(0.5);
+        assert_eq!(color, Color32::from_rgb(220, 31, 58));
+        assert!(wait > Duration::from_millis(300) && wait < Duration::from_secs(1));
+        // The first beat follows a second of rest.
+        let ((open, _), wait) = cursor_at(1.09);
+        assert!(open > rest && wait < Duration::from_millis(50));
+        let ((after, _), wait) = cursor_at(8.);
+        assert_eq!(after, rest);
+        assert_eq!(wait, Duration::MAX);
     }
 }

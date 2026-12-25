@@ -183,6 +183,19 @@ The stretch and particle effects are independent. Set `trail_size = 1.0` and `vf
 | `sonicboom` | A filled circle expands at the destination |
 | `ripple` | An expanding ring marks the destination |
 | `wireframe` | A square outline grows and fades |
+| `blood` | The cursor turns crimson in every theme. It flies as a drop, splats and drips. When it rests, it beats a few times and stops. |
+| `portal` | On jumps of about four lines or more, the cursor drops into one ring and comes out of another |
+| `tesla` | Branching lightning flickers to the destination. Repeated jumps get one steady bolt instead of a flicker. |
+| `silk` | A ribbon swings after the cursor and carries its momentum into the next move |
+| `wake` | Letters part along the path and spring back |
+| `shatter` | Deleted text breaks apart and falls. Undoing the deletion or pasting the text back plays the fall in reverse. |
+
+The last six are Revide's own. They follow these rules:
+
+- `blood` and `portal` draw the cursor's flight themselves, and `tesla` and `silk` replace the stretch. Moves too short for an effect keep the stretch.
+- `wake` and `shatter` draw over the visible text and never change the document. They skip a frame that has a popup, a dialog or a picture in it.
+- `shatter` reacts to edits rather than cursor movement. It needs a single deletion that is visible on screen.
+- `vfx_particle_lifetime` sets their pace. `vfx_opacity` fades the four that paint something new. Density, speed, phase and curl affect the first three modes only.
 
 These controls follow [Neovide's cursor settings](https://neovide.dev/configuration.html), dropping the `neovide_cursor_` prefix. TOML durations use seconds. The dialog displays milliseconds.
 
@@ -240,6 +253,12 @@ nanoseconds. `input_ns` includes Red's own rendering and row serialization.
 end-to-end offscreen percentiles. See the [performance baseline](../../docs/REVIDE_PERFORMANCE.md)
 for native window timings and the queue experiment. The [frontend comparison](../../docs/REVIDE_COMPARISON.md)
 uses AppKit input to test the full editor, custom egui, GPUI and Rune.
+
+Film the last six cursor effects as MP4 files with a GPU adapter and ffmpeg. The clips use the real editor and painter off screen. Set `REVIDE_CLIP=blood` to film only one.
+
+```fish
+env REVIDE_CLIPS="$PWD/target/clips" cargo test --locked --release -p revide film_effects -- --ignored
+```
 
 Build with `cargo build --release --locked -p revide` on the target OS.
 

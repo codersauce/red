@@ -2,7 +2,7 @@
 
 [Build and run the desktop preview](../crates/revide/README.md)
 
-**Current milestone** — The desktop preview runs a local Red session in one editor window. It uses eframe, winit and wgpu. The editor renders native Markdown images, publishes its actual cursor and sends row updates. Revide supports a stretching cursor, six composable effects and a modeless [settings window](../crates/revide/README.md#open-settings) with live previews. A [workspace chooser](../crates/revide/README.md#choose-a-workspace) handles pathless desktop launches. General settings include the starting folder, local history and opt-in file associations. Desktop builds ship as previews alongside Red.
+**Current milestone** — The desktop preview runs a local Red session in one editor window. It uses eframe, winit and wgpu. The editor renders native Markdown images, publishes its actual cursor and sends row updates. Revide supports a stretching cursor, twelve composable effects and a modeless [settings window](../crates/revide/README.md#open-settings) with live previews. A [workspace chooser](../crates/revide/README.md#choose-a-workspace) handles pathless desktop launches. General settings include the starting folder, local history and opt-in file associations. Desktop builds ship as previews alongside Red.
 
 **Proposed first release** — Run one local Red session in one native window on macOS, Windows and Linux. Open a project from the desktop or with `revide [files…]`. Keep Red's splits, editing modes, plugins, agent, configuration and recovery. Add crisp text, responsive pointer input, smooth scrolling and a mode-aware animated cursor. Red must still build and run without a display or GUI dependencies.
 

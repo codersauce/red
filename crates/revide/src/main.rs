@@ -598,6 +598,20 @@ impl eframe::App for App {
                         self.lines.clear();
                         self.cursor.reset();
                     }
+                    // Only an edit can delete text. Skip the copy otherwise.
+                    let before = frame
+                        .scene
+                        .as_ref()
+                        .and_then(|next| next.viewport.as_ref())
+                        .zip(self.scene.viewport())
+                        .filter(|(next, old)| {
+                            self.motion
+                                && frame.base_revision.is_some()
+                                && self.cursor.watches_edits()
+                                && next.buffer == old.buffer
+                                && next.revision != old.revision
+                        })
+                        .map(|(_, old)| (old.clone(), self.lines.clone()));
                     if let Some(scene) = frame.scene {
                         self.input.wheel_lines = scene.wheel_lines;
                         self.lines.resize_with(scene.grid_size.1, || None);
@@ -614,6 +628,14 @@ impl eframe::App for App {
                         } else {
                             self.pending.push_back(Request::Snapshot);
                             break;
+                        }
+                    }
+                    if let Some((view, lines)) = before {
+                        let now = ctx.input(|i| i.time);
+                        let mode = self.scene.caret().map(|caret| caret.mode);
+                        if let Some((after, mode)) = self.scene.page(&grid, &self.lines).zip(mode) {
+                            let before = effects::Page::new(&grid, &lines, after.background, &view);
+                            self.cursor.edited(&before, &after, mode, now);
                         }
                     }
                     self.presented = Some(rev);
@@ -836,6 +858,7 @@ impl eframe::App for App {
             &grid,
             self.scene.caret(),
             &self.input.preedit,
+            self.scene.page(&grid, &self.lines),
             self.motion && !self.input.dragging(),
         );
     }

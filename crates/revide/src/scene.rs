@@ -147,6 +147,27 @@ impl Scene {
     pub fn caret(&self) -> Option<&red::editor::native::Caret> {
         self.current.as_ref()?.caret.as_ref()
     }
+    pub fn viewport(&self) -> Option<&Viewport> {
+        self.current.as_ref()?.viewport.as_ref()
+    }
+    /// The active pane's text at rest. A scrolling pane has no fixed cells.
+    pub fn page<'a>(
+        &'a self,
+        grid: &'a Grid,
+        lines: &'a [Option<LinePatch>],
+    ) -> Option<crate::effects::Page<'a>> {
+        if self.scroll.is_some() {
+            return None;
+        }
+        let view = self.viewport()?;
+        Some(crate::effects::Page::new(grid, lines, self.fill(), view))
+    }
+    fn fill(&self) -> Color32 {
+        crate::grid::rgb(
+            self.current.as_ref().and_then(|s| s.background),
+            Color32::from_rgb(24, 24, 24),
+        )
+    }
     pub fn settle(&mut self) {
         self.scroll = None;
     }
@@ -167,10 +188,7 @@ impl Scene {
         if offset.abs() < 0.5 {
             self.scroll = None;
         }
-        let bg = crate::grid::rgb(
-            self.current.as_ref().and_then(|s| s.background),
-            Color32::from_rgb(24, 24, 24),
-        );
+        let bg = self.fill();
         let scrolling = self.scroll.as_ref().zip(
             self.current
                 .as_ref()
@@ -316,6 +334,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
             revision: 0,
             origin: (2, 1),
             size: (7, 5),
+            gutter: 0,
             anchors: (first..first + 5).map(|line| (line, 0)).collect(),
         }),
         grid_size: (11, 7),
