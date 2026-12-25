@@ -311,11 +311,20 @@ impl Editor {
         self.guide.dirty = true;
     }
 
+    /// Whether something that a command opened takes the user's keys: a menu, a dialog or
+    /// the mode for resizing.
+    fn menu_is_open(&self) -> bool {
+        self.current_dialog.is_some()
+            || self.keyboard_shortcuts.is_some()
+            || self.pane_resize_mode.is_some()
+    }
+
     /// Closes a menu that the guide opened, so that it never waits behind the layer.
     fn close_guide_menu(&mut self) {
         if matches!(self.guide.away, Some(Away::Menu(_))) {
             self.current_dialog = None;
             self.keyboard_shortcuts = None;
+            self.pane_resize_mode = None;
             self.guide.away = None;
         }
     }
@@ -896,7 +905,7 @@ impl Editor {
             self.guide.closed_at = None;
         }
         if let Some(Away::Menu(mode)) = self.guide.away {
-            if self.current_dialog.is_none() && self.keyboard_shortcuts.is_none() {
+            if !self.menu_is_open() {
                 // A menu entry may have started something that needs the keyboard.
                 let free = self.mode == mode && !self.has_term();
                 self.guide.away = (!free).then_some(Away::Editor);
@@ -1382,7 +1391,9 @@ impl Editor {
 
     /// Asks once for everything that a request holds back.
     fn ask_for_guide(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        let covered = self.current_dialog.is_some() || self.keyboard_shortcuts.is_some();
+        let covered = self.current_dialog.is_some()
+            || self.keyboard_shortcuts.is_some()
+            || matches!(self.guide.away, Some(Away::Menu(_)));
         if self.guide.asking.is_some() {
             if !covered {
                 // Closed without an answer, for example with the guide's own key.
@@ -2694,12 +2705,10 @@ impl Editor {
                 self.execute(&action, buffer, runtime).await?;
             }
         }
-        let open = self.current_dialog.is_some()
-            || self.keyboard_shortcuts.is_some()
-            || self.mode != mode
-            || self.has_term();
+        let resizes = action == Action::EnterPaneResizeMode;
+        let open = self.menu_is_open() || self.mode != mode || self.has_term();
         // Without a message it may still come.
-        let chooses = open || message.is_none();
+        let chooses = !resizes && (open || message.is_none());
         self.guide.chooses |= chooses && command.id != SHORTCUT_LIST;
         if open {
             self.guide.away = Some(Away::Menu(mode));

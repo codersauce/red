@@ -426,6 +426,11 @@ impl Editor {
                 return None;
             }
         }
+        let pressed = matches!(event, Event::Key(key) if key.kind != KeyEventKind::Release);
+        if pressed && self.pane_resize_mode.is_some() {
+            // The user is resizing this window, not typing into it.
+            return None;
+        }
         let Some(id) = self.focused_terminal() else {
             return self.frozen_terminal_key(event);
         };

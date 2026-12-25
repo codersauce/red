@@ -2008,3 +2008,44 @@ async fn an_edit_waits_for_the_file_that_the_user_has_yet_to_choose() {
         assert!(h.shows("Choose in the menu"), "{:#?}", h.rows());
     }
 }
+
+#[tokio::test]
+async fn the_user_resizes_with_the_keys_that_flare_would_take() {
+    for in_terminal in [false, true] {
+        let (mut h, file) = with_code().await;
+        if !in_terminal {
+            h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+        }
+        let size = |h: &Harness| {
+            let id = h.editor.window_manager.active_stable_window_id().unwrap();
+            h.editor.window_manager.window(id).unwrap().size
+        };
+        let before = size(&h);
+        // A command that asks has to wait until the user is done.
+        h.ask("let me resize this and reset the panels").await;
+        h.answer(">do window.resize_mode\n>do panel.layout_reset\nUse the arrow keys.")
+            .await;
+        assert!(!h.editor.guide_has_keyboard(), "{:#?}", h.rows());
+        assert!(h.editor.guide.asking.is_none(), "{:#?}", h.rows());
+        h.press(KeyCode::Up, KeyModifiers::NONE).await;
+        h.chars("k").await;
+        assert_eq!(size(&h).1.abs_diff(before.1), 2, "{in_terminal}");
+        assert!(!h.editor.guide_has_keyboard());
+
+        // Enter ends it, and Flare goes on.
+        h.press(KeyCode::Enter, KeyModifiers::NONE).await;
+        assert!(h.editor.pane_resize_mode.is_none());
+        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        h.press(KeyCode::Esc, KeyModifiers::NONE).await;
+        assert!(h.editor.guide_has_keyboard());
+
+        // The guide's own key ends it too.
+        h.ask("resize again").await;
+        h.answer(">do window.resize_mode\nUse the arrow keys.")
+            .await;
+        assert!(!h.editor.guide_has_keyboard());
+        h.guide_key().await;
+        assert!(h.editor.pane_resize_mode.is_none());
+        assert!(h.editor.guide_has_keyboard());
+    }
+}
