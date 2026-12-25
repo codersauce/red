@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::{
     buffer::BufferId,
     editing::{CharRange, MotionResolver, SelectionSet},
@@ -850,8 +852,7 @@ impl Editor {
             return false;
         }
         let targets = self.cursor_selections().selected_ranges();
-        let text = self.with_line_ending_near(text, self.buffer_line());
-        self.replace_multi_cursor_targets(targets, &text);
+        self.replace_multi_cursor_targets(targets, text);
         self.move_to_active_multi_cursor(true);
         true
     }
@@ -859,14 +860,7 @@ impl Editor {
     /// Inserts a register at every cursor, as a paste divides it.
     pub(super) fn insert_register_at_multi_cursors(&mut self, content: &Content) {
         let targets = self.cursor_selections().selected_ranges();
-        let line = self.buffer_line();
-        let adopt = |text: &String| self.with_line_ending_near(text, line).into_owned();
-        let content = Content {
-            kind: content.kind.clone(),
-            text: adopt(&content.text),
-            multi_cursor_segments: content.multi_cursor_segments.iter().map(adopt).collect(),
-        };
-        let pieces = content_pieces(&content, targets.len());
+        let pieces = content_pieces(content, targets.len());
         self.apply_multi_cursor_replacements(targets, pieces, Placement::Insert);
         self.move_to_active_multi_cursor(true);
     }
@@ -1168,7 +1162,15 @@ impl Editor {
             let start = target.start.saturating_add_signed(shift);
             if let Some(piece) = piece {
                 covered = target.end;
-                edits.push((target.text_range(self.current_buffer()), piece.text));
+                let target_range = target.text_range(self.current_buffer());
+                let (text, piece) = if matches!(placement, Placement::Insert) {
+                    let text = self.with_line_ending_near(piece.text, target_range.start.line);
+                    let chars = text.chars().count();
+                    (text, Piece { chars, ..piece })
+                } else {
+                    (Cow::Borrowed(piece.text), piece)
+                };
+                edits.push((target_range, text));
                 updated[index] = placement.range(start, piece);
                 if let Some(typed) = typed.get_mut(index) {
                     *typed += piece.chars;
@@ -1180,7 +1182,7 @@ impl Editor {
             }
         }
         for (range, text) in edits.into_iter().rev() {
-            self.replace_range(range, text);
+            self.replace_range(range, &text);
         }
         // The inserted scalars may compose with their neighbors. Resolve
         // normal-mode paste carets against the final grapheme boundaries.

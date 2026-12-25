@@ -516,6 +516,25 @@ async fn inserted_lines_follow_the_nearest_line_in_a_mixed_file() {
         type_keys(&mut editor, "a<Left><Right><C-r>c<Esc>").await;
         assert_eq!(editor.current_buffer().contents(), expected);
     }
+    // Each of several cursors has its own nearest line.
+    for (keys, expected) in [
+        (
+            "<C-n><C-n>a<C-r>c",
+            "onec1\n  c2\nc3 x\nonec1\r\n  c2\r\nc3 y\r\n",
+        ),
+        (
+            "<C-n><C-n>a<Paste>",
+            "onep1\n  p2\np3 x\nonep1\r\n  p2\r\np3 y\r\n",
+        ),
+        (
+            "<C-n><C-n>a<C-r>c<C-w>Z",
+            "onec1\n  c2\nZ x\nonec1\r\n  c2\r\nZ y\r\n",
+        ),
+    ] {
+        let mut editor = editor("one x\none y\r\n", (0, 0));
+        type_and_paste(&mut editor, keys).await;
+        assert_eq!(editor.current_buffer().contents(), expected, "{keys}");
+    }
 }
 
 #[tokio::test]
