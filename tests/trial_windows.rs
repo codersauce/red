@@ -119,7 +119,7 @@ fn keys_typed_while_red_starts() {
         },
     ];
     // The released version asks nothing, so only keys after its start are of interest.
-    let cases: Vec<Case> = if std::env::var_os("RED_TRIAL_PROGRAM").is_some() {
+    let mut cases: Vec<Case> = if std::env::var_os("RED_TRIAL_PROGRAM").is_some() {
         cases
             .into_iter()
             .filter(|case| case.during.is_empty() && !case.before)
@@ -127,6 +127,9 @@ fn keys_typed_while_red_starts() {
     } else {
         cases.into()
     };
+    if let Ok(only) = std::env::var("RED_TRIAL_CASE") {
+        cases.retain(|case| case.name == only);
+    }
     let folder = std::env::var_os("RED_TRIAL_OUT").map_or_else(std::env::temp_dir, PathBuf::from);
     std::fs::create_dir_all(&folder).unwrap();
     let results: Vec<_> = cases.iter().map(|case| run_case(case, &folder)).collect();

@@ -32,9 +32,19 @@ jobs:
           cache-targets: false
           cache-directories: target
       - name: Build
-        run: cargo test --locked --all-features --no-run --test trial_windows
+        shell: pwsh
+        run: |
+          cargo test --locked --all-features --no-run --test trial_windows 2>&1 | Tee-Object build.txt
+          if ($LASTEXITCODE) { exit 1 }
+          $line = Select-String -Path build.txt -Pattern 'Executable .*\((.*trial_windows.*\.exe)\)' | Select-Object -Last 1
+          New-Item -ItemType Directory tools | Out-Null
+          Copy-Item $line.Matches[0].Groups[1].Value tools/trial.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tools
+          path: tools
       - name: A larger stack for the debug build
-        run: python trial/stack.py target/debug/red.exe
+        run: python trial/stack.py target/debug/red.exe 16384
       - name: Keys while Red starts
         if: ${{ !cancelled() }}
         timeout-minutes: 6
@@ -42,8 +52,7 @@ jobs:
         env:
           RED_TRIAL_OUT: ${{ github.workspace }}\out-keys
         run: |
-          $test = Get-ChildItem target/debug/deps/trial_windows-*.exe | Select-Object -First 1
-          & $test --nocapture --test-threads=1
+          & tools/trial.exe --nocapture --test-threads=1
           exit $LASTEXITCODE
       - name: The same with the released version
         if: ${{ !cancelled() }}
@@ -55,8 +64,7 @@ jobs:
           gh release download v0.17.0 -p red-x86_64-pc-windows-msvc.zip -O released.zip
           Expand-Archive released.zip released
           $env:RED_TRIAL_PROGRAM = (Get-ChildItem released -Recurse -Filter red.exe | Select-Object -First 1).FullName
-          $test = Get-ChildItem target/debug/deps/trial_windows-*.exe | Select-Object -First 1
-          & $test --nocapture --test-threads=1 keys_typed_while_red_starts
+          & tools/trial.exe --nocapture --test-threads=1 keys_typed_while_red_starts
       - name: Red in real terminals
         if: ${{ !cancelled() }}
         timeout-minutes: 6
@@ -72,3 +80,63 @@ jobs:
             out
             out-keys
           retention-days: 7
+
+  # Does main overflow its stack when it saves, without the changes of the trial?
+  main:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [dev, release]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          shared-key: validation-${{ runner.os }}
+          cache-targets: false
+          cache-directories: target
+      - run: cargo build --locked --bin red --profile ${{ matrix.profile }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: main-${{ matrix.profile }}
+          path: target/${{ matrix.profile == 'dev' && 'debug' || 'release' }}/red.exe
+
+  stack:
+    needs: [windows, main]
+    if: ${{ !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: got
+      - name: Save a file with different stacks
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.17.0 -p red-x86_64-pc-windows-msvc.zip -O released.zip
+          Expand-Archive released.zip got/released
+          $env:RED_TRIAL_CASE = 'nothing, answered'
+          foreach ($name in 'released', 'main-release', 'main-dev') {
+            $program = (Get-ChildItem "got/$name" -Recurse -Filter red.exe | Select-Object -First 1).FullName
+            foreach ($size in 1024, 768, 512, 384, 256, 2048, 4096, 8192) {
+              if ($size -gt 1024 -and $name -ne 'main-dev') { continue }
+              python trial/stack.py $program $size | Out-Null
+              $env:RED_TRIAL_PROGRAM = $program
+              $told = & got/tools/trial.exe --nocapture --test-threads=1 keys_typed_while_red_starts 2>&1 | Out-String
+              $right = $told -match 'nothing, answered: ok'
+              $overflow = $told -match 'overflowed its stack'
+              Write-Host "STACK $name $size KB: saved $right, overflow $overflow"
+              if ($size -eq 1024) { Write-Host $told }
+            }
+          }
+          exit 0
