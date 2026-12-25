@@ -408,8 +408,9 @@ It cannot type into a terminal or read one, but the agent can. Ask for that and 
 | `Esc` | Close Flare. You are back where you were |
 
 It asks before it saves, deletes, quits, follows a link out of Red or runs a plugin's
-command. To agree to something you cannot take back, move to it and press `Enter`. If you
-go on typing in your file, Flare waits with its remaining steps until you are back.
+command. `y` agrees to a save. For a command that throws something away or comes from a
+plugin, move to it and press `Enter`. If you go on typing in your file, Flare waits with its
+remaining steps until you are back.
 
 Flare uses the agent you [configured](#agent-workflow), with a small model. With your
 question it sends:
