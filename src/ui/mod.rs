@@ -13,6 +13,7 @@ mod confirmation;
 mod copilot_signin;
 mod diagnostic_info;
 mod dialog;
+pub(crate) mod draft_images;
 mod file_picker;
 mod geometry;
 mod hover_info;
@@ -224,6 +225,15 @@ pub trait Component: Send {
     }
 
     fn composer_handle(&self) -> Option<ComposerHandle> {
+        None
+    }
+
+    /// The prompt for an agent, which takes images besides text.
+    fn agent_composer(&self) -> Option<&AgentComposer> {
+        None
+    }
+
+    fn agent_composer_mut(&mut self) -> Option<&mut AgentComposer> {
         None
     }
 

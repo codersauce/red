@@ -816,6 +816,7 @@ async fn direct_app_server_streams_and_routes_writes_to_the_host() {
             session_id,
             turn: TurnId::mint(),
             text: "update the file".to_string(),
+            images: Vec::new(),
             uri: "red-buffer://active".to_string(),
             context: "unsaved editor text".to_string(),
         })
@@ -1199,6 +1200,7 @@ async fn direct_app_server_lists_and_changes_conversation_models() {
             session_id: "model-thread".into(),
             turn: TurnId::mint(),
             text: "keep working".into(),
+            images: Vec::new(),
         })
         .await
         .unwrap();

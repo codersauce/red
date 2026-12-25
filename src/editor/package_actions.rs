@@ -19,6 +19,16 @@ impl Editor {
                         Vec::new()
                     }
                 };
+                if let Some(package) = manager
+                    .damaged()
+                    .ok()
+                    .and_then(|all| all.into_iter().next())
+                {
+                    self.set_legacy_message(Some(format!(
+                        "plugin package {} is damaged: {:#}",
+                        package.name, package.error
+                    )));
+                }
                 let items = plugin_manager_items(
                     &installed,
                     &self.plugin_catalog,

@@ -1,0 +1,225 @@
+//! Runs the real editor in a terminal of its own, to check how it ends and when it must not.
+#![cfg(unix)]
+
+use std::{
+    fs::File,
+    io::{Read as _, Write as _},
+    os::{
+        fd::{FromRawFd as _, OwnedFd},
+        unix::process::ExitStatusExt as _,
+    },
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use nix::{
+    sys::signal::{kill, Signal},
+    unistd::Pid,
+};
+
+const PATIENCE: Duration = Duration::from_secs(30);
+
+struct Terminal {
+    red: Child,
+    input: File,
+    screen: File,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Terminal {
+    fn start(home: &Path, folder: &Path, arguments: &[&str]) -> Self {
+        let config = home.join(".config/red");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("config.toml"), "").unwrap();
+        std::fs::write(
+            config.join("preferences.json"),
+            r#"{"last_seen_version":"0.17.0","welcome_completed":true}"#,
+        )
+        .unwrap();
+
+        let (mut master, mut slave) = (0, 0);
+        let mut size = libc::winsize {
+            ws_row: 30,
+            ws_col: 100,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: the pointers are valid for the call and the unused ones may be null.
+        let opened = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut size,
+            )
+        };
+        assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // SAFETY: openpty returned two new descriptors that nothing else owns.
+        let (master, slave) = unsafe {
+            (
+                File::from(OwnedFd::from_raw_fd(master)),
+                File::from(OwnedFd::from_raw_fd(slave)),
+            )
+        };
+
+        let stdio = || Stdio::from(slave.try_clone().unwrap());
+        let red = Command::new(env!("CARGO_BIN_EXE_red"))
+            .args(arguments)
+            .current_dir(folder)
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join(".config"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .env("XDG_STATE_HOME", home.join(".local/state"))
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("TERM", "xterm-256color")
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio())
+            .spawn()
+            .unwrap();
+
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = master.try_clone().unwrap();
+        let sink = output.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0; 4096];
+            while let Ok(read @ 1..) = reader.read(&mut chunk) {
+                sink.lock().unwrap().extend_from_slice(&chunk[..read]);
+            }
+        });
+        let terminal = Self {
+            red,
+            input: master,
+            screen: slave,
+            output,
+        };
+        terminal.wait_for("the first screen", |terminal| {
+            terminal.is_raw() && terminal.wrote("\x1b[?2026l")
+        });
+        terminal
+    }
+
+    fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !done(self) {
+            assert!(
+                start.elapsed() < PATIENCE,
+                "no {what}: {}",
+                String::from_utf8_lossy(&self.output.lock().unwrap()).escape_debug()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wrote(&self, text: &str) -> bool {
+        let output = self.output.lock().unwrap();
+        output
+            .windows(text.len())
+            .any(|window| window == text.as_bytes())
+    }
+
+    fn is_raw(&self) -> bool {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: termios is plain data and the descriptor is open.
+        let modes = unsafe {
+            let mut modes = std::mem::zeroed::<libc::termios>();
+            assert_eq!(libc::tcgetattr(self.screen.as_raw_fd(), &mut modes), 0);
+            modes
+        };
+        modes.c_lflag & libc::ICANON == 0
+    }
+
+    fn keys(&mut self, keys: &str) {
+        self.input.write_all(keys.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    fn end(&mut self) -> ExitStatus {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.red.try_wait().unwrap() {
+                return status;
+            }
+            assert!(start.elapsed() < PATIENCE, "the editor doesn't end");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.red.kill();
+        let _ = self.red.wait();
+    }
+}
+
+fn holds_text(folder: &Path, text: &str) -> bool {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                holds_text(&entry.path(), text)
+            } else {
+                std::fs::read(entry.path()).is_ok_and(|contents| {
+                    contents
+                        .windows(text.len())
+                        .any(|window| window == text.as_bytes())
+                })
+            }
+        })
+}
+
+#[test]
+fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
+    for signal in [Signal::SIGTERM, Signal::SIGHUP, Signal::SIGINT] {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
+        let mut terminal = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+        terminal.keys("iunsaved \x1b");
+        // Once this second file exists, the editor has also handled the typed text.
+        let ready = folder.path().join("ready.txt");
+        terminal.keys(":new\r");
+        terminal.keys(":w ready.txt\r");
+        terminal.wait_for("handled keys", |_| ready.exists());
+
+        kill(Pid::from_raw(terminal.red.id() as i32), signal).unwrap();
+
+        assert_eq!(terminal.end().signal(), Some(signal as i32));
+        assert!(!terminal.is_raw(), "{signal}: raw mode is still on");
+        for sequence in ["\x1b[?1049l", "\x1b[?25h", "\x1b[?1000l", "\x1b[?2004l"] {
+            terminal.wait_for(&format!("{sequence:?} after {signal}"), |terminal| {
+                terminal.wrote(sequence)
+            });
+        }
+        assert!(holds_text(home.path(), "unsaved one"), "{signal}");
+    }
+}
+
+#[test]
+fn a_deleted_start_folder_is_only_an_error() {
+    let home = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    let folder = parent.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "one\n").unwrap();
+    let mut terminal = Terminal::start(home.path(), &folder, &["a.txt"]);
+    std::fs::remove_dir_all(&folder).unwrap();
+
+    terminal.keys("\x10");
+    terminal.keys(":w new.txt\r");
+    terminal.keys(":saveas other.txt\r");
+    let kept = parent.path().join("kept.txt");
+    terminal.keys("istill \x1b");
+    terminal.keys(&format!(":w {}\r", kept.display()));
+    terminal.wait_for("saved text", |_| {
+        std::fs::read_to_string(&kept).is_ok_and(|text| text == "still one\n")
+    });
+    terminal.keys(":q!\r");
+    assert!(terminal.end().success());
+}

@@ -238,6 +238,10 @@ compatibility and checksums, and atomically replace the active package. Failed
 updates leave the previous installation intact, and successful updates preserve
 the package's enabled or disabled state.
 
+Red starts without a package that is damaged, for example because its manifest or
+its local checkout is gone, and reports it as a configuration problem. `red plugin
+list` shows such a package as `damaged`. Install it again or remove it.
+
 ## Manifest
 
 ```toml

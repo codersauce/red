@@ -272,6 +272,13 @@ impl Actor {
                 context.uri, context.text
             ));
         }
+        let message = super::content::user_message(
+            self.session.id.as_str(),
+            &id.to_string(),
+            text,
+            prompt.images,
+        )
+        .await;
         self.turn = Some(Running {
             id,
             accepted: false,
@@ -281,12 +288,7 @@ impl Actor {
             seen: HashSet::new(),
             answer: String::new(),
         });
-        self.process
-            .write(
-                json!({"type":"user","session_id":self.session.id,"parent_tool_use_id":null,
-            "uuid":id.to_string(),"message":{"role":"user","content":text}}),
-            )
-            .await
+        self.process.write(message).await
     }
 
     async fn stop(&mut self, id: TurnId) -> Result<()> {

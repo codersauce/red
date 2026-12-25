@@ -349,7 +349,7 @@ impl Editor {
                 bail!("Linked path is not a file: {}", path.display());
             }
             // Never use load_or_create: a missing link must not create an empty buffer.
-            let contents = std::fs::read_to_string(&path)
+            let contents = crate::file_io::read_text_file(&path)
                 .with_context(|| format!("Cannot read linked file: {}", path.display()))?;
             new_buffer.insert(Buffer::new(Some(path_string.clone()), contents))
         };
