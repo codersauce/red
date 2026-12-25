@@ -337,93 +337,9 @@ async fn codex(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result
     let input = &mut program.input;
     let output = &mut program.output;
     let cwd = program.directory.path();
-    let setup = tokio::time::timeout(SETUP_TIMEOUT, async {
-        codex::initialize(input, output).await?;
-        codex::write_message(input, &json!({"method": "initialized", "params": {}})).await?;
-        let config = codex::request(
-            input,
-            output,
-            json!({
-                "id": "red-config", "method": "config/read",
-                "params": {"includeLayers": false, "cwd": cwd},
-            }),
-            "red-config",
-        )
-        .await?;
-        let mut config = codex::restricted_config(&config, &Default::default())
-            .context("Codex could not restrict configured tools")?;
-        let requirements = codex::request(
-            input,
-            output,
-            json!({"id": "red-requirements", "method": "configRequirements/read"}),
-            "red-requirements",
-        )
-        .await?;
-        ensure!(
-            codex::required_hooks_mode(&requirements, &Default::default()) == Some(false),
-            "Your organization's Codex rules require hooks or extensions, which {NAME} runs without"
-        );
-        let models = codex::request(
-            input,
-            output,
-            json!({
-                "id": "red-models", "method": "model/list",
-                "params": {"limit": 100, "cursor": null, "includeHidden": false},
-            }),
-            "red-models",
-        )
-        .await?;
-        let models = models
-            .pointer("/result/data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let (model, effort) = codex_model(&models);
-        crate::log!(
-            "guide: codex offers {:?}, using {model:?} with effort {effort:?}",
-            models
-                .iter()
-                .filter_map(|model| model["model"].as_str())
-                .collect::<Vec<_>>()
-        );
-        if let Some(effort) = &effort {
-            config["model_reasoning_effort"] = json!(effort);
-        }
-        let mut params = json!({
-            "cwd": cwd, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
-            "environments": [], "dynamicTools": [], "config": config,
-            "baseInstructions": briefing, "serviceName": "red-guide",
-        });
-        if let Some(model) = &model {
-            params["model"] = json!(model);
-        }
-        let thread = codex::request(
-            input,
-            output,
-            json!({"id": "red-thread", "method": "thread/start", "params": params}),
-            "red-thread",
-        )
-        .await?;
-        let id = thread
-            .pointer("/result/thread/id")
-            .and_then(Value::as_str)
-            .context("Codex did not open a conversation")?
-            .to_string();
-        let model = thread
-            .pointer("/result/model")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .or(model)
-            .unwrap_or_default();
-        Ok::<_, anyhow::Error>((
-            id,
-            match effort {
-                Some(effort) => format!("{model} ({effort})"),
-                None => model,
-            },
-        ))
-    });
-    let (thread, model) = setup.await.context("Codex did not start in time")??;
+    let setup = open_codex_thread(input, output, cwd, briefing);
+    let setup = tokio::time::timeout(SETUP_TIMEOUT, setup).await;
+    let (thread, model) = setup.context("Codex did not start in time")??;
     let _ = speaker.heard.send(Heard::Ready(model));
 
     let mut lines = lines(program.output);
@@ -531,6 +447,100 @@ async fn codex(choice: &Choice, briefing: &str, speaker: &mut Speaker) -> Result
             () = silence_after(turn.is_some().then_some(SILENCE)) => bail!("Codex did not answer"),
         }
     }
+}
+
+/// Starts a conversation without tools, with the smallest model there is. Returns its id
+/// and the model.
+async fn open_codex_thread(
+    input: &mut ChildStdin,
+    output: &mut BufReader<ChildStdout>,
+    cwd: &Path,
+    briefing: &str,
+) -> Result<(String, String)> {
+    codex::initialize(input, output).await?;
+    codex::write_message(input, &json!({"method": "initialized", "params": {}})).await?;
+    let config = codex::request(
+        input,
+        output,
+        json!({
+            "id": "red-config", "method": "config/read",
+            "params": {"includeLayers": false, "cwd": cwd},
+        }),
+        "red-config",
+    )
+    .await?;
+    let mut config = codex::restricted_config(&config, &Default::default())
+        .context("Codex could not restrict configured tools")?;
+    let requirements = codex::request(
+        input,
+        output,
+        json!({"id": "red-requirements", "method": "configRequirements/read"}),
+        "red-requirements",
+    )
+    .await?;
+    ensure!(
+        codex::required_hooks_mode(&requirements, &Default::default()) == Some(false),
+        "Your organization's Codex rules require hooks or extensions, which {NAME} runs without"
+    );
+    let models = codex::request(
+        input,
+        output,
+        json!({
+            "id": "red-models", "method": "model/list",
+            "params": {"limit": 100, "cursor": null, "includeHidden": false},
+        }),
+        "red-models",
+    )
+    .await?;
+    let models = models
+        .pointer("/result/data")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let (model, effort) = codex_model(&models);
+    crate::log!(
+        "guide: codex offers {:?}, using {model:?} with effort {effort:?}",
+        models
+            .iter()
+            .filter_map(|model| model["model"].as_str())
+            .collect::<Vec<_>>()
+    );
+    if let Some(effort) = &effort {
+        config["model_reasoning_effort"] = json!(effort);
+    }
+    let mut params = json!({
+        "cwd": cwd, "ephemeral": true, "approvalPolicy": "never", "sandbox": "read-only",
+        "environments": [], "dynamicTools": [], "config": config,
+        "baseInstructions": briefing, "serviceName": "red-guide",
+    });
+    if let Some(model) = &model {
+        params["model"] = json!(model);
+    }
+    let thread = codex::request(
+        input,
+        output,
+        json!({"id": "red-thread", "method": "thread/start", "params": params}),
+        "red-thread",
+    )
+    .await?;
+    let id = thread
+        .pointer("/result/thread/id")
+        .and_then(Value::as_str)
+        .context("Codex did not open a conversation")?
+        .to_string();
+    let model = thread
+        .pointer("/result/model")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or(model)
+        .unwrap_or_default();
+    Ok((
+        id,
+        match effort {
+            Some(effort) => format!("{model} ({effort})"),
+            None => model,
+        },
+    ))
 }
 
 async fn stop_codex(input: &mut ChildStdin, number: u64, thread: &str, turn: &str) -> Result<()> {
