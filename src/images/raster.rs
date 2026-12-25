@@ -147,6 +147,13 @@ pub(crate) fn graphics_pixel_size(
     fit_inside(image.width, image.height, max_w, max_h)
 }
 
+/// Pixel size of a Sixel image. A terminal draws its pixels one to one, so it has to
+/// fill the cells itself.
+pub(crate) fn sixel_pixel_size(cols: u16, rows: u16, cell: CellPixels) -> (u32, u32) {
+    let pixels = |cells: u16, size: u16| (u32::from(cells) * u32::from(size)).clamp(1, 4096);
+    (pixels(cols, cell.width), pixels(rows, cell.height))
+}
+
 /// One text cell. Quadrant block elements (same Unicode block as `▀`) give a
 /// 2×2 sample. Sextants stay unused: the Legacy Computing block is missing
 /// from many fonts, including some Nerd Fonts.
@@ -278,8 +285,7 @@ pub(crate) fn resample_rgba(image: &DecodedImage, width: u32, height: u32) -> Ve
     else {
         return nearest_rgba(image, width, height);
     };
-    // Lanczos when shrinking, Catmull-Rom if a caller ever asks for a larger
-    // raster. Graphics payloads only shrink.
+    // Lanczos when shrinking, Catmull-Rom for a larger raster. Only Sixel needs that.
     let filter = if width < image.width || height < image.height {
         image::imageops::FilterType::Lanczos3
     } else {
@@ -360,6 +366,9 @@ mod tests {
         let cell = CellPixels::measured(10, 20);
         // 4 columns by 2 rows are 40x40 pixels, which fit the image as 40x20.
         assert_eq!(graphics_pixel_size(&image, 4, 2, cell), (40, 20));
+        // Nothing scales a Sixel image, so it has the size of its cells, also if that is
+        // more than its own.
+        assert_eq!(sixel_pixel_size(20, 5, cell), (200, 100));
     }
 
     #[test]
