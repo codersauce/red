@@ -22,6 +22,8 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 use once_cell::sync::OnceCell;
 use serde::Serialize;
 
+use crate::{local_walk, utils::git_stays_local};
+
 const MAX_INDEXED_PATHS: usize = 100_000;
 const MAX_TREE_SEARCH_MATCHES: usize = 48;
 const FILENAME_MATCH_BONUS: i64 = 120;
@@ -157,7 +159,7 @@ pub(crate) fn discover_workspace_paths(
 
     let mut entries = Vec::new();
     let mut truncated = false;
-    for result in builder.build() {
+    for result in local_walk::walk(builder, root, !options.ignored, not_vcs_metadata) {
         let entry = match result {
             Err(error) if skip_walk_error(&error, root) => continue,
             result => result.with_context(|| format!("failed to walk {}", root.display()))?,
@@ -213,9 +215,7 @@ fn workspace_walker(root: &Path, options: WorkspacePathOptions) -> WalkBuilder {
         .ignore(honor_ignores)
         .git_ignore(honor_ignores)
         .git_global(honor_ignores)
-        .git_exclude(honor_ignores && crate::utils::git_stays_local(root))
-        .follow_links(false)
-        .filter_entry(not_vcs_metadata);
+        .follow_links(false);
     builder
 }
 
@@ -241,11 +241,17 @@ pub(crate) fn stream_workspace_files(
             max_entries: None,
         },
     );
-    builder.threads(
-        std::thread::available_parallelism()
-            .map_or(2, usize::from)
-            .min(8),
-    );
+    let excludes = !ignored && git_stays_local(root);
+    builder
+        .git_exclude(excludes)
+        .filter_entry(move |entry| {
+            not_vcs_metadata(entry) && (!excludes || local_walk::enters(entry))
+        })
+        .threads(
+            std::thread::available_parallelism()
+                .map_or(2, usize::from)
+                .min(8),
+        );
     let walker = builder.build_parallel();
     let (sender, receiver) = mpsc::sync_channel(8);
     std::thread::scope(|scope| {

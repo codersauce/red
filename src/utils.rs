@@ -286,6 +286,11 @@ pub(crate) fn git_stays_local(directory: &Path) -> bool {
     })
 }
 
+/// Whether `folder` is a checkout with a local repository, or none at all.
+pub(crate) fn is_local_checkout(folder: &Path) -> bool {
+    !folder.join(".git").exists() || has_local_repository(folder)
+}
+
 fn has_local_repository(checkout: &Path) -> bool {
     git_directory(checkout)
         .and_then(|directory| git_common_directory(&directory))

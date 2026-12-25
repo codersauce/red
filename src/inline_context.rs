@@ -261,16 +261,12 @@ impl InlineContextSnapshot {
         let started = Instant::now();
         let mut files = BTreeSet::new();
         let mut truncated = false;
-        for (index, entry) in ignore::WalkBuilder::new(&self.root)
-            .git_exclude(crate::utils::git_stays_local(&self.root))
-            .follow_links(false)
-            .hidden(false)
-            .filter_entry(|entry| {
-                !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
-            })
-            .build()
-            .enumerate()
-        {
+        let mut builder = ignore::WalkBuilder::new(&self.root);
+        builder.follow_links(false).hidden(false);
+        let entries = crate::local_walk::walk(builder, &self.root, true, |entry| {
+            !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
+        });
+        for (index, entry) in entries.enumerate() {
             if index >= 65_536
                 || started.elapsed() >= Duration::from_secs(5)
                 || files.len() >= MAX_FILES

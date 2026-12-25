@@ -436,13 +436,12 @@ pub fn files_defining(
 
 fn workspace_files(root: &Path, registry: &LanguageRegistry, stop: &AtomicBool) -> Vec<PathBuf> {
     let mut files = Vec::new();
-    let walker = ignore::WalkBuilder::new(root)
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
         .standard_filters(true)
-        .git_exclude(crate::utils::git_stays_local(root))
         .hidden(true)
-        .max_depth(Some(16))
-        .build();
-    for entry in walker.flatten() {
+        .max_depth(Some(16));
+    for entry in crate::local_walk::walk(builder, root, true, |_| true).flatten() {
         if stop.load(Ordering::Relaxed) {
             break;
         }

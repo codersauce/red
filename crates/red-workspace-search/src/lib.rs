@@ -1,6 +1,7 @@
 //! Workspace content search with an FFF index and byte-accurate line matching.
 mod index;
 mod stamp;
+pub mod walk;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -29,16 +30,42 @@ pub struct Visibility {
     pub follow: bool,
 }
 
+/// The checkouts whose files a search shows, and whose exclude lists it uses.
+#[derive(Clone, Copy)]
+pub struct Checkouts {
+    /// Whether the lists of the folder to search, and of those around it, count.
+    pub around: fn(&Path) -> bool,
+    /// Whether a search with lists goes into a folder.
+    pub enters: fn(&Path) -> bool,
+}
+
+impl Default for Checkouts {
+    fn default() -> Self {
+        Self {
+            around: |_| true,
+            enters: |_| true,
+        }
+    }
+}
+
+impl Checkouts {
+    fn folders(self, excludes: bool) -> impl Fn(&DirEntry) -> bool + Send + Sync + 'static {
+        move |folder| !excludes || (self.enters)(folder.path())
+    }
+}
+
+fn is_no_repository(entry: &DirEntry) -> bool {
+    entry.depth() == 0 || (entry.file_name() != ".git" && entry.file_name() != ".bare")
+}
+
 impl Visibility {
-    fn walker(self, root: &Path) -> WalkBuilder {
+    fn walker(self, root: &Path, excludes: bool) -> WalkBuilder {
         let mut builder = WalkBuilder::new(root);
         builder
             .standard_filters(!self.ignored)
+            .git_exclude(excludes)
             .hidden(!self.hidden)
-            .follow_links(self.follow)
-            .filter_entry(|entry| {
-                entry.depth() == 0 || (entry.file_name() != ".git" && entry.file_name() != ".bare")
-            });
+            .follow_links(self.follow);
         if !self.ignored {
             builder.add_custom_ignore_filename(".rgignore");
         }
@@ -74,9 +101,17 @@ pub struct Outcome {
 #[derive(Default)]
 pub struct WorkspaceSearch {
     index: index::Cache,
+    checkouts: Checkouts,
 }
 
 impl WorkspaceSearch {
+    pub fn new(checkouts: Checkouts) -> Self {
+        Self {
+            checkouts,
+            ..Self::default()
+        }
+    }
+
     /// Search under the captured cwd. Call from one background worker per editor.
     pub fn search(&mut self, root: &Path, query: &Query, cancel: &AtomicBool) -> Result<Outcome> {
         self.search_with_preview(root, query, cancel, |_| {})
@@ -100,7 +135,7 @@ impl WorkspaceSearch {
             .ban_byte(Some(0))
             .fixed_strings(!query.regex)
             .build(&query.pattern)?;
-        let index = self.index.get(root, query.visibility)?;
+        let index = self.index.get(root, query.visibility, self.checkouts)?;
         let search = SearchRun {
             root,
             matcher,
@@ -113,7 +148,12 @@ impl WorkspaceSearch {
                 ..Outcome::default()
             }),
         };
-        let mut walker = query.visibility.walker(root);
+        let excludes = !query.visibility.ignored && (self.checkouts.around)(root);
+        let enters = self.checkouts.folders(excludes);
+        let mut walker = query.visibility.walker(root, excludes);
+        walker.filter_entry(move |entry| {
+            is_no_repository(entry) && (!walk::is_folder(entry) || enters(entry))
+        });
         walker.threads(std::thread::available_parallelism().map_or(2, |n| n.get().min(8)));
         walker.build_parallel().run(|| {
             let search = &search;

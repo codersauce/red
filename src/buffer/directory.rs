@@ -44,22 +44,18 @@ pub(crate) fn scan(
 
     let mut builder = ignore::WalkBuilder::new(scan_path);
     builder
-        .max_depth(Some(1))
         .hidden(false)
         .ignore(filtered)
         .git_ignore(filtered)
         .git_global(filtered)
-        .git_exclude(filtered && crate::utils::git_stays_local(scan_path))
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            !filtered
-                || entry.depth() == 0
-                || !matches!(entry.file_name().to_str(), Some(".git" | ".bare"))
-        });
+        .follow_links(false);
+    let listed = crate::local_walk::list(builder, scan_path, filtered, move |entry| {
+        !filtered || !matches!(entry.file_name().to_str(), Some(".git" | ".bare"))
+    });
 
     let mut entries = Vec::new();
     let mut scan_error = None;
-    for result in builder.build() {
+    for result in listed {
         let entry = match result {
             Ok(entry) if entry.depth() > 0 => entry,
             Ok(_) => continue,

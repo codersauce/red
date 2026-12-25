@@ -62,6 +62,7 @@ pub mod language;
 pub mod language_tools;
 mod learn;
 mod local_paths;
+mod local_walk;
 pub mod logger;
 pub mod lsp;
 pub mod markdown_fence;
