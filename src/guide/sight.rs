@@ -44,7 +44,7 @@ impl Catalog {
                 (mode, entry.key, entry.label)
             })
             .collect();
-        let mut known_keys = HashSet::from([KEY.to_string(), "Alt-/".into(), "Esc".into()]);
+        let mut known_keys = HashSet::from([KEY, "Alt-/", "Esc", "u"].map(String::from));
         for (_, key, _) in &bindings {
             // Every prefix counts: "press `Ctrl-w`, then a letter" is a true statement.
             let mut path = String::new();
@@ -106,8 +106,10 @@ impl Catalog {
         };
         // A marker inside or outside code ticks ends up as code either way.
         let text = MARKER.replace_all(text, |found: &regex::Captures<'_>| {
-            self.way(&found[1])
-                .map_or_else(|| "the Alt-x menu".to_string(), |way| format!("`{way}`"))
+            // Models also write a key itself there, such as the `u` that takes it back.
+            let key = || self.knows_key(&found[1]).then(|| found[1].to_string());
+            let way = self.way(&found[1]).or_else(key);
+            way.map_or_else(|| "the Alt-x menu".to_string(), |way| format!("`{way}`"))
         });
         let mut invented = 0;
         let checked = CODE.replace_all(&text, |found: &regex::Captures<'_>| {
@@ -554,6 +556,14 @@ mod tests {
         assert_eq!(
             catalog.fill_in("Use {key:window.move_to_right} next time."),
             ("Use `Ctrl-w L` next time.".into(), 0)
+        );
+        assert_eq!(
+            catalog.fill_in("Press {key:u} or {key:Ctrl-w} to go on."),
+            ("Press `u` or `Ctrl-w` to go on.".into(), 0)
+        );
+        assert_eq!(
+            catalog.fill_in("Try {key:Ctrl-Alt-9}.").0,
+            "Try the Alt-x menu."
         );
         // Still streaming in.
         assert_eq!(catalog.fill_in("Use {key:window.mo").0, "Use");
