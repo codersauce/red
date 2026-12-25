@@ -264,23 +264,27 @@ impl TerminalPane {
     }
 }
 
-/// The word that names the program of a command line. Never a part of an assignment
-/// before it, as in `TOKEN=secret npm start`: names are shown, and agents see them.
+/// The word that names the program of a command line. Names are shown, and agents see
+/// them, so it must never be a part of anything else, such as `secret` in
+/// `TOKEN=secret npm start`. `None` if that is not certain.
 fn program_word(line: &str) -> Option<String> {
-    let first = line.split_whitespace().next()?;
-    if !first.contains('=') {
-        return Some(first.to_string());
-    }
+    // Only a shell can tell where a word ends that has one of these in it.
+    let is_plain = |word: &str| !word.contains([';', '&', '|', '<', '>', '(', ')', '`', '$', '\\']);
     let is_name = |name: &str| {
         let name = name.trim_end_matches('+');
         !name.is_empty()
             && !name.starts_with(|c: char| c.is_ascii_digit())
             && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
     };
+    let first = line.split_whitespace().next()?;
+    if !first.contains(['=', '\'', '"']) {
+        return is_plain(first).then(|| first.to_string());
+    }
     for word in shlex::split(line)? {
+        if !is_plain(&word) {
+            return None;
+        }
         match word.split_once('=') {
-            // Without a shell, nobody knows where these values end.
-            Some((_, value)) if value.contains(['(', '`']) => return None,
             Some((name, _)) if is_name(name) => {}
             Some(_) => return None,
             None => return Some(word),
@@ -324,14 +328,17 @@ impl TerminalManager {
         let Some(pane) = self.pane(id) else {
             return;
         };
-        let program = pane.command.as_deref().and_then(|line| {
+        let program = |line: &str| {
             let word = program_word(line)?;
             let word = word.rsplit('/').next()?;
             let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
             let word: String = word.chars().filter(|c| is_plain(*c)).take(16).collect();
             (!word.is_empty()).then_some(word)
-        });
-        let base = program.unwrap_or_else(|| "shell".to_string());
+        };
+        let base = match pane.command.as_deref() {
+            Some(line) => program(line).unwrap_or_else(|| "terminal".to_string()),
+            None => "shell".to_string(),
+        };
         let handle = std::iter::once(base.clone())
             .chain((2..).map(|number| format!("{base}-{number}")))
             .find(|handle| {

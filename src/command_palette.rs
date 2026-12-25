@@ -141,8 +141,10 @@ pub(crate) struct CommandPaletteEntry {
 /// by it whether to act at once or to ask first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Effect {
-    /// Windows, focus or display. Nothing the user made is at stake.
+    /// Display or layout. The next command still acts on the same text.
     Looks,
+    /// Another window or pane gets the focus, so the next command acts there.
+    Focuses,
     /// Display as well, and running it again takes it back.
     Toggles,
     /// The cursor, or which file a window shows.
@@ -1177,7 +1179,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.new_horizontal",
-            Effect::Looks,
+            Effect::Focuses,
             "New buffer in horizontal split",
             "Window",
             "Create a horizontal split containing an empty, unnamed buffer",
@@ -1187,7 +1189,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.new_vertical",
-            Effect::Looks,
+            Effect::Focuses,
             "New buffer in vertical split",
             "Window",
             "Create a vertical split containing an empty, unnamed buffer",
@@ -1197,7 +1199,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.split_horizontal",
-            Effect::Looks,
+            Effect::Focuses,
             "Split horizontally",
             "Window",
             "Create a horizontal split",
@@ -1207,7 +1209,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.split_vertical",
-            Effect::Looks,
+            Effect::Focuses,
             "Split vertically",
             "Window",
             "Create a vertical split",
@@ -1217,7 +1219,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.close",
-            Effect::Looks,
+            Effect::Focuses,
             "Close window",
             "Window",
             "Close the active split",
@@ -1237,7 +1239,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.next",
-            Effect::Looks,
+            Effect::Focuses,
             "Next window",
             "Window",
             "Focus the next split",
@@ -1247,7 +1249,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.previous",
-            Effect::Looks,
+            Effect::Focuses,
             "Previous window",
             "Window",
             "Focus the previous split",
@@ -1257,7 +1259,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.left",
-            Effect::Looks,
+            Effect::Focuses,
             "Focus window left",
             "Window",
             "Move focus to the split on the left",
@@ -1267,7 +1269,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.down",
-            Effect::Looks,
+            Effect::Focuses,
             "Focus window below",
             "Window",
             "Move focus to the split below",
@@ -1277,7 +1279,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.up",
-            Effect::Looks,
+            Effect::Focuses,
             "Focus window above",
             "Window",
             "Move focus to the split above",
@@ -1287,7 +1289,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "window.right",
-            Effect::Looks,
+            Effect::Focuses,
             "Focus window right",
             "Window",
             "Move focus to the split on the right",
@@ -1447,7 +1449,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "terminal.toggle",
-            Effect::Looks,
+            Effect::Focuses,
             "Toggle terminal",
             "Terminal",
             "Jump to the last terminal, or back to where you were",
@@ -1457,7 +1459,7 @@ fn builtin_commands() -> Vec<BuiltinCommand> {
         ),
         builtin(
             "terminal.new",
-            Effect::Looks,
+            Effect::Focuses,
             "New terminal",
             "Terminal",
             "Open a shell in a new window",

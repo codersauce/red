@@ -115,7 +115,7 @@ pub(crate) fn takes(id: &str) -> Takes {
 pub(crate) fn focus_after(id: &str, effect: Option<Effect>) -> FocusAfter {
     SPECIAL.iter().find(|reach| reach.id == id).map_or(
         match effect {
-            Some(Effect::Looks | Effect::Moves) => FocusAfter::Moves,
+            Some(Effect::Looks | Effect::Focuses | Effect::Moves) => FocusAfter::Moves,
             Some(Effect::Opens) => FocusAfter::Menu,
             Some(Effect::Toggles | Effect::Edits | Effect::Lasts | Effect::Discards) | None => {
                 FocusAfter::Kept
@@ -131,11 +131,22 @@ pub(crate) fn focus_after(id: &str, effect: Option<Effect>) -> FocusAfter {
 /// the cases that depend on what is open.
 pub(crate) fn asks_first(effect: Option<Effect>) -> bool {
     match effect {
-        Some(Effect::Looks | Effect::Toggles | Effect::Moves | Effect::Edits | Effect::Opens) => {
-            false
-        }
+        Some(
+            Effect::Looks
+            | Effect::Focuses
+            | Effect::Toggles
+            | Effect::Moves
+            | Effect::Edits
+            | Effect::Opens,
+        ) => false,
         Some(Effect::Lasts | Effect::Discards) | None => true,
     }
+}
+
+/// Whether the steps after a command act somewhere else when it worked.
+pub(crate) fn leads_elsewhere(id: &str, effect: Option<Effect>) -> bool {
+    matches!(effect, Some(Effect::Focuses | Effect::Moves))
+        || [FOCUS, GO_TO, "window.only", "window.toggle_zoom"].contains(&id)
 }
 
 /// One command the assistant asked for. The editor looks it up in the table.

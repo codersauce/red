@@ -138,6 +138,8 @@ impl Harness {
     async fn short_key(&mut self, c: char) {
         self.chars(&c.to_string()).await;
         tokio::time::sleep(KEY_OR_WORD).await;
+        // Red looks for more input once more before it takes the key as a shortcut.
+        self.settle().await;
         self.settle().await;
     }
 
@@ -656,6 +658,7 @@ impl Harness {
     async fn choose_yes(&mut self) {
         tokio::time::sleep(Duration::from_millis(400)).await;
         self.press(KeyCode::Right, KeyModifiers::NONE).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
         self.press(KeyCode::Enter, KeyModifiers::NONE).await;
     }
 }
@@ -1704,6 +1707,7 @@ async fn unsaved_work_is_thrown_away_only_by_moving_to_it_and_enter() {
     }
     h.pause(Duration::from_millis(800)).await;
     assert!(!h.quits_on(KeyCode::Right).await);
+    h.pause(Duration::from_millis(300)).await;
     assert!(h.quits_on(KeyCode::Enter).await, "{:#?}", h.rows());
 }
 
@@ -1766,11 +1770,14 @@ async fn a_long_question_starts_with_the_worst_and_hides_nothing() {
     let mut h = Harness::new();
     h.screen = RenderBuffer::new(WIDTH, 20, &Style::default());
     h.event(Event::Resize(WIDTH as u16, 20)).await;
+    h.show(
+        "/private/place/source.rs",
+        "fn a() {}\nfn b() {}\nfn c() {}\n",
+    )
+    .await;
     h.run(Action::JoinLines(2)).await;
     h.ask("tidy up").await;
-    let filler: String = (0..9)
-        .map(|n| format!(">do cursor.go_to | {}\n>do edit.comment\n", n % 2 + 1))
-        .collect();
+    let filler = ">do cursor.go_to | 1\n>do edit.comment\n".repeat(9);
     h.answer(&format!(
         ">do panel.layout_reset\n{filler}>do file.force_quit\nDone."
     ))
@@ -1780,7 +1787,7 @@ async fn a_long_question_starts_with_the_worst_and_hides_nothing() {
         let found = rows.iter().position(|row| row.contains(text));
         found.unwrap_or_else(|| panic!("no {text:?} in {rows:#?}"))
     };
-    let lost = row("Unsaved changes are lost: source.txt");
+    let lost = row("Unsaved changes are lost: source.rs");
     assert!(lost < row("Everything, in this order"), "{rows:#?}");
     assert!(h.shows("Force quit"), "{rows:#?}");
     assert!(h.shows("more line"), "{rows:#?}");
@@ -1788,6 +1795,7 @@ async fn a_long_question_starts_with_the_worst_and_hides_nothing() {
     // Going on to the end is part of agreeing.
     h.pause(Duration::from_millis(800)).await;
     assert!(!h.quits_on(KeyCode::Right).await);
+    h.pause(Duration::from_millis(300)).await;
     assert!(!h.quits_on(KeyCode::Enter).await);
     assert!(h.editor.guide.asking.is_some());
     for _ in 0..5 {
@@ -1816,7 +1824,14 @@ async fn no_part_of_an_assignment_reaches_the_model() {
     for (command, name) in [
         ("TOKEN=s3cretvalue sleep 5", "@sleep"),
         ("TOKEN='s3cret value' PORT=1 sleep 5", "@sleep"),
-        ("TOKEN=$(echo s3cret) sleep 5", "@shell"),
+        ("TOKEN=$(echo s3cret) sleep 5", "@terminal"),
+        ("TOKEN=x;login s3cret", "@terminal"),
+        ("TOKEN=x login;s3cret", "@terminal"),
+        ("login<s3cret", "@terminal"),
+        ("TOKEN=x && login s3cret", "@terminal"),
+        ("TOKEN='s3cret;s3cret' sleep 5", "@terminal"),
+        ("TOKEN=\"s3cret", "@terminal"),
+        ("/usr/bin/env sleep 5", "@env"),
         ("env TOKEN=s3cretvalue sleep 5", "@env"),
     ] {
         let mut h = Harness::new();
@@ -2048,4 +2063,396 @@ async fn the_user_resizes_with_the_keys_that_flare_would_take() {
         assert!(h.editor.pane_resize_mode.is_none());
         assert!(h.editor.guide_has_keyboard());
     }
+}
+
+// Steps that did not work --------------------------------------------------------
+
+impl Harness {
+    /// Ends the wait for a language server that will never answer.
+    async fn give_up_waiting(&mut self) {
+        while let Some(late) = &mut self.editor.guide.late {
+            late.until = Instant::now();
+            self.settle().await;
+        }
+    }
+
+    async fn show(&mut self, name: &str, text: &str) {
+        let index = self
+            .editor
+            .buffer_manager
+            .add_buffer(Buffer::new(Some(name.into()), text.into()));
+        self.editor
+            .set_current_buffer(&mut self.screen, index)
+            .await
+            .unwrap();
+        self.settle().await;
+    }
+
+    fn commands(&self) -> Vec<CommandPaletteEntry> {
+        self.editor.guide.catalog.commands.clone()
+    }
+
+    fn active(&self) -> u64 {
+        self.editor
+            .window_manager
+            .active_stable_window_id()
+            .unwrap()
+            .0
+    }
+}
+
+/// Two files side by side. Returns their windows, the right one active.
+async fn two_files() -> (Harness, u64, u64) {
+    let mut h = Harness::with_config(|config| config.wrap_window_navigation = Some(false));
+    h.show("/private/place/left.txt", "one\ntwo\nthree\n").await;
+    let left = h.active();
+    h.run(Action::SplitVertical).await;
+    h.show("/private/place/right.txt", "four\nfive\nsix\n")
+        .await;
+    let right = h.active();
+    assert_ne!(left, right);
+    (h, left, right)
+}
+
+/// The next step acts where the last one left the focus and the cursor. So a command
+/// that moves them has to say so in the table: `Focuses` or `Moves`.
+#[tokio::test]
+async fn a_command_that_moves_the_place_of_the_next_step_says_so() {
+    let code = "fn a() {}\n\nfn b() { a(); }\n\nfn c() { a(); }\n\nfn d() { a(); }\n";
+    let mut tried = 0;
+    for entry in Harness::new().commands() {
+        if !matches!(entry.effect, Some(Effect::Looks | Effect::Toggles)) {
+            continue;
+        }
+        // Something is on every side: windows, buffers and definitions.
+        let mut h = Harness::new();
+        h.show("/private/place/other.rs", code).await;
+        h.show("/private/place/code.rs", code).await;
+        h.run(Action::SplitVertical).await;
+        h.run(Action::SplitVertical).await;
+        h.run(Action::MoveWindowLeft).await;
+        h.run(Action::SplitHorizontal).await;
+        h.run(Action::SplitHorizontal).await;
+        h.run(Action::MoveWindowUp).await;
+        h.run(Action::MoveTo(9, 5)).await;
+        h.settle().await;
+        for direction in [
+            Direction::Left,
+            Direction::Right,
+            Direction::Up,
+            Direction::Down,
+        ] {
+            let windows = &h.editor.window_manager;
+            assert!(windows.find_window_in_direction(direction).is_some());
+        }
+        let place = h.editor.guide_place();
+        h.run(entry.action.clone()).await;
+        assert_eq!(h.editor.guide_place(), place, "{}", entry.id);
+        tried += 1;
+    }
+    assert!(tried > 25, "{tried}");
+}
+
+/// For every command that runs at once, also one that is added later: nothing changes
+/// after it if it did not work.
+#[tokio::test]
+async fn no_command_that_failed_lets_the_next_step_change_something() {
+    let mut withheld = Vec::new();
+    for entry in Harness::new().commands() {
+        if reach::asks_first(entry.effect) || entry.id == sight::OWN_COMMAND {
+            continue;
+        }
+        // There is nowhere to go: one window, one file and nothing in it to find.
+        let mut h = Harness::with_config(|config| config.wrap_window_navigation = Some(false));
+        let file = h.active();
+        let before = h.text(file);
+        let place = h.editor.guide_place();
+        h.ask("x").await;
+        h.answer(&format!(">do {}\n>do edit.join 2\nDone.", entry.id))
+            .await;
+        h.give_up_waiting().await;
+        let fact = h.editor.guide.layer.exchange.facts[0].clone();
+        let changed = h.text(file) != before;
+        if !fact.done && !fact.already {
+            assert!(!changed, "{}: {fact:?}", entry.id);
+            withheld.push(entry.id.clone());
+        }
+        if reach::leads_elsewhere(&entry.id, entry.effect) && !fact.already {
+            let moved = h.editor.guide_place() != place;
+            assert!(moved || !changed, "{}: {fact:?}", entry.id);
+        }
+    }
+    for id in [
+        "window.next",
+        "window.previous",
+        "window.left",
+        "window.right",
+        "window.up",
+        "window.down",
+        "window.close",
+        "buffer.next",
+        "buffer.previous",
+        "syntax.next_function",
+        "syntax.previous_call",
+        "lsp.definition",
+        "lsp.next_diagnostic",
+        "editor.follow_link",
+        "editor.follow_link_in_split",
+        "edit.undo",
+    ] {
+        assert!(withheld.iter().any(|one| one == id), "{id}: {withheld:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_edit_follows_the_focus_or_does_not_happen() {
+    let (mut h, left, right) = two_files().await;
+    let texts = |h: &Harness| (h.text(left), h.text(right));
+    let before = texts(&h);
+    let windows = h.geometry();
+    // Named windows count too: going to it first is not yet moving to the right of it.
+    for step in ["window.right", &format!("window.right w{right}")] {
+        for from in [left, right] {
+            if from == left && step == "window.right" {
+                continue;
+            }
+            h.editor.focus_target(&FocusTarget::Window(WindowId(from)));
+            h.ask("x").await;
+            h.answer(&format!(
+                ">do {step}\n>do edit.join 2\n>do window.close\nDone."
+            ))
+            .await;
+            assert_eq!(texts(&h), before, "{step}: {:#?}", h.rows());
+            assert_eq!(h.geometry(), windows, "{step}: {:#?}", h.rows());
+            assert_eq!(h.active(), from, "{step}");
+            assert!(h.shows("no window to the right"), "{:#?}", h.rows());
+            assert!(h.shows("because of the step before"), "{:#?}", h.rows());
+        }
+    }
+
+    h.editor.focus_target(&FocusTarget::Window(WindowId(right)));
+    h.ask("x").await;
+    h.answer(">do window.left\n>do edit.join 2\nDone.").await;
+    assert_eq!(h.text(left), "one two\nthree\n", "{:#?}", h.rows());
+    assert_eq!(h.text(right), before.1);
+}
+
+#[tokio::test]
+async fn what_was_so_already_does_not_stop_the_next_step() {
+    for step in ["view.enable_wrap", "window.only", "window.focus"] {
+        let mut h = Harness::new();
+        h.run(Action::SetWrap(true)).await;
+        let file = h.active();
+        h.ask("x").await;
+        let window = if step == "window.focus" {
+            format!(" w{file}")
+        } else {
+            String::new()
+        };
+        h.answer(&format!(">do {step}{window}\n>do edit.join 2\nDone."))
+            .await;
+        assert_eq!(h.text(file).lines().count(), 1, "{step}: {:#?}", h.rows());
+    }
+}
+
+#[tokio::test]
+async fn a_line_that_the_file_does_not_have_is_no_place_to_edit() {
+    let (mut h, _, right) = two_files().await;
+    let before = h.text(right);
+    h.ask("x").await;
+    h.answer(">do cursor.go_to | 500\n>do edit.comment\n>do edit.join 2\nDone.")
+        .await;
+    assert_eq!(h.text(right), before);
+    assert!(h.shows("has no line 500"), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn an_approved_edit_acts_where_the_step_before_it_went() {
+    for works in [true, false] {
+        let (mut h, left, right) = two_files().await;
+        let before = (h.text(left), h.text(right));
+        let step = if works { "window.left" } else { "window.right" };
+        h.ask("x").await;
+        h.answer(&format!(
+            ">do panel.layout_reset\n>do {step}\n>do edit.join 2\nDone."
+        ))
+        .await;
+        assert!(h.shows("in the file that it goes to"), "{:#?}", h.rows());
+        h.say_yes().await;
+        assert_eq!(h.text(right), before.1, "{:#?}", h.rows());
+        assert_eq!(h.text(left) != before.0, works, "{:#?}", h.rows());
+    }
+}
+
+/// A terminal beside the file is no reason to edit the file that the focus just left.
+#[tokio::test]
+async fn an_edit_needs_a_file_after_the_focus_went_to_a_terminal() {
+    let (mut h, file) = with_code().await;
+    let before = h.text(file);
+    let terminal = h.terminal().handle;
+    h.editor.focus_target(&FocusTarget::Window(WindowId(file)));
+    h.ask("x").await;
+    h.answer(&format!(
+        ">do window.focus w{terminal}\n>do edit.comment\nDone."
+    ))
+    .await;
+    assert_eq!(h.text(file), before);
+    assert!(h.shows("not done, because the focus is"), "{:#?}", h.rows());
+
+    // Opening a terminal is not about where to edit.
+    let mut h = Harness::new();
+    let file = h.active();
+    h.ask("x").await;
+    h.answer(">do terminal.new right\n>do edit.join 2\nDone.")
+        .await;
+    assert_eq!(h.text(file).lines().count(), 1, "{:#?}", h.rows());
+}
+
+/// An agent or a language server can change a file while red is asking.
+#[tokio::test]
+async fn unsaved_work_that_came_after_the_question_is_asked_about_too() {
+    for named_already in [false, true] {
+        let mut h = Harness::new();
+        if named_already {
+            h.run(Action::JoinLines(2)).await;
+            h.run(Action::InsertCharAtCursorPos('a')).await;
+        }
+        h.ask("quit without saving").await;
+        h.answer(">do file.force_quit\nBye.").await;
+        assert!(h.editor.guide.asking.is_some());
+        assert_eq!(h.shows("are lost: source.txt"), named_already);
+
+        // Someone else's edit.
+        h.run(Action::InsertCharAtCursorPos('b')).await;
+        h.pause(Duration::from_millis(400)).await;
+        assert!(!h.quits_on(KeyCode::Right).await);
+        h.pause(Duration::from_millis(300)).await;
+        assert!(!h.quits_on(KeyCode::Enter).await, "{:#?}", h.rows());
+        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+        assert!(h.shows("changed since you were asked"), "{:#?}", h.rows());
+        assert!(h.shows("are lost: source.txt"), "{:#?}", h.rows());
+
+        // Now the user knows.
+        h.pause(Duration::from_millis(400)).await;
+        assert!(!h.quits_on(KeyCode::Right).await);
+        h.pause(Duration::from_millis(300)).await;
+        assert!(h.quits_on(KeyCode::Enter).await, "{:#?}", h.rows());
+    }
+}
+
+/// The same while an approved save waits for the formatter.
+#[tokio::test]
+async fn unsaved_work_that_comes_between_two_approved_steps_is_not_lost() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("notes.txt");
+    std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+    let mut h = Harness::new();
+    h.run(Action::OpenFile(path.to_string_lossy().into_owned()))
+        .await;
+    h.run(Action::JoinLines(2)).await;
+    let index = h.editor.buffer_manager.active_index();
+    let commands = &mut h.editor.guide.catalog.commands;
+    let save = commands.iter_mut().find(|c| c.id == "file.save").unwrap();
+    save.action = Action::Refresh;
+    let file = h.editor.current_buffer();
+    let uri = file.uri().unwrap().unwrap();
+    let pending =
+        PendingLspEdit::new(file.id(), file.revision(), uri).with_save(PendingLspFormatSave {
+            save_as: None,
+            previous_file: None,
+            retry_invalid_edits: false,
+        });
+    h.editor.pending_lsp_edit_requests.insert(7, pending);
+    h.ask("save and quit").await;
+    h.answer(">do file.save\n>do file.force_quit\nBye.").await;
+    h.choose_yes().await;
+    assert!(h.editor.guide.late.is_some(), "{:#?}", h.rows());
+
+    // The save works, but another file has changes by then.
+    h.editor.buffer_manager[0].dirty = true;
+    h.editor.pending_lsp_edit_requests.clear();
+    h.editor.buffer_manager[index].write(None, false).unwrap();
+    h.settle().await;
+    h.settle().await;
+    assert!(!h.editor.take_deferred_quit());
+    assert!(h.shows("are lost: source.txt"), "{:#?}", h.rows());
+    assert!(h.shows("changed since you were asked"), "{:#?}", h.rows());
+    assert!(!h.shows("Everything, in this order"), "{:#?}", h.rows());
+}
+
+/// What an approved step changed itself is no news to the user.
+#[tokio::test]
+async fn an_approved_step_does_not_make_the_question_outdated() {
+    let mut h = Harness::new();
+    h.ask("x").await;
+    h.answer(">do panel.layout_reset\n>do edit.join 2\n>do file.force_quit\nBye.")
+        .await;
+    let question = h.editor.guide.asking.unwrap();
+    let quit = h
+        .editor
+        .answer_for_guide(question, true, &mut h.screen, &mut h.runtime)
+        .await
+        .unwrap();
+    assert!(quit, "{:#?}", h.rows());
+}
+
+/// Some terminals do not mark what is pasted. Then it arrives as keys, one after another.
+#[tokio::test]
+async fn pasted_keys_do_not_select_and_accept() {
+    for first in [KeyCode::Char('l'), KeyCode::Tab, KeyCode::Right] {
+        let mut h = Harness::new();
+        h.run(Action::JoinLines(2)).await;
+        h.ask("quit without saving").await;
+        h.answer(">do file.force_quit\nBye.").await;
+        h.pause(Duration::from_millis(400)).await;
+        // Without drawing in between, as when all of it is in the queue.
+        let mut quits = false;
+        for code in [first, KeyCode::Enter, KeyCode::Enter] {
+            let key = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            let done = h
+                .editor
+                .process_editor_event(
+                    key,
+                    &mut h.screen,
+                    &mut h.runtime,
+                    EventRenderMode::DeferredMotion,
+                )
+                .await
+                .unwrap();
+            quits |= done.quit;
+        }
+        h.settle().await;
+        assert!(!quits && !h.editor.take_deferred_quit(), "{first:?}");
+        assert!(h.editor.guide.asking.is_some(), "{:#?}", h.rows());
+    }
+}
+
+/// A busy editor reads the letters of a word later than they were typed.
+#[tokio::test]
+async fn a_slow_editor_does_not_take_a_word_for_undo() {
+    let mut h = Harness::new();
+    h.ask("split").await;
+    h.answer(">do window.split_vertical\nDone.").await;
+    let split = h.geometry();
+    h.chars("u").await;
+    h.editor.guide.held_key.as_mut().unwrap().pressed -= Duration::from_secs(5);
+    h.settle().await;
+    // The next letter was there all along.
+    h.chars("se tabs").await;
+    h.settle().await;
+    assert_eq!(h.geometry(), split);
+    assert!(h.shows("› use tabs"), "{:#?}", h.rows());
+}
+
+/// What a program prints moves the cursor of its window. No command did that.
+#[tokio::test]
+async fn output_in_a_terminal_is_not_the_work_of_a_step() {
+    let mut h = Harness::new();
+    h.run(Action::ToggleTerminal).await;
+    h.settle().await;
+    let before = (h.editor.guide_fingerprint(), h.editor.guide_place());
+    h.editor.window_mut().cy += 1;
+    h.editor.window_mut().cx += 7;
+    let after = (h.editor.guide_fingerprint(), h.editor.guide_place());
+    assert_eq!(after, before);
 }

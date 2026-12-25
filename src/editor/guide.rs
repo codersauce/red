@@ -90,7 +90,7 @@ pub(super) struct GuideState {
     open: bool,
     away: Option<Away>,
     wishes: VecDeque<GuideKey>,
-    held_key: Option<(Instant, char, GuideKey)>,
+    held_key: Option<HeldKey>,
     /// When the user last typed in the layer.
     typed_at: Option<Instant>,
     voice: Option<Voice>,
@@ -111,6 +111,10 @@ pub(super) struct GuideState {
     /// an answer can only count for the commands that it was given for.
     asking: Option<u64>,
     questions: u64,
+    /// What the last question said, and the unsaved work that existed then.
+    said: (String, Vec<Unsaved>),
+    /// The user agreed to something that was not true any more, so red asks again.
+    outdated: bool,
     /// Commands that the user agreed to.
     approved: VecDeque<Held>,
     /// One of them lasts, so nothing of this request can be taken back.
@@ -120,6 +124,8 @@ pub(super) struct GuideState {
     lost: bool,
     /// A step did not work, so later ones must not edit: they would hit another place.
     broken: bool,
+    /// A step went to a pane that shows no file. An edit has to say where then.
+    off_file: bool,
     /// This request opened a menu. Which file or place comes next is the user's choice.
     chooses: bool,
     /// Lines of the definition that this request went to last, and where it starts.
@@ -150,6 +156,16 @@ struct Pointer {
 struct Running {
     script: Script,
     ended: bool,
+}
+
+/// A letter that is a shortcut if no word follows.
+struct HeldKey {
+    pressed: Instant,
+    typed: char,
+    wish: GuideKey,
+    /// The time is over. A busy editor may not have read the next letter yet, so the
+    /// shortcut counts when red has looked for input once more.
+    due: bool,
 }
 
 /// A command that waits for the user, with the buffer that its window showed.
@@ -442,7 +458,7 @@ impl Editor {
                 return;
             }
         }
-        if let Some((_, typed, wish)) = self.guide.held_key.take() {
+        if let Some(HeldKey { typed, wish, .. }) = self.guide.held_key.take() {
             let more_text = matches!(
                 event,
                 Event::Paste(_)
@@ -472,7 +488,14 @@ impl Editor {
                     code: KeyCode::Char(typed),
                     ..
                 }),
-            ) => self.guide.held_key = Some((Instant::now(), *typed, wish)),
+            ) => {
+                self.guide.held_key = Some(HeldKey {
+                    pressed: Instant::now(),
+                    typed: *typed,
+                    wish,
+                    due: false,
+                });
+            }
             _ => self.guide.wishes.push_back(wish),
         }
     }
@@ -913,11 +936,11 @@ impl Editor {
             }
         }
         self.watch_guide_menu();
-        if let Some((pressed, _, _)) = &self.guide.held_key {
-            if pressed.elapsed() >= KEY_OR_WORD {
-                let (_, _, wish) = self.guide.held_key.take().expect("checked above");
-                self.guide.wishes.push_back(wish);
-            }
+        if let Some(key) = self.guide.held_key.take_if(|key| key.due) {
+            self.guide.wishes.push_back(key.wish);
+        }
+        if let Some(key) = &mut self.guide.held_key {
+            key.due = key.pressed.elapsed() >= KEY_OR_WORD;
         }
         while let Some(wish) = self.guide.wishes.pop_front() {
             self.guide.dirty = true;
@@ -939,6 +962,7 @@ impl Editor {
                     };
                     self.guide.arrows.clear();
                     self.guide.broken = false;
+                    self.guide.off_file = false;
                     self.guide.chooses = false;
                     self.settle_lasting();
                     let exchange = &mut self.guide.layer.exchange;
@@ -986,6 +1010,7 @@ impl Editor {
         self.guide.offers.clear();
         self.guide.arrows.clear();
         self.guide.broken = false;
+        self.guide.off_file = false;
         self.guide.chooses = false;
         self.guide.steps = (0, 0);
         self.guide.definition = None;
@@ -1154,6 +1179,7 @@ impl Editor {
                 }
                 Step::Undo => {
                     let fact = self.undo_guide(buffer, runtime).await?;
+                    self.guide.broken |= !fact.done;
                     self.note_guide_fact(fact);
                 }
                 Step::Point { target, label } => {
@@ -1246,24 +1272,23 @@ impl Editor {
         let effect = entry.and_then(|entry| entry.effect);
         let entry_title = entry.map(|entry| entry.title.clone());
         let asks = !own && (reach::asks_first(effect) || self.needs_consent(&command));
-        if self.guide.broken && (asks || effect == Some(Effect::Edits)) {
-            let title = entry_title.unwrap_or_default();
-            self.note_guide_fact(Fact {
-                done: false,
-                text: format!("{title}: not done, because of the step before"),
-                ..Fact::default()
-            });
-            return Ok(());
-        }
-        if self.waits_for_choice(&command) {
-            self.note_guide_fact(waits_for_choice(entry_title));
+        if let Some(why) = self.why_not_now(&command) {
+            self.note_guide_fact(not_done(entry_title, why));
             return Ok(());
         }
         // What comes after a held command has to wait too, to keep the order.
         if asks || !self.guide.held.is_empty() {
             if command.window.is_none() {
-                // The focus can move before the user answers.
-                command.window = if acts_on_text(&command.id, effect) {
+                let moved = self.guide.held.iter().any(|held| {
+                    let entry = self.guide.catalog.command(&held.command.id);
+                    let effect = entry.and_then(|entry| entry.effect);
+                    reach::leads_elsewhere(&held.command.id, effect)
+                });
+                // The focus can move before the user answers. After a step that leads
+                // elsewhere, only running it shows where this one acts.
+                command.window = if moved {
+                    None
+                } else if acts_on_text(&command.id, effect) {
                     self.guide_file_windows(None).first().map(|(id, _)| id.0)
                 } else {
                     self.window_manager.active_stable_window_id().map(|id| id.0)
@@ -1284,12 +1309,25 @@ impl Editor {
         Ok(())
     }
 
-    /// Whether a command would act on a place that the user has yet to choose in a menu.
-    fn waits_for_choice(&self, command: &Command) -> bool {
+    /// Why a command must not run now: something is to change, and the steps before it
+    /// did not lead to a place that is certain.
+    fn why_not_now(&self, command: &Command) -> Option<&'static str> {
         let effect = self.guide.catalog.command(&command.id);
         let effect = effect.and_then(|entry| entry.effect);
-        self.guide.chooses
-            && (command.id == GO_TO || effect == Some(Effect::Edits) || reach::asks_first(effect))
+        let own = [FOCUS, GO_TO].contains(&command.id.as_str());
+        let edits = effect == Some(Effect::Edits)
+            || ["lsp.rename", "lsp.code_action"].contains(&command.id.as_str());
+        let asks = !own && (reach::asks_first(effect) || self.needs_consent(command));
+        let closes = [CLOSE, CLOSE_OTHERS].contains(&command.id.as_str());
+        if self.guide.broken && (edits || asks || (closes && command.window.is_none())) {
+            Some("not done, because of the step before")
+        } else if self.guide.chooses && (edits || asks || command.id == GO_TO) {
+            Some("not done. Choose in the menu, then ask again")
+        } else if self.guide.off_file && edits && command.window.is_none() {
+            Some("not done, because the focus is not on a file")
+        } else {
+            None
+        }
     }
 
     fn buffer_in(&self, window: Option<u64>) -> Option<BufferId> {
@@ -1418,6 +1456,11 @@ impl Editor {
             .iter()
             .map(|held| self.what_it_asks(&held.command))
             .collect();
+        self.guide.said = (question_text(&asked), self.unsaved(None));
+        let mut text = question_text(&asked);
+        if std::mem::take(&mut self.guide.outdated) {
+            text = format!("This has changed since you were asked.\n\n{text}");
+        }
         let loses = asked.iter().any(|one| one.weight == Weight::Loses);
         // A letter is quick, and right for what does no harm.
         let letter = asked.iter().all(|one| one.weight < Weight::Unknown);
@@ -1431,7 +1474,7 @@ impl Editor {
         let mut dialog = Confirmation::new_choices(
             self,
             NAME,
-            question_text(&asked),
+            text,
             vec![
                 ConfirmationChoice::new("Not now", Some('n'), answer(false)),
                 ConfirmationChoice::new(accept, letter.then_some('y'), answer(true)),
@@ -1464,8 +1507,7 @@ impl Editor {
                 weight: Weight::Harmless,
             };
         };
-        let named = ["Window", "Buffer"].contains(&entry.category.as_str())
-            || acts_on_text(&command.id, entry.effect);
+        let named = names_its_window(entry);
         let unit = match reach::takes(&command.id) {
             Takes::Cells => "cell",
             _ => "line",
@@ -1475,7 +1517,10 @@ impl Editor {
             Some(count) => Some(format!("{count} {unit}s")),
             None => command.whole.then(|| "all of its lines".to_string()),
         };
-        let details: Vec<_> = name.filter(|_| named).into_iter().chain(amount).collect();
+        let there = command.window.is_none() && acts_on_text(&command.id, entry.effect);
+        let name = name.filter(|_| named);
+        let name = name.or(there.then(|| "in the file that it goes to".to_string()));
+        let details: Vec<_> = name.into_iter().chain(amount).collect();
         let line = if details.is_empty() {
             entry.title.clone()
         } else {
@@ -1508,7 +1553,7 @@ impl Editor {
             });
         }
         if weight == Weight::Discards {
-            let lost = self.unsaved_names(window.filter(|_| named));
+            let lost: Vec<_> = self.lost_by(command).into_iter().map(|one| one.2).collect();
             if !lost.is_empty() {
                 weight = Weight::Loses;
                 notes.push(format!("Unsaved changes are lost: {}", lost.join(", ")));
@@ -1528,8 +1573,8 @@ impl Editor {
         }
     }
 
-    /// Names of buffers with changes that are not on disk.
-    fn unsaved_names(&self, only: Option<WindowId>) -> Vec<String> {
+    /// Buffers with changes that are not on disk.
+    fn unsaved(&self, only: Option<WindowId>) -> Vec<Unsaved> {
         let only = only
             .and_then(|id| self.window_manager.window(id))
             .map(|window| window.buffer_index);
@@ -1541,9 +1586,39 @@ impl Editor {
             })
             .map(|(_, buffer)| {
                 let name = buffer.name();
-                name.rsplit('/').next().unwrap_or(name).to_string()
+                let name = name.rsplit('/').next().unwrap_or(name).to_string();
+                (buffer.id(), buffer.revision(), name)
             })
             .collect()
+    }
+
+    /// The unsaved work that a command throws away.
+    fn lost_by(&self, command: &Command) -> Vec<Unsaved> {
+        let entry = self.guide.catalog.command(&command.id);
+        let Some(entry) = entry.filter(|entry| entry.effect == Some(Effect::Discards)) else {
+            return Vec::new();
+        };
+        let window = command.window.map(WindowId);
+        self.unsaved(window.filter(|_| names_its_window(entry)))
+    }
+
+    /// Whether a command throws away something that did not exist when the user was asked.
+    fn loses_something_new(&self, command: &Command) -> bool {
+        let known = &self.guide.said.1;
+        self.lost_by(command).iter().any(|one| !known.contains(one))
+    }
+
+    /// A language server or an agent can change a file while the question is open.
+    fn question_is_outdated(&self) -> bool {
+        let held = &self.guide.held;
+        let asked: Vec<_> = held
+            .iter()
+            .map(|held| self.what_it_asks(&held.command))
+            .collect();
+        question_text(&asked) != self.guide.said.0
+            || held
+                .iter()
+                .any(|held| self.loses_something_new(&held.command))
     }
 
     fn decline_for_guide(&mut self) {
@@ -1587,6 +1662,13 @@ impl Editor {
             self.decline_for_guide();
             return Ok(false);
         }
+        if self.question_is_outdated() {
+            self.guide.asking = None;
+            self.guide.away = None;
+            self.guide.outdated = true;
+            self.guide.dirty = true;
+            return Ok(false);
+        }
         self.guide.asking = None;
         self.guide.quit = false;
         // The dialog is closed, and the layer has the keyboard again.
@@ -1612,12 +1694,12 @@ impl Editor {
             command,
             buffer: expected,
         } = &held;
-        if !self.guide.broken && self.waits_for_choice(command) {
+        let why = self.why_not_now(command).filter(|_| !self.guide.broken);
+        if let Some(why) = why {
             let title = self.guide.catalog.command(&command.id);
             let title = title.map(|entry| entry.title.clone());
             self.guide.broken = true;
-            self.note_guide_fact(waits_for_choice(title));
-            // Said already.
+            self.note_guide_fact(not_done(title, why));
             let rest = std::mem::take(&mut self.guide.approved);
             self.note_skipped(rest);
             self.guide.last_effect = self.guide_effects();
@@ -1631,6 +1713,15 @@ impl Editor {
                 ..Fact::default()
             });
         }
+        if !self.guide.broken && self.loses_something_new(command) {
+            // It got its changes while the steps before were running.
+            self.guide.held = std::iter::once(held)
+                .chain(std::mem::take(&mut self.guide.approved))
+                .collect();
+            self.guide.outdated = true;
+            self.guide.layer.exchange.asks_first = true;
+            return Ok(());
+        }
         if self.guide.broken {
             let rest = std::mem::take(&mut self.guide.approved);
             self.note_skipped(std::iter::once(held).chain(rest));
@@ -1638,7 +1729,12 @@ impl Editor {
             let entry = self.guide.catalog.command(&command.id);
             let effect = entry.and_then(|entry| entry.effect);
             self.guide.lasting |= reach::asks_first(effect) || command.id == CLOSE_OTHERS;
+            let before = self.unsaved(None);
             let fact = self.run_guide_command(command, buffer, runtime).await?;
+            // The user agreed to this step, so they know what it changed.
+            let own = self.unsaved(None);
+            let own = own.into_iter().filter(|one| !before.contains(one));
+            self.guide.said.1.extend(own);
             if self.guide.search.is_some() {
                 self.guide.approved.push_front(held);
                 return Ok(());
@@ -1796,11 +1892,17 @@ impl Editor {
     }
 }
 
-fn waits_for_choice(title: Option<String>) -> Fact {
+fn refused(text: &str) -> Fact {
+    Fact {
+        text: text.to_string(),
+        ..Fact::default()
+    }
+}
+
+fn not_done(title: Option<String>, why: &str) -> Fact {
     let title = title.unwrap_or_else(|| "Going there".into());
     Fact {
-        done: false,
-        text: format!("{title}: not done. Choose in the menu, then ask again"),
+        text: format!("{title}: {why}"),
         ..Fact::default()
     }
 }
@@ -1856,6 +1958,14 @@ fn question_text(asked: &[Asked]) -> String {
     text
 }
 
+/// A buffer with changes that are not on disk: its id, revision and name.
+type Unsaved = (BufferId, u64, String);
+
+/// Whether a question about this command says which window or file it is for.
+fn names_its_window(entry: &CommandPaletteEntry) -> bool {
+    ["Window", "Buffer"].contains(&entry.category.as_str()) || acts_on_text(&entry.id, entry.effect)
+}
+
 /// The newest change in a buffer's undo history. `None` is the text as it was opened.
 fn latest_change(buffer: &crate::buffer::Buffer) -> Option<String> {
     let latest = buffer.undo_history.latest_transaction()?;
@@ -1879,12 +1989,13 @@ impl Editor {
             .windows()
             .into_iter()
             .map(|window| {
+                let shows = self.buffer_manager.get(window.buffer_index);
+                // What a program prints is not the work of a command.
+                let file = shows.filter(|buffer| !buffer.terminal);
                 (
                     (window.id, window.position, window.size, window.wrap),
-                    self.buffer_manager
-                        .get(window.buffer_index)
-                        .map(|buffer| (buffer.id(), buffer.is_dirty())),
-                    (window.cursor_line(), window.cx),
+                    shows.map(|buffer| buffer.id()),
+                    file.map(|buffer| (buffer.is_dirty(), window.cursor_line(), window.cx)),
                 )
             })
             .collect();
@@ -1895,6 +2006,27 @@ impl Editor {
             self.zoomed_pane,
             self.config.relative_line_numbers,
         )
+    }
+
+    /// Where the next step acts: the focused pane, its buffer and the cursor.
+    fn guide_place(&self) -> (Option<FocusTarget>, BufferId, usize, usize) {
+        let (window, shows) = (self.window(), self.current_buffer());
+        let cursor = match shows.terminal {
+            true => (0, 0),
+            false => (window.cursor_line(), window.cx),
+        };
+        (self.current_focus_target(), shows.id(), cursor.0, cursor.1)
+    }
+
+    /// After a step that moved the focus: whether an edit has a file to act on.
+    fn note_guide_place(&mut self) {
+        let window = self.window_manager.active_stable_window_id();
+        let on_file = !self.panel_manager.has_focused_panel()
+            && self
+                .guide_file_windows(None)
+                .first()
+                .is_some_and(|(id, _)| Some(*id) == window);
+        self.guide.off_file = !on_file;
     }
 
     /// The same for the one window and buffer that a late result can arrive in.
@@ -1973,18 +2105,22 @@ impl Editor {
         }
         self.note_guide_windows();
         self.tell_plugins_of_guide(before, runtime).await?;
+        // For every command alike, so that none can be forgotten: a step that did not
+        // work leaves the next one in a place that the model did not mean.
+        let waits = self.guide.late.is_some() || self.guide.search.is_some();
+        self.guide.broken |= !fact.done && !fact.already && !waits;
         Ok(fact)
     }
 
     /// By key, a command that fails shows a message. Here it is a step that failed.
     fn guide_command_failed(&mut self, command: &Command, error: &anyhow::Error) -> Fact {
         log!("guide: {} failed: {error:#}", command.id);
-        self.guide.broken = true;
         self.guide.search = None;
         let entry = self.guide.catalog.command(&command.id);
         let title = entry.map_or_else(|| "That".to_string(), |entry| entry.title.clone());
         Fact {
             done: false,
+            already: false,
             text: format!("{title}: {error:#}"),
             told: Some(title),
             key: None,
@@ -2112,14 +2248,8 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<Fact> {
-        let refused = |text: &str| Fact {
-            done: false,
-            text: text.to_string(),
-            ..Fact::default()
-        };
         let target = match command.window.map(WindowId) {
             Some(id) if self.window_manager.window(id).is_none() => {
-                self.guide.broken = true;
                 return Ok(refused("That window is not open any more"));
             }
             target => target,
@@ -2135,11 +2265,19 @@ impl Editor {
             self.render(buffer)?;
             self.note_guide_windows();
             let name = self.guide_window_name(id);
-            return Ok(if self.guide_fingerprint() == before {
-                refused(&format!("The focus is already on {name}"))
+            let arrived = self.current_focus_target() == Some(FocusTarget::Window(id));
+            self.note_guide_place();
+            return Ok(if !arrived {
+                refused(&format!("The focus cannot go to {name}"))
+            } else if self.guide_fingerprint() == before {
+                Fact {
+                    already: true,
+                    ..refused(&format!("The focus is already on {name}"))
+                }
             } else {
                 Fact {
                     done: true,
+                    already: false,
                     text: format!("Focus on {name}"),
                     told: None,
                     key,
@@ -2157,7 +2295,6 @@ impl Editor {
         let focus = reach::focus_after(&command.id, entry.effect);
         if focus == FocusAfter::Menu && foreign && !matches!(self.guide.away, Some(Away::Menu(_))) {
             // Another menu would replace it, with what the user typed there.
-            self.guide.broken = true;
             return Ok(refused("Close what is open in the editor first"));
         }
         let target = target.or_else(|| {
@@ -2190,7 +2327,6 @@ impl Editor {
                 .and_then(|(_, _, lines)| u16::try_from(lines).ok());
             let Some(lines) = lines else {
                 self.defer_motion_render = was_deferred;
-                self.guide.broken = true;
                 return Ok(refused("Go to a function or type first"));
             };
             let sized = Command {
@@ -2209,6 +2345,7 @@ impl Editor {
         };
         // Going to the window that it acts on is not yet what the user asked for.
         let untouched = self.guide_fingerprint();
+        let place = self.guide_place();
         let earlier_message = self.last_error.take();
         let result = match command.side.filter(|_| command.id == NEW_TERMINAL) {
             Some(side) => {
@@ -2224,6 +2361,9 @@ impl Editor {
             self.last_error = earlier_message;
         }
         let acted = self.guide_fingerprint() != untouched;
+        let arrived = self.guide_place() != place;
+        let focuses = entry.effect == Some(Effect::Focuses);
+        let leads = focuses || entry.effect == Some(Effect::Moves);
         let landed = self.current_buffer().id();
         let line = self.buffer_line() + 1;
         let switched_to = self.toggle_state(window, &action);
@@ -2246,8 +2386,14 @@ impl Editor {
                 }
             }
         }
-        if let (FocusAfter::Kept, Some(origin)) = (focus, &origin) {
+        let back = focus == FocusAfter::Kept || (focuses && !arrived);
+        if let (true, Some(origin)) = (back, &origin) {
             self.focus_target(origin);
+        }
+        if focuses && ![NEW_TERMINAL, "terminal.toggle"].contains(&command.id.as_str()) {
+            self.note_guide_place();
+        } else if leads {
+            self.guide.off_file = false;
         }
         self.defer_motion_render = was_deferred;
         self.guide.quit |= result?;
@@ -2314,6 +2460,7 @@ impl Editor {
                 (false, title.clone())
             }
             Some(Effect::Toggles) => (true, title.clone()),
+            Some(Effect::Focuses) if arrived => (true, title.clone()),
             Some(Effect::Looks) if changed || command.id.starts_with("debug.") => {
                 (true, title.clone())
             }
@@ -2321,15 +2468,13 @@ impl Editor {
             Some(Effect::Looks) if message.as_ref().is_some_and(|(problem, _)| !problem) => {
                 (true, said(""))
             }
-            Some(Effect::Looks | Effect::Moves | Effect::Edits | Effect::Opens) => {
-                self.guide.broken |= entry.effect == Some(Effect::Moves);
-                (false, said("nothing to change"))
-            }
+            Some(
+                Effect::Looks | Effect::Focuses | Effect::Moves | Effect::Edits | Effect::Opens,
+            ) => (false, said("nothing to change")),
             Some(Effect::Lasts | Effect::Discards) | None => {
                 let unsaved = saves.as_ref().is_some_and(|files| self.has_unsaved(files));
                 let stays = matches!(action, Action::Quit(_)) || command.id == SAVE_AND_QUIT;
                 let failed = unsaved || (stays && !self.guide.quit) || problem;
-                self.guide.broken |= failed && !save_waits;
                 match (&message, failed) {
                     // Formatting before a save can take a moment.
                     _ if save_waits => (false, title.clone()),
@@ -2359,8 +2504,11 @@ impl Editor {
                 look: self.guide_look(),
             });
         }
+        // A link can open in a split while the focus stays where it is.
+        self.guide.broken |= done && leads && !arrived;
         Ok(Fact {
             done,
+            already: entry.effect == Some(Effect::Looks) && !problem,
             text: text_shown,
             told,
             key,
@@ -2386,9 +2534,9 @@ impl Editor {
         let line = name.trim_start_matches("line ").parse::<usize>().ok();
         let files = self.guide_file_windows(command.window);
         let Some((first, first_index)) = files.first().copied() else {
-            self.guide.broken = true;
             return Ok(Fact {
                 done: false,
+                already: false,
                 text: "No file is open in a window".into(),
                 told: None,
                 key: self.guide.catalog.way("file.picker"),
@@ -2399,6 +2547,11 @@ impl Editor {
             self.guide_land(first, None, line.max(1), 0, buffer, runtime)
                 .await?;
             let (at, file) = (self.buffer_line() + 1, self.guide_window_name(first));
+            if at != line.max(1) {
+                return Ok(refused(&format!(
+                    "{file} has no line {line}. Its last one is {at}"
+                )));
+            }
             return Ok(Fact {
                 done: true,
                 text: format!("Line {at} of {file}"),
@@ -2482,7 +2635,6 @@ impl Editor {
             // Names that only contain the word. Going to one of them would answer a
             // question that nobody asked.
             similar.dedup();
-            self.guide.broken = true;
             for (window, name) in similar.into_iter().take(3) {
                 self.offer_guide_place(Some(window), name.clone(), format!("Go to {name}"));
             }
@@ -2500,9 +2652,9 @@ impl Editor {
             .await?;
         let Some(found) = self.exact_definition(self.buffer_manager.active_index(), name) else {
             // The file changed since the search.
-            self.guide.broken = true;
             return Ok(Fact {
                 done: false,
+                already: false,
                 text: format!("No “{name}” in {} any more", local(path)),
                 told: Some(format!("No “{name}” in {} any more", name_of(path))),
                 key: None,
@@ -2522,6 +2674,7 @@ impl Editor {
         }
         Ok(Fact {
             done: true,
+            already: false,
             text: format!("Opened {}, line {line}", local(path)),
             told: Some(format!("Opened {}, line {line}", name_of(path))),
             key: None,
@@ -2568,6 +2721,7 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        self.guide.off_file = false;
         self.focus_target(&FocusTarget::Window(window));
         let from = self.guide_spot();
         if let Some(path) = path {
@@ -2709,6 +2863,8 @@ impl Editor {
         let open = self.menu_is_open() || self.mode != mode || self.has_term();
         // Without a message it may still come.
         let chooses = !resizes && (open || message.is_none());
+        // It only said something, so there was no choice of a file or place either.
+        self.guide.broken |= !open && message.is_some();
         self.guide.chooses |= chooses && command.id != SHORTCUT_LIST;
         if open {
             self.guide.away = Some(Away::Menu(mode));
@@ -2719,6 +2875,7 @@ impl Editor {
         self.note_guide_windows();
         Ok(Fact {
             done: open || !message.as_ref().is_some_and(|(problem, _)| *problem),
+            already: false,
             text: match message {
                 Some((_, text)) if !open => format!("{}: {text}", entry.title),
                 _ => entry.title.clone(),
@@ -2929,6 +3086,7 @@ impl Editor {
             log!("guide: undo failed: {error:#}");
             Fact {
                 done: false,
+                already: false,
                 text: format!("Could not take back everything: {error:#}"),
                 told: Some("Undo".into()),
                 key: None,

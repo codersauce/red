@@ -23,11 +23,11 @@ Steps are entries of the Alt-x table, with the shortcuts that are really bound. 
 
 Each built-in command declares its `Effect`, and a new one does not compile without it. Windows, focus, display, cursor and text change at once. Saving, deleting, quitting, installing and everything from a plugin asks first with `ui::Confirmation`. So does a link that leaves the editor. Closing a window asks only while a program runs in it. An answer counts only for the question it was given to, and if one approved command fails, the rest do not run.
 
-A question starts with the most serious command, then lists every step in order, and can be accepted only after all of it was on the screen. It waits until the user's line in the layer is empty and they have paused. A key that was already down never answers. What discards something, and what a plugin does, has no letter: the user moves to it and presses Enter. The menu of commands is not opened filtered to a command that would have to ask.
+A question starts with the most serious command, then lists every step in order, and can be accepted only after all of it was on the screen. It waits until the user's line in the layer is empty and they have paused. A key that was already down never answers. Neither do keys that arrive together, as pasted text does in some terminals. If a file got new unsaved changes since the question was asked, accepting asks again instead. What discards something, and what a plugin does, has no letter: the user moves to it and presses Enter. The menu of commands is not opened filtered to a command that would have to ask.
 
 An answer has at most 20 steps and opens at most three terminals.
 
-A failed step holds back the edits after it. Otherwise "comment out `parse`" would edit whatever is under the cursor when `parse` was not found. A command that returns an error is a failed step too, never an error of the main loop.
+Any step that did not work holds back the changes after it, whatever its command. Otherwise "comment out `parse`" would edit whatever is under the cursor when `parse` was not found, and a move to a window that does not exist would edit the wrong file. Only a step that found everything as asked, such as wrapping that is on already, lets the next one go on. A command that moves the focus or the cursor declares that as its `Effect`, and counts as done only if the place changed. An edit after the focus went to a pane without a file has to name its window. When a question holds several steps, each acts where the one before it went. A command that returns an error is a failed step too, never an error of the main loop.
 
 When a step opens a menu, edits after it are withheld too, because the file or the place is the user's choice.
 
@@ -41,7 +41,7 @@ Red writes the lines with the check marks after comparing the editor before and 
 
 ### What it sees
 
-The windows with their kind, position and size, the focus, the mode, the commands and shortcuts, a fixed list of harmless settings, file names, the name of the shell, and the names of the user's terminals, such as `@shell`. A terminal is named after its program and never after an assignment before it, as in `TOKEN=… npm start`. File names that can be secret follow `allow_sensitive_paths`. Not file contents, titles of dialogs, terminal output or titles, full paths, the environment, or other settings. When the user names a function, Red searches for it and the model learns only the line and the file name. Red's own messages can contain paths, so they are shown to the user, and the model hears only that the step did not happen.
+The windows with their kind, position and size, the focus, the mode, the commands and shortcuts with their titles and descriptions, also those of plugins, a fixed list of harmless settings, file names, the name of the shell, and the names of the user's terminals, such as `@shell`. A terminal is named after its program and never after an assignment before it, as in `TOKEN=… npm start`. If red cannot tell which word is the program, the name is `@terminal`. File names that can be secret follow `allow_sensitive_paths`. Not file contents, titles of dialogs, terminal output or titles, full paths, the environment, or other settings. When the user names a function, Red searches for it and the model learns only the line and the file name. Red's own messages can contain paths, so they are shown to the user, and the model hears only that the step did not happen.
 
 ### Its own process
 

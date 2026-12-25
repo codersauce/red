@@ -410,6 +410,8 @@ async fn running_codex_process_survives_disconnect_and_reattach() {
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
+            // Keys that arrive together count as pasted and do not accept.
+            tokio::time::sleep(Duration::from_millis(300)).await;
             first.input(key(KeyCode::Enter)).await.unwrap();
         })
         .await

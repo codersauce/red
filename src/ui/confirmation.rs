@@ -35,6 +35,10 @@ const TYPING_GAP: Duration = Duration::from_millis(700);
 /// The longest pause between two repeats, with room for a busy computer.
 const REPEAT_GAP: Duration = Duration::from_millis(300);
 
+/// Keys that arrive closer together than this were pasted or sent, not pressed. Not every
+/// terminal marks what is pasted, and a tab and a line break would move and accept.
+const PRESSED_APART: Duration = Duration::from_millis(250);
+
 /// A key that came too early to be an answer.
 #[derive(Debug, Clone, Copy)]
 struct EarlyKey {
@@ -320,6 +324,8 @@ pub struct Confirmation {
     /// A key that was pressed too early, and when it came last. Holding it down does
     /// not make it an answer.
     early_key: Option<EarlyKey>,
+    /// When the selection moved last, or Enter came too soon after that.
+    moved_at: Option<Instant>,
 }
 
 impl Confirmation {
@@ -496,6 +502,7 @@ impl Confirmation {
             armed_at,
             default: selected,
             early_key: None,
+            moved_at: None,
         };
         confirmation.scroll_to(0);
         confirmation
@@ -527,6 +534,7 @@ impl Confirmation {
     #[cfg(test)]
     fn arm_now(&mut self) {
         self.armed_at = None;
+        self.moved_at = None;
     }
 
     /// Whether a key is part of what the user did before they saw the options: one that
@@ -561,6 +569,13 @@ impl Confirmation {
             repeats: is_held,
         });
         is_held || unarmed
+    }
+
+    /// Whether Enter belongs to the same pasted text as the key that chose the option.
+    fn came_with_the_move(&self) -> bool {
+        matches!(self.target, ConfirmationTarget::Choices { .. })
+            && self.selected != self.cancel_index()
+            && self.moved_at.is_some_and(|at| at.elapsed() < PRESSED_APART)
     }
 
     fn cancel_index(&self) -> usize {
@@ -812,9 +827,14 @@ impl Component for Confirmation {
             }
             _ if self.is_early(key) => Some(KeyAction::Single(Action::Refresh)),
             _ if !armed => Some(KeyAction::Single(Action::Refresh)),
+            (KeyCode::Enter, _) if self.came_with_the_move() => {
+                self.moved_at = Some(Instant::now());
+                Some(KeyAction::Single(Action::Refresh))
+            }
             (KeyCode::Enter, _) => Some(self.choose(self.selected)),
             (KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('k'), _) => {
                 self.selected = self.selected.saturating_sub(1);
+                self.moved_at = Some(Instant::now());
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Right | KeyCode::Tab | KeyCode::Char('j') | KeyCode::Char('l'), _) => {
@@ -823,6 +843,7 @@ impl Component for Confirmation {
                     _ => 1,
                 };
                 self.selected = (self.selected + 1).min(last);
+                self.moved_at = Some(Instant::now());
                 Some(KeyAction::Single(Action::Refresh))
             }
             (KeyCode::Char(typed), _) => match &self.target {
@@ -1081,6 +1102,7 @@ mod tests {
             chose("skip")
         );
         confirmation.handle_event(&key(KeyCode::Tab));
+        confirmation.moved_at = None;
         assert_eq!(
             confirmation.handle_event(&key(KeyCode::Enter)),
             chose("save")
@@ -1243,6 +1265,7 @@ mod tests {
             assert!(drawn(&dialog).contains("more lines"), "{}", drawn(&dialog));
             dialog.handle_event(&key(KeyCode::Tab));
             assert_eq!(dialog.handle_event(&key(KeyCode::Esc)), chose("no"));
+            dialog.moved_at = None;
             let mut presses = 0;
             while dialog.handle_event(&key(KeyCode::Enter)) != chose("yes") {
                 assert!(!drawn(&dialog).contains("Without a sandbox."));
@@ -1303,6 +1326,12 @@ mod tests {
         dialog.arm_now();
         dialog.handle_event(&key(KeyCode::Right));
         assert_eq!(dialog.selected, 1);
+
+        // Enter in the same instant was pasted, and so was the next one after it.
+        for _ in 0..3 {
+            assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), ignored);
+        }
+        *dialog.moved_at.as_mut().unwrap() -= PRESSED_APART;
         assert_eq!(dialog.handle_event(&key(KeyCode::Enter)), yes);
 
         // Someone who starts to write over the dialog: "l" moves and Enter accepts.

@@ -417,7 +417,8 @@ question it sends:
 
 - the layout of your windows and panels, the mode, and whether a menu is open
 - names of files and terminals, and the name of your shell, such as `fish`
-- the commands and their shortcuts
+- the commands and their shortcuts, with the titles and descriptions that your plugins give
+  theirs
 - these settings: `theme`, `editing_model`, `wrap`, `relative_line_numbers`,
   `mouse_scroll_lines`, `scrolloff`, `wrap_window_navigation`, `show_diagnostics`, and
   `prefix` and `scrollback_lines` under `[terminal]`

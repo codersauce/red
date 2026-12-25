@@ -60,6 +60,9 @@ pub(crate) enum Phase {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Fact {
     pub done: bool,
+    /// It was like that already, so the steps after it can go on. After any other step
+    /// that is not done, nothing may change: it could be the wrong place.
+    pub already: bool,
     pub text: String,
     /// What the model hears instead, if the text has something in it that is only for
     /// the user, such as a path or a message with a terminal's title.
