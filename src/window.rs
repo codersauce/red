@@ -493,6 +493,72 @@ pub struct WindowManagerSnapshot {
     pub root: SplitSnapshot,
 }
 
+impl SplitSnapshot {
+    fn retain(self, keep: &impl Fn(usize) -> bool) -> Option<Self> {
+        match self {
+            Self::Window { buffer_index, .. } => keep(buffer_index).then_some(self),
+            Self::Horizontal { top, bottom, ratio } => {
+                match (top.retain(keep), bottom.retain(keep)) {
+                    (Some(top), Some(bottom)) => Some(Self::Horizontal {
+                        ratio,
+                        top: Box::new(top),
+                        bottom: Box::new(bottom),
+                    }),
+                    (top, bottom) => top.or(bottom),
+                }
+            }
+            Self::Vertical { left, right, ratio } => {
+                match (left.retain(keep), right.retain(keep)) {
+                    (Some(left), Some(right)) => Some(Self::Vertical {
+                        ratio,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    }),
+                    (left, right) => left.or(right),
+                }
+            }
+        }
+    }
+
+    /// Buffer indexes in tree order.
+    fn buffers(&self) -> Vec<usize> {
+        match self {
+            Self::Window { buffer_index, .. } => vec![*buffer_index],
+            Self::Horizontal {
+                top: one,
+                bottom: two,
+                ..
+            }
+            | Self::Vertical {
+                left: one,
+                right: two,
+                ..
+            } => [one.buffers(), two.buffers()].concat(),
+        }
+    }
+}
+
+impl WindowManagerSnapshot {
+    /// Leaves out the windows of buffers that are not saved, and gives their room to the
+    /// others. Without any other window, this stays as it is.
+    pub(crate) fn retain(self, keep: impl Fn(usize) -> bool) -> Self {
+        let before = self.root.buffers();
+        let before = before.iter().take(self.active_window_id);
+        let active = before.filter(|buffer| keep(**buffer)).count();
+        let Some(root) = self.root.clone().retain(&keep) else {
+            return self;
+        };
+        Self {
+            active_window_id: active.min(root.buffers().len() - 1),
+            root,
+        }
+    }
+
+    pub(crate) fn active_buffer(&self) -> Option<usize> {
+        self.root.buffers().get(self.active_window_id).copied()
+    }
+}
+
 impl Split {
     /// Creates a new window split
     pub fn new_window(buffer_index: usize, position: Point, size: (usize, usize)) -> Self {

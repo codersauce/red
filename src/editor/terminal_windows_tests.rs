@@ -717,3 +717,56 @@ async fn a_small_window_leaves_the_split_to_a_larger_terminal() {
     // The first terminal had the most space, and the file keeps its own.
     assert!(sizes[1] < before[1] && sizes[0] == file, "{sizes:?}");
 }
+
+#[tokio::test]
+async fn terminals_leave_no_empty_windows_in_a_saved_workspace() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let file = root.join("notes.txt");
+    std::fs::write(&file, "notes\n").unwrap();
+    let mut red = Harness::new();
+    let mut session = crate::session::WorkspaceSession::new(&root, root.clone());
+    assert!(session.claim().unwrap());
+    red.editor.set_workspace_session(session, None);
+    red.run(Action::OpenFile(file.to_string_lossy().into_owned()))
+        .await;
+    red.run(Action::RunInTerminal("exec cat".into())).await;
+    assert_eq!(red.windows(), 2);
+
+    let recovery = red.editor.test_session_snapshot();
+    assert_eq!(recovery.buffers.len(), 2);
+    assert!(red.editor.persist_workspace_on_quit());
+    drop(red);
+    let mut session = crate::session::WorkspaceSession::new(&root, root.clone());
+    let saved = session.claim_and_load().unwrap().unwrap();
+    assert!(saved.buffers.iter().all(|buffer| buffer.path.is_some()));
+    for snapshot in [recovery, saved] {
+        assert_eq!(snapshot.window_layout.active_window_id, 0);
+        let crate::window::SplitSnapshot::Window { buffer_index, .. } = snapshot.window_layout.root
+        else {
+            panic!("{:#?}", snapshot.window_layout);
+        };
+        assert_eq!(snapshot.current_buffer_index, buffer_index);
+        let shown = snapshot.buffers.iter().find(|b| b.index == buffer_index);
+        assert!(shown.unwrap().path.as_ref().unwrap().ends_with("notes.txt"));
+    }
+}
+
+#[tokio::test]
+async fn freezing_and_resuming_a_terminal_keeps_what_dot_repeats() {
+    let mut red = Harness::new();
+    red.chars("x").await;
+    assert_eq!(red.editor.current_buffer().contents(), "ource\nsecond\n");
+    red.run(Action::RunInTerminal("printf ready; exec cat".into()))
+        .await;
+    red.until_row("ready").await;
+    red.ctrl('w').await;
+    red.chars("[").await;
+    red.chars("i").await;
+    red.ctrl('w').await;
+    red.chars("k").await;
+    assert!(!red.in_terminal());
+    red.chars(".").await;
+    assert_eq!(red.editor.mode, Mode::Normal);
+    assert_eq!(red.editor.current_buffer().contents(), "urce\nsecond\n");
+}

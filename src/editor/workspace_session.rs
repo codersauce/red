@@ -8,6 +8,7 @@ use super::{
 };
 use crate::session::{SessionBufferSnapshot, SessionSnapshot, WorkspaceSession};
 use crate::undo::{CursorSnapshot, UndoHistory};
+use crate::window::WindowManagerSnapshot;
 
 impl Editor {
     /// Enables normal quit persistence and applies a workspace's saved view to its
@@ -31,11 +32,28 @@ impl Editor {
     }
 
     fn is_workspace_document(&self, buffer: &Buffer) -> bool {
-        !self.scratch_buffers.contains_key(&buffer.id())
+        !buffer.terminal
+            && !self.scratch_buffers.contains_key(&buffer.id())
             && !self
                 .tutorial_controller
                 .as_ref()
                 .is_some_and(|tutorial| tutorial.practice_buffer_id == buffer.id())
+    }
+
+    /// The buffer and the windows to save, without those of buffers that are not `kept`,
+    /// which would come back as empty windows.
+    pub(super) fn saved_view(
+        &self,
+        kept: impl Fn(&Buffer) -> bool,
+    ) -> (usize, WindowManagerSnapshot) {
+        let is_kept = |index| self.buffer_manager.get(index).is_some_and(&kept);
+        let windows = self.window_manager.snapshot().retain(is_kept);
+        let active = self.buffer_manager.active_index();
+        let current = Some(active)
+            .filter(|index| is_kept(*index))
+            .or(windows.active_buffer().filter(|index| is_kept(*index)))
+            .or((0..self.buffer_manager.len()).find(|index| is_kept(*index)));
+        (current.unwrap_or(active), windows)
     }
 
     pub(super) fn persist_workspace_on_quit(&mut self) -> bool {
@@ -106,11 +124,12 @@ impl Editor {
         if buffers.is_empty() {
             return true;
         }
+        let (current, windows) = self.saved_view(|buffer| self.is_workspace_document(buffer));
         let snapshot = SessionSnapshot::editor_view(
             cwd,
             buffers,
-            self.buffer_manager.active_index(),
-            self.window_manager.snapshot(),
+            current,
+            windows,
             self.panel_manager.snapshot(usize::from(self.size.0)),
         );
         let session = self

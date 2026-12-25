@@ -12526,6 +12526,11 @@ impl Editor {
         if self.replaying_semantic_change || !Self::event_is_replayable_input(event) {
             return;
         }
+        if self.current_buffer().terminal {
+            // Its text changes by itself, not through keys that could be repeated.
+            self.pending_semantic_change = None;
+            return;
+        }
 
         if started_in_normal && action.is_some_and(KeyAction::repeats_last_change) {
             self.pending_semantic_change = None;
@@ -28161,6 +28166,7 @@ impl Editor {
             .buffer_manager
             .iter()
             .enumerate()
+            .filter(|(_, buffer)| !buffer.terminal)
             .map(|(index, buffer)| {
                 let (cursor_x, cursor_y, viewport_top) =
                     session_buffer_position(buffer, index, &visible_buffer_positions);
@@ -28185,12 +28191,12 @@ impl Editor {
                             .map(|directory| directory.path.clone()),
                         // Periodic snapshots flatten the structurally shared Rope on the
                         // writer thread so large open buffers cannot stall input.
-                        contents: if include_disk_contents && !buffer.terminal {
+                        contents: if include_disk_contents {
                             buffer.contents()
                         } else {
                             String::new()
                         },
-                        saved_contents: if include_disk_contents && !buffer.terminal {
+                        saved_contents: if include_disk_contents {
                             buffer
                                 .saved_contents_snapshot()
                                 .map(|contents| contents.to_string())
@@ -28221,12 +28227,16 @@ impl Editor {
             .buffer_manager
             .iter()
             .enumerate()
+            .filter(|(_, buffer)| !buffer.terminal)
             .map(|(index, buffer)| (buffer.id(), index))
             .collect::<HashMap<_, _>>();
+        let is_saved = |buffer: &Buffer| !buffer.terminal;
+        let (current_buffer, window_layout) = self.saved_view(is_saved);
         let window_jumps = self
             .window_manager
             .windows()
             .into_iter()
+            .filter(|window| is_saved(&self.buffer_manager[window.buffer_index]))
             .enumerate()
             .map(|(window_index, window)| {
                 let jumps = window
@@ -28328,8 +28338,8 @@ impl Editor {
                 ..SessionSnapshot::editor_view(
                     cwd,
                     buffers,
-                    self.buffer_manager.active_index(),
-                    self.window_manager.snapshot(),
+                    current_buffer,
+                    window_layout,
                     self.panel_manager.snapshot(usize::from(self.size.0)),
                 )
             },
@@ -28428,12 +28438,8 @@ impl Editor {
         let content_snapshots = self
             .buffer_manager
             .iter()
-            .map(|buffer| {
-                if buffer.terminal {
-                    return (ropey::Rope::new(), None);
-                }
-                (buffer.contents_snapshot(), buffer.saved_contents_snapshot())
-            })
+            .filter(|buffer| !buffer.terminal)
+            .map(|buffer| (buffer.contents_snapshot(), buffer.saved_contents_snapshot()))
             .collect::<Vec<_>>();
         let (mut snapshot, disk_fingerprints) =
             self.durable_session_snapshot(/*include_disk_contents*/ false);
@@ -28541,13 +28547,14 @@ impl Editor {
             })
             .collect();
 
+        let (current_buffer_index, window_layout) = self.saved_view(|buffer| !buffer.terminal);
         EditorStateSnapshot {
             version: 2,
             cwd,
             saved_at,
             buffers,
-            current_buffer_index: self.buffer_manager.active_index(),
-            window_layout: self.window_manager.snapshot(),
+            current_buffer_index,
+            window_layout,
             panels: self.panel_manager.snapshot(usize::from(self.size.0)),
         }
     }
