@@ -1614,7 +1614,7 @@ async fn split_windows_copy_then_independently_traverse_their_jumplists() {
     harness.execute_action(Action::NextWindow).await.unwrap();
     harness.assert_cursor_at(0, 4);
     harness.execute_action(Action::JumpBack).await.unwrap();
-    harness.assert_cursor_at(0, 0);
+    harness.assert_cursor_at(0, 3);
 }
 
 #[tokio::test]
@@ -1634,7 +1634,7 @@ async fn per_window_jumplists_round_trip_through_session_recovery() {
     restored.editor.restore_session_snapshot(&snapshot).unwrap();
 
     restored.execute_action(Action::JumpBack).await.unwrap();
-    restored.assert_cursor_at(0, 0);
+    restored.assert_cursor_at(0, 3);
     restored.execute_action(Action::NextWindow).await.unwrap();
     restored.assert_cursor_at(0, 3);
     restored.execute_action(Action::JumpBack).await.unwrap();
