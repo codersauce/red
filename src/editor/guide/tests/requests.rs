@@ -41,9 +41,11 @@ async fn a_new_question_replaces_a_running_answer_and_late_text_is_dropped() {
 async fn made_up_shortcuts_and_commands_do_not_get_through() {
     let mut h = Harness::new();
     h.ask("quit everything").await;
-    h.answer(">do editor.no_such_command\nPress `Ctrl-Alt-q` to leave.")
-        .await;
-    assert!(!h.shows("Ctrl-Alt-q"));
+    for _ in 0..2 {
+        h.answer(">do editor.no_such_command\nPress `Ctrl-Alt-q` to leave.")
+            .await;
+        assert!(!h.shows("Ctrl-Alt-q"));
+    }
     assert!(h.shows("Red has no command for that"), "{:#?}", h.rows());
 }
 
@@ -93,10 +95,12 @@ async fn nothing_is_edited_after_a_step_that_red_could_not_read() {
     let (mut h, file) = with_code().await;
     let before = h.text(file);
     h.ask("comment out main").await;
-    // Without the bar, this names no place.
-    h.answer(">do cursor.go_to main\n>do edit.comment\nCommented out.")
-        .await;
-    assert_eq!(h.text(file), before);
+    for _ in 0..2 {
+        // Without the bar, this names no place.
+        h.answer(">do cursor.go_to main\n>do edit.comment\nCommented out.")
+            .await;
+        assert_eq!(h.text(file), before);
+    }
     assert!(
         h.shows("could not read one of the steps"),
         "{:#?}",
@@ -194,4 +198,152 @@ async fn an_arrow_or_an_offer_can_be_the_whole_answer() {
         assert!(h.shows(shows), "{answer}: {:#?}", h.rows());
         assert_eq!(!h.shows("I have no answer"), understood, "{answer}");
     }
+}
+
+impl Harness {
+    /// What the model was asked since the last look.
+    fn asked(&mut self) -> Vec<String> {
+        std::iter::from_fn(|| self.speaker.say.try_recv().ok())
+            .filter_map(|say| match say {
+                Say::Ask { text, .. } => Some(text),
+                Say::Stop => None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn the_model_is_asked_once_more_when_red_cannot_use_its_answer() {
+    for (wrong, problem) in [
+        (">do editor.quit", "no command `editor.quit`"),
+        (">offer editor.quit | Quit", "no command `editor.quit`"),
+        ("Splitting.\n>split it", "split it: unknown step"),
+        (">point nowhere | here", "point nowhere | here"),
+    ] {
+        let mut h = Harness::new();
+        let before = h.geometry();
+        h.ask("split this").await;
+        let first = h.editor.guide.request.turn;
+        h.answer(wrong).await;
+        let asked = h.asked();
+        assert_eq!(asked.len(), 1, "{wrong}");
+        assert!(asked[0].contains(problem), "{asked:?}");
+        assert!(asked[0].ends_with("<user>split this</user>"), "{asked:?}");
+        // The user sees nothing of it.
+        for hidden in [
+            "no command",
+            "could not read",
+            "Splitting",
+            "I have no answer",
+        ] {
+            assert!(!h.shows(hidden), "{wrong}: {:#?}", h.rows());
+        }
+        assert_eq!(h.editor.guide.layer.exchange.phase, Phase::Waiting);
+
+        // What is left of the first answer does not count.
+        h.stream(first, "\n>do window.split_horizontal\nLate.\n")
+            .await;
+        h.speaker.heard.send(Heard::Done { turn: first }).unwrap();
+        h.settle().await;
+        assert_eq!(h.geometry(), before);
+        assert!(h.editor.guide.request.is_running());
+
+        h.answer(">do window.split_vertical\nSide by side.").await;
+        assert_eq!(h.geometry().len(), 2, "{:#?}", h.rows());
+        assert!(!h.shows("Late"));
+        h.short_key('u').await;
+        assert_eq!(h.geometry(), before);
+    }
+}
+
+#[tokio::test]
+async fn the_model_is_not_asked_once_more_when_something_came_of_its_answer() {
+    for before in [
+        ">do window.split_vertical",
+        ">do window.close w99",
+        ">do file.force_quit",
+        ">offer window.split_vertical | Split it",
+        ">point statusline | here",
+        ">agent | look into it",
+    ] {
+        let mut h = Harness::new();
+        h.ask("do it").await;
+        h.answer(&format!("{before}\n>do editor.quit\nDone.")).await;
+        assert_eq!(h.asked(), Vec::<String>::new(), "{before}");
+        assert!(!h.editor.guide.request.is_running());
+    }
+    // Text is enough, when only an arrow is wrong.
+    let mut h = Harness::new();
+    h.ask("where is it?").await;
+    h.answer(">point nowhere | here\nAt the bottom.").await;
+    assert!(h.asked().is_empty());
+    assert!(h.shows("At the bottom."), "{:#?}", h.rows());
+}
+
+#[tokio::test]
+async fn the_second_try_can_be_stopped_like_the_first() {
+    for key in ["escape", "stop", "u", "question"] {
+        let mut h = Harness::new();
+        let start = h.geometry();
+        h.ask("split this").await;
+        h.answer(">do window.split_vertical\nDone.").await;
+        let split = h.geometry();
+        h.ask("quit").await;
+        h.answer(">do editor.quit").await;
+        assert_eq!(h.asked().len(), 1);
+        let second = h.editor.guide.request.turn;
+        match key {
+            "escape" => h.press(KeyCode::Esc, KeyModifiers::NONE).await,
+            "stop" => {
+                h.press(KeyCode::Char('c'), KeyModifiers::CONTROL).await;
+                assert!(h.shows("Stopped."), "{:#?}", h.rows());
+            }
+            // As in a first answer that has done nothing yet, it is a letter.
+            "u" => {
+                h.short_key('u').await;
+                assert_eq!(h.geometry(), split);
+                assert!(h.editor.guide.layer.has_text());
+                h.answer(">do window.balance\nDone.").await;
+                assert!(!h.editor.guide.request.is_running());
+                continue;
+            }
+            _ => {
+                h.ask("which theme is this?").await;
+            }
+        }
+        h.stream(second, ">do window.split_vertical\nLate.\n").await;
+        assert_eq!(h.geometry(), split, "{key}");
+        assert!(!h.shows("Late."), "{key}: {:#?}", h.rows());
+        if key == "question" {
+            // A new question has its own second try.
+            h.answer(">do editor.quit").await;
+            assert_eq!(h.asked().len(), 1);
+            h.answer("Red.").await;
+            assert!(h.shows("Red."), "{:#?}", h.rows());
+        }
+        assert_ne!(h.geometry(), start);
+    }
+}
+
+/// A new session would not know what the second try is about.
+#[tokio::test]
+async fn a_worn_session_stays_for_the_second_try() {
+    let mut h = Harness::new();
+    for _ in 1..super::super::requests::TURNS_PER_SESSION {
+        h.ask("hello").await;
+        h.answer("Hello.").await;
+    }
+    h.ask("quit").await;
+    h.answer(">do editor.quit").await;
+    assert_eq!(h.asked().len(), 1);
+    h.answer("I can't.").await;
+    assert!(h.shows("I can't."), "{:#?}", h.rows());
+    // Now it is replaced.
+    h.settle().await;
+    let text = "too late".to_string();
+    assert!(h
+        .speaker
+        .heard
+        .send(Heard::Text { turn: 99, text })
+        .is_err());
 }

@@ -298,7 +298,7 @@ impl Sight {
         text
     }
 
-    /// Small models read "right half" more reliably than coordinates.
+    /// Models read "right half" more reliably than coordinates.
     fn place(&self, window: &SeenWindow) -> String {
         let left = self.windows.iter().map(|w| w.x).min().unwrap_or(0);
         let top = self.windows.iter().map(|w| w.y).min().unwrap_or(0);
@@ -437,6 +437,15 @@ pub(crate) fn request(question: &str, sight: &Sight, last_effect: Option<&str>) 
     }
     let _ = write!(text, "<user>{question}</user>");
     text
+}
+
+/// Asks again after an answer that red could not use. The session still has the first try.
+pub(crate) fn once_more(question: &str, problem: &str) -> String {
+    format!(
+        "<red>\n{problem} Nothing has happened yet. Answer the request again, with commands, \
+         arguments and targets exactly as your instructions list them. If none of them fits, say \
+         so. Do not mention this message.\n</red>\n<user>{question}</user>"
+    )
 }
 
 const DOCS: &[&str] = &[

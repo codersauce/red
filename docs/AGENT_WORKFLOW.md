@@ -21,7 +21,11 @@ and restart Red.
 [agent]
 backend = "claude"
 # claude_command = "/absolute/path/to/claude"
+# flare_model = "haiku"
 ```
+
+`flare_model` is the model that [Flare](GETTING_STARTED.md#asking-the-editor) asks. The Agent
+pane does not use it.
 
 `red --agent-check` checks the selected executable and version offline. Use
 `claude auth status` if a prompt fails to sign in. Red uses the CLI's login

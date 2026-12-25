@@ -179,6 +179,9 @@ icon_style = "nerd_font"
 # Inline assist and commit messages continue to use the installed Codex CLI.
 backend = "codex"
 # claude_command = "/path/to/claude"
+# The model that Flare asks. Claude Code takes "haiku", "opus" or a full name, Codex a
+# family such as "luna" or a full name. Restart Red to switch.
+# flare_model = "haiku"
 # Read-only Lua commands deliberately exposed to the agent, as "plugin-id/Command".
 plugin_commands = []
 # command = "/path/to/codex"
