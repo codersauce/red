@@ -145,6 +145,20 @@ mod tests {
     }
 
     #[test]
+    fn red_reads_a_paste_split_at_any_byte_as_one_event() {
+        let input = b"\x1b[200~dd\r\x1b[?0u\x1b[201~";
+        for split in 2..input.len() {
+            let mut parser = Parser::default();
+            parser.advance(&input[..split], false);
+            assert_eq!(parser.next(), None, "split {}", split);
+            parser.advance(&input[split..], false);
+            let paste = InternalEvent::Event(Event::Paste("dd\r\x1b[?0u".into()));
+            assert_eq!(parser.next(), Some(paste), "split {}", split);
+            assert_eq!(parser.next(), None);
+        }
+    }
+
+    #[test]
     fn red_replays_ambiguous_prefixes_as_keys() {
         let alt_bracket = InternalEvent::Event(Event::Key(KeyEvent::new(
             KeyCode::Char(']'),

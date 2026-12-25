@@ -214,6 +214,15 @@ pub fn read() -> std::io::Result<Event> {
     }
 }
 
+/// Puts back bytes that something else has read from the terminal.
+///
+/// They are parsed as if they came next, so a sequence or a paste that is cut off at the
+/// end goes on with what the terminal sends afterwards.
+#[cfg(unix)]
+pub fn unread(bytes: &[u8]) {
+    lock_internal_event_reader().unread(bytes);
+}
+
 /// Polls to check if there are any `InternalEvent`s that can be read within the given duration.
 pub(crate) fn poll_internal<F>(timeout: Option<Duration>, filter: &F) -> std::io::Result<bool>
 where

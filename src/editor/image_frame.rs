@@ -717,14 +717,13 @@ impl super::Editor {
         self.images.borrow().epoch()
     }
 
-    /// Asks the terminal about images. Returns what the user typed meanwhile.
-    pub(super) fn probe_terminal_graphics(&self) -> Vec<u8> {
+    pub(super) fn probe_terminal_graphics(&self) {
         if self.config.markdown_images == MarkdownImagesMode::Off {
-            return Vec::new();
+            return;
         }
         let mut images = self.images.borrow_mut();
         images.terminal_epoch = images.terminal_epoch.wrapping_add(1);
-        images.terminal.probe()
+        images.terminal.probe();
     }
 
     /// Takes in images that finished loading. Returns whether to draw again.

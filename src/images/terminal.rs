@@ -68,12 +68,11 @@ impl TerminalGraphics {
         self.output = output;
     }
 
-    /// Asks the terminal what it supports. Returns what the user typed meanwhile,
-    /// which nothing else will read.
-    pub(crate) fn probe(&mut self) -> Vec<u8> {
-        let typed = self.detection.ask();
+    /// Asks the terminal what it supports. What the user types meanwhile arrives as
+    /// ordinary events afterwards.
+    pub(crate) fn probe(&mut self) {
+        self.detection.ask();
         self.note_cell(self.detection.cell(), ioctl_cell_pixels());
-        typed
     }
 
     /// Finds out in the background who looks through the multiplexer. Call it

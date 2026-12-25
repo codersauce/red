@@ -78,10 +78,16 @@ impl Detection {
         }
     }
 
-    /// Nothing is asked, so nothing typed gets lost.
-    pub(super) fn ask(&mut self) -> Vec<u8> {
-        Vec::new()
+    #[cfg(test)]
+    pub(super) fn for_test(variables: &[(&str, &str)]) -> Self {
+        Self::from_variables(|name| {
+            let found = variables.iter().find(|(key, _)| *key == name);
+            found.map(|(_, value)| (*value).to_string())
+        })
     }
+
+    /// Nothing is asked, so nothing typed gets lost.
+    pub(super) fn ask(&mut self) {}
 
     pub(super) fn cell(&self) -> Option<(u16, u16)> {
         None
@@ -119,13 +125,6 @@ impl Detection {
 mod tests {
     use super::*;
 
-    fn hints(variables: &[(&str, &str)]) -> Detection {
-        Detection::from_variables(|name| {
-            let found = variables.iter().find(|(key, _)| *key == name);
-            found.map(|(_, value)| (*value).to_string())
-        })
-    }
-
     #[test]
     fn variables_choose_kitty_then_iterm_then_sixel() {
         for (variable, value, protocol) in [
@@ -135,21 +134,24 @@ mod tests {
             ("TERM_PROGRAM", "iTerm.app", GraphicsProtocol::Iterm2),
             ("WT_SESSION", "1", GraphicsProtocol::Sixel),
         ] {
-            let hints = hints(&[(variable, value)]);
+            let hints = Detection::for_test(&[(variable, value)]);
             assert_eq!(hints.graphics(), Some(protocol), "{variable}");
             assert!(hints.truecolor());
         }
-        assert_eq!(hints(&[("COLORTERM", "truecolor")]).graphics(), None);
-        assert!(!hints(&[("TERM", "dumb")]).truecolor());
+        assert_eq!(
+            Detection::for_test(&[("COLORTERM", "truecolor")]).graphics(),
+            None
+        );
+        assert!(!Detection::for_test(&[("TERM", "dumb")]).truecolor());
         // VS Code can draw images, but only if the user has switched that on.
-        let vscode = hints(&[("TERM_PROGRAM", "vscode")]);
+        let vscode = Detection::for_test(&[("TERM_PROGRAM", "vscode")]);
         assert_eq!((vscode.graphics(), vscode.truecolor()), (None, true));
     }
 
     #[test]
     fn variables_inside_a_multiplexer_choose_nothing() {
         for multiplexer in ["TMUX", "ZELLIJ", "STY"] {
-            let hints = hints(&[(multiplexer, "1"), ("KITTY_WINDOW_ID", "1")]);
+            let hints = Detection::for_test(&[(multiplexer, "1"), ("KITTY_WINDOW_ID", "1")]);
             assert_eq!(hints.graphics(), None, "{multiplexer}");
             assert_eq!(hints.in_tmux(), multiplexer == "TMUX");
         }

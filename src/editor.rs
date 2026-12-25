@@ -9531,12 +9531,13 @@ impl Editor {
         let interactive_startup = perf::PerfSpan::start("startup:interactive");
         terminal::enable_raw_mode()?;
         self.terminal_active = true;
-        let typed = crate::terminal_input::typed_events(&self.probe_terminal_graphics());
-        self.edit_batch.pending_input.extend(typed);
+        // Before the questions, so that a paste during them doesn't run as commands. One
+        // that arrives before this line has no markers and can't be told from typing.
+        self.stdout.execute(event::EnableBracketedPaste)?;
+        self.probe_terminal_graphics();
         self.stdout
             .execute(event::EnableMouseCapture)?
             .execute(event::EnableFocusChange)?
-            .execute(event::EnableBracketedPaste)?
             .execute(terminal::EnterAlternateScreen)?;
         self.keyboard_protocol = crate::keyboard::KeyboardProtocol::start(
             &mut self.stdout,

@@ -38,14 +38,17 @@ impl Detection {
         Self::with_report(tests::report(variables, b""))
     }
 
-    /// Asks the terminal. Returns what the user typed meanwhile.
-    pub(super) fn ask(&mut self) -> Vec<u8> {
+    pub(super) fn ask(&mut self) {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
-            return Vec::new();
+            return;
         }
         let asked = Detector::new().ask_terminal(&mut self.nearest, ASKING_LIMIT);
+        if !asked.typed.is_empty() {
+            // The bytes come without their timing, so Esc and a key pressed right after it
+            // are read as that key with Alt.
+            crossterm::event::unread(&asked.typed);
+        }
         self.ask_viewers();
-        asked.typed
     }
 
     /// The size of a cell in pixels.

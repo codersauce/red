@@ -154,6 +154,10 @@ impl EventSource for UnixInternalEventSource {
         }
     }
 
+    fn unread(&mut self, bytes: &[u8]) {
+        self.parser.advance(bytes, false);
+    }
+
     #[cfg(feature = "event-stream")]
     fn waker(&self) -> Waker {
         self.waker.clone()
