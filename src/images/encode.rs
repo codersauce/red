@@ -164,7 +164,8 @@ pub(crate) fn sixel_transmit(rgba: &[u8], width: usize, height: usize) -> String
         *id_slot = id;
         used[id as usize] = true;
     }
-    let mut out = String::from("\u{1b}Pq");
+    // Without the 1:1, terminals draw a pixel twice as high as wide.
+    let mut out = format!("\u{1b}P0;1;0q\"1;1;{width};{height}");
     for id in 0..216u16 {
         if !used[id as usize] {
             continue;
@@ -180,15 +181,11 @@ pub(crate) fn sixel_transmit(rgba: &[u8], width: usize, height: usize) -> String
     let mut band_start = 0;
     while band_start < height {
         let band_height = (height - band_start).min(6);
-        let mut colors = Vec::new();
-        for id in 0..216u16 {
-            if (0..band_height)
-                .any(|row| (0..width).any(|col| ids[(band_start + row) * width + col] == id))
-            {
-                colors.push(id);
-            }
+        let mut in_band = [false; 216];
+        for id in &ids[band_start * width..(band_start + band_height) * width] {
+            in_band[usize::from(*id)] = true;
         }
-        for id in colors {
+        for id in (0..216u16).filter(|id| in_band[usize::from(*id)]) {
             out.push_str(&format!("#{id}"));
             let mut col = 0;
             while col < width {
@@ -220,8 +217,11 @@ pub(crate) fn sixel_transmit(rgba: &[u8], width: usize, height: usize) -> String
             }
             out.push('$');
         }
-        out.push('-');
         band_start += 6;
+        // A line break after the last band could scroll the screen.
+        if band_start < height {
+            out.push('-');
+        }
     }
     out.push_str("\u{1b}\\");
     out
@@ -302,7 +302,7 @@ mod tests {
     fn sixel_and_iterm_payloads_carry_the_image() {
         let red = [255, 0, 0, 255];
         let sixel = sixel_transmit(&red, 1, 1);
-        assert!(sixel.starts_with("\u{1b}Pq"));
+        assert!(sixel.starts_with("\u{1b}P0;1;0q\"1;1;1;1#"));
         assert!(sixel.ends_with("\u{1b}\\"));
         let larger = sixel_transmit(&red.repeat(40 * 20), 40, 20);
         assert!(larger.len() > sixel.len());

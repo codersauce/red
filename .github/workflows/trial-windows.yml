@@ -6,10 +6,10 @@ on:
     branches: [trial/detty-windows]
 
 concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.sha }}
 
 permissions:
+  actions: read
   contents: read
 
 env:
@@ -37,12 +37,12 @@ jobs:
           cargo test --locked --all-features --no-run --test trial_windows 2>&1 | Tee-Object build.txt
           if ($LASTEXITCODE) { exit 1 }
           $line = Select-String -Path build.txt -Pattern 'Executable .*\((.*trial_windows.*\.exe)\)' | Select-Object -Last 1
-          New-Item -ItemType Directory tools | Out-Null
-          Copy-Item $line.Matches[0].Groups[1].Value tools/trial.exe
+          New-Item -ItemType Directory trial-bin | Out-Null
+          Copy-Item $line.Matches[0].Groups[1].Value trial-bin/trial.exe
       - uses: actions/upload-artifact@v4
         with:
           name: tools
-          path: tools
+          path: trial-bin
       - name: A larger stack for the debug build
         run: python trial/stack.py target/debug/red.exe 16384
       - name: Keys while Red starts
@@ -52,7 +52,7 @@ jobs:
         env:
           RED_TRIAL_OUT: ${{ github.workspace }}\out-keys
         run: |
-          & tools/trial.exe --nocapture --test-threads=1
+          & trial-bin/trial.exe --nocapture --test-threads=1
           exit $LASTEXITCODE
       - name: The same with the released version
         if: ${{ !cancelled() }}
@@ -64,7 +64,7 @@ jobs:
           gh release download v0.17.0 -p red-x86_64-pc-windows-msvc.zip -O released.zip
           Expand-Archive released.zip released
           $env:RED_TRIAL_PROGRAM = (Get-ChildItem released -Recurse -Filter red.exe | Select-Object -First 1).FullName
-          & tools/trial.exe --nocapture --test-threads=1 keys_typed_while_red_starts
+          & trial-bin/trial.exe --nocapture --test-threads=1 keys_typed_while_red_starts
       - name: Red in real terminals
         if: ${{ !cancelled() }}
         timeout-minutes: 6
@@ -82,37 +82,11 @@ jobs:
           retention-days: 7
 
   # Does main overflow its stack when it saves, without the changes of the trial?
-  main:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        profile: [dev, release]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: false
-          shared-key: validation-${{ runner.os }}
-          cache-targets: false
-          cache-directories: target
-      - run: cargo build --locked --bin red --profile ${{ matrix.profile }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: main-${{ matrix.profile }}
-          path: target/${{ matrix.profile == 'dev' && 'debug' || 'release' }}/red.exe
-
   stack:
-    needs: [windows, main]
+    needs: windows
     if: ${{ !cancelled() }}
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -125,6 +99,14 @@ jobs:
         run: |
           gh release download v0.17.0 -p red-x86_64-pc-windows-msvc.zip -O released.zip
           Expand-Archive released.zip got/released
+          # Built from main by an earlier run.
+          foreach ($name in 'main-dev', 'main-release') {
+            foreach ($try in 1..80) {
+              gh run download 51737094818 -n $name -D got/$name
+              if ($LASTEXITCODE -eq 0) { break }
+              Start-Sleep 15
+            }
+          }
           $env:RED_TRIAL_CASE = 'nothing, answered'
           foreach ($name in 'released', 'main-release', 'main-dev') {
             $program = (Get-ChildItem "got/$name" -Recurse -Filter red.exe | Select-Object -First 1).FullName
