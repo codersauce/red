@@ -10,7 +10,11 @@ mod index;
 
 use std::path::{Path, PathBuf};
 
-pub use analyze::{last_type_name, Analysis, Role, Span, INLINE_PARSE_BYTES, MAX_SOURCE_BYTES};
+pub use analyze::{
+    definitions_named, last_type_name, Analysis, NamedDefinition, Role, Span, INLINE_PARSE_BYTES,
+    MAX_SOURCE_BYTES,
+};
+pub use index::files_defining;
 pub use index::{language_id_from_path, normalize_path, repo_root, Index, ScanStats};
 
 use crate::highlighter::LanguageRegistry;

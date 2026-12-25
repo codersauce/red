@@ -766,6 +766,29 @@ impl super::Editor {
         self.images.borrow_mut().frame.seal(buffer);
     }
 
+    /// The cells of images that disappear when one of them changes, other than under a
+    /// layer that covers the image anyway.
+    pub(super) fn cells_under_images(
+        &self,
+        buffer: &RenderBuffer,
+        layer: ScreenRect,
+    ) -> Vec<(usize, crate::ui::render_buffer::Cell)> {
+        let images = self.images.borrow();
+        let staged = images.frame.staged.iter();
+        staged
+            .filter(|image| image.raster.protocol != GraphicsProtocol::Kitty)
+            .map(StagedImage::rect)
+            .filter(|rect| !image_hidden_by_overlays(*rect, &[layer]))
+            .flat_map(|rect| {
+                (rect.y..(rect.y + rect.height).min(buffer.height)).flat_map(move |y| {
+                    (rect.x..(rect.x + rect.width).min(buffer.width)).map(move |x| (x, y))
+                })
+            })
+            .map(|(x, y)| y * buffer.width + x)
+            .map(|index| (index, buffer.cells[index].clone()))
+            .collect()
+    }
+
     pub(super) fn commit_images(&mut self, buffer: &RenderBuffer) {
         if self.images.borrow_mut().frame.commit(buffer) {
             self.force_full_redraw = true;

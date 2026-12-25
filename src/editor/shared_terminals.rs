@@ -115,6 +115,20 @@ fn mentions(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Replaces each `@name` in a text with what `replace` returns for the name.
+pub(super) fn replace_mentions(text: &str, replace: impl Fn(&str) -> String) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut done = 0;
+    for name in mentions(text) {
+        let start = name.as_ptr() as usize - text.as_ptr() as usize;
+        result.push_str(&text[done..start - OWN.len_utf8()]);
+        result.push_str(&replace(name));
+        done = start + name.len();
+    }
+    result.push_str(&text[done..]);
+    result
+}
+
 /// The sign a prompt ends with, such as `$`. The folder before it can change.
 fn prompt_sign(prompt: &Option<String>) -> Option<char> {
     prompt.as_ref()?.trim_end().chars().next_back()
