@@ -2289,7 +2289,7 @@ impl DetachedEditorCore {
         editor.notification_exposure = None;
         let mut runtime = editor.create_plugin_runtime()?;
         editor.initialize_plugins(&mut runtime).await?;
-        editor.ensure_current_buffer_lsp_opened().await?;
+        editor.open_startup_document_in_lsp().await;
         let mut render_buffer = RenderBuffer::new(
             editor.size.0 as usize,
             editor.size.1 as usize,
@@ -9672,7 +9672,7 @@ impl Editor {
             self.size.1 as usize,
             &Style::default(),
         );
-        self.ensure_current_buffer_lsp_opened().await?;
+        self.open_startup_document_in_lsp().await;
         let (columns, rows) = terminal::size()?;
         self.resize_terminal_surface(columns, rows, &mut buffer);
         self.prepare_startup_welcome();
@@ -24536,6 +24536,13 @@ impl Editor {
             Severity::Warning,
             Some(format!("Language server unavailable: {error}")),
         );
+    }
+
+    /// Red starts without the language server if it can't open the first document.
+    async fn open_startup_document_in_lsp(&mut self) {
+        if let Err(error) = self.ensure_current_buffer_lsp_opened().await {
+            self.report_lsp_failure("open document", &error);
+        }
     }
 
     async fn ensure_current_buffer_lsp_opened(&mut self) -> anyhow::Result<()> {
@@ -43979,7 +43986,8 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
         assert!(editor.current_dialog.is_none());
     }
 
-    /// Minimal client whose managed-server identity can change mid-test.
+    /// Minimal client whose managed-server identity can change mid-test. Instance 0 is a
+    /// server that can't open documents.
     struct RestartableLsp {
         instance: std::sync::Arc<std::sync::atomic::AtomicU64>,
     }
@@ -43992,9 +44000,12 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
 
         async fn did_open(
             &mut self,
-            _file: &str,
+            file: &str,
             _contents: &str,
         ) -> Result<(), crate::lsp::LspError> {
+            if self.server_instance_for_file(file) == Some(0) {
+                return Err(crate::lsp::LspError::ServerError("no server".into()));
+            }
             Ok(())
         }
 
@@ -44058,6 +44069,25 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
         fn server_instance_for_file(&self, _file: &str) -> Option<u64> {
             Some(self.instance.load(std::sync::atomic::Ordering::SeqCst))
         }
+    }
+
+    #[tokio::test]
+    async fn red_starts_when_the_language_server_cannot_open_the_first_document() {
+        let config: Config = toml::from_str(include_str!("../default_config.toml")).unwrap();
+        let lsp = Box::new(RestartableLsp {
+            instance: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        });
+        let file = std::env::temp_dir().join("red-startup-error.rs");
+        let buffer = Buffer::new(Some(file.display().to_string()), "text\n".into());
+        let mut editor =
+            Editor::with_size(lsp, 80, 24, config, Theme::default(), vec![buffer]).unwrap();
+        editor.test_disable_terminal_output();
+
+        let mut core = DetachedEditorCore::new(editor).await.unwrap();
+        assert_eq!(core.editor.current_buffer().contents(), "text\n");
+        let message = core.editor.last_error.as_deref().unwrap_or_default();
+        assert!(message.contains("Language server unavailable"), "{message}");
+        core.shutdown().await;
     }
 
     #[tokio::test]
