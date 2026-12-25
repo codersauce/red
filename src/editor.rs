@@ -231,10 +231,11 @@ use crate::{
     },
     preferences::{PanelLayoutPreference, PickerFilterKind, PickerFilterSlot, PreferencesStore},
     session::{
-        capture_session_disk_fingerprint, detect_disk_divergence, read_session_disk_contents,
-        RecoveryDivergence, SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint,
-        SessionJump, SessionMark, SessionSnapshot, SessionStore, SessionVisualMode,
-        SessionVisualSelection, SessionWindowJumps, SESSION_SCHEMA_VERSION,
+        capture_session_disk_fingerprint, detect_disk_divergence,
+        read_current_session_disk_contents, read_session_disk_contents, RecoveryDivergence,
+        SessionAnchorAffinity, SessionBufferSnapshot, SessionDiskFingerprint, SessionJump,
+        SessionMark, SessionSnapshot, SessionStore, SessionVisualMode, SessionVisualSelection,
+        SessionWindowJumps, SESSION_SCHEMA_VERSION,
     },
     textobjects::{ResolvedTextObject, SyntaxObjectKind, SyntaxTextObjectService},
     theme::{Style, Theme},
@@ -27790,8 +27791,10 @@ impl Editor {
             let known_base = saved.saved_contents.is_some() || !saved.dirty;
             let buffer = &mut self.buffer_manager[index];
             let change = known_base
-                .then(|| buffer.detect_external_file_change().ok().flatten())
-                .flatten();
+                // A pipe or a huge file in its place must not stop the start.
+                .then(|| read_current_session_disk_contents(Path::new(path)).ok())
+                .flatten()
+                .and_then(|disk| buffer.external_change_to(disk.as_deref()));
             if let Some(change) = change {
                 buffer.set_external_file_change(Some(change));
                 // An unedited buffer is loaded again soon, as for any open file.
@@ -31841,6 +31844,28 @@ mod test {
             harness.press_char(key).await;
         }
         assert!(harness.editor.scheduled_completion.is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_in_place_of_a_file_does_not_stop_the_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "old\n").unwrap();
+        let name = path.to_string_lossy().into_owned();
+        let mut first = lsp_test_editor(vec![Buffer::new(Some(name), "old\n".to_string())]);
+        let snapshot = first.test_session_snapshot();
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+
+        let (sender, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut resumed = lsp_test_editor(Editor::buffers_from_session_snapshot(&snapshot));
+            let divergences = resumed.restore_session_snapshot(&snapshot).unwrap();
+            let _ = sender.send((divergences.len(), resumed.buffer_manager[0].contents()));
+        });
+        let result = done.recv_timeout(Duration::from_secs(20));
+        assert_eq!(result.unwrap(), (1, "old\n".to_string()));
     }
 
     #[tokio::test]

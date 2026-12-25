@@ -2009,7 +2009,7 @@ fn normalized_session_disk_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn read_current_session_disk_contents(path: &Path) -> io::Result<Option<String>> {
+pub(crate) fn read_current_session_disk_contents(path: &Path) -> io::Result<Option<String>> {
     let Some(fingerprint) = capture_session_disk_fingerprint(path)? else {
         return Ok(None);
     };
