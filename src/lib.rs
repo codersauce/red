@@ -47,6 +47,7 @@ mod file_io;
 pub mod formatter;
 mod framing;
 mod grammar;
+mod guide;
 pub mod headless;
 pub mod highlighter;
 pub(crate) mod images;
