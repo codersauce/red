@@ -242,7 +242,7 @@ impl Editor {
             && self.inline_snapshot().as_ref() == Some(snapshot)
     }
 
-    fn inline_editor_focused(&self) -> bool {
+    pub(super) fn inline_editor_focused(&self) -> bool {
         self.is_insert()
             && !self.workspace_manager.is_active()
             && !self.panel_manager.has_focused_panel()

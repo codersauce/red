@@ -213,6 +213,13 @@ fn describe_key(key: KeyEvent) -> String {
     )
 }
 
+/// Whether a character key with these modifiers types its character. Ctrl and Alt together
+/// are AltGr, which many keyboard layouts need for characters such as `@` or `{`.
+pub(crate) fn types_character(modifiers: KeyModifiers) -> bool {
+    let command = modifiers.difference(KeyModifiers::SHIFT);
+    command.is_empty() || command == KeyModifiers::CONTROL | KeyModifiers::ALT
+}
+
 pub(crate) fn modal_key(key: KeyEvent) -> Option<vimlet::Key> {
     use vimlet::Key;
     Some(match key.code {

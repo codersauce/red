@@ -250,6 +250,9 @@ impl Editor {
                     | Action::InsertPastedText(_)
                     | Action::DeleteCharAtCursorPos
                     | Action::DeletePreviousChar
+                    | Action::DeletePreviousWord
+                    | Action::DeleteToLineStart
+                    | Action::InsertFromRegister(_)
                     | Action::DeleteCharAt(_, _)
                     | Action::ReplaceCharsAtCursor { .. }
                     | Action::ReplaceSelection(_)

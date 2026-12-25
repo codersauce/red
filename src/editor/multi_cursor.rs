@@ -9,12 +9,30 @@ use crate::{
 };
 use futures::future::BoxFuture;
 
-use super::{Action, Content, ContentKind, Editor, Mode, RenderBuffer, Runtime};
+use super::{
+    insert_keys::Backwards, Action, Content, ContentKind, Editor, Mode, RenderBuffer, Runtime,
+};
 
 #[derive(Clone, Copy)]
 struct Piece<'a> {
     text: &'a str,
     chars: usize,
+}
+
+/// What each of `cursors` gets from a register. A block has one row for each.
+fn content_pieces(content: &Content, cursors: usize) -> Vec<Piece<'_>> {
+    if content.kind != ContentKind::Blockwise {
+        vec![Piece::new(&content.text); cursors]
+    } else if content.multi_cursor_segments.is_empty() {
+        content.text.lines().take(cursors).map(Piece::new).collect()
+    } else {
+        content
+            .multi_cursor_segments
+            .iter()
+            .take(cursors)
+            .map(|text| Piece::new(text))
+            .collect()
+    }
 }
 
 impl<'a> Piece<'a> {
@@ -106,6 +124,8 @@ pub(super) struct MultiCursorSession {
     selections: SelectionSet,
     extend_selections: Option<Vec<MultiCursorSelection>>,
     occurrence_navigation: bool,
+    /// How many characters each cursor has typed in this insertion.
+    typed: usize,
 }
 
 impl MultiCursorSession {
@@ -373,6 +393,7 @@ impl Editor {
             phase: MultiCursorPhase::Selecting,
             extend_selections: Some(extend_selections),
             occurrence_navigation: true,
+            typed: 0,
             selections,
         });
         true
@@ -473,6 +494,7 @@ impl Editor {
                 selections,
                 extend_selections: None,
                 occurrence_navigation: false,
+                typed: 0,
             });
         }
 
@@ -790,6 +812,7 @@ impl Editor {
         }
         if let Some(session) = self.multi_cursor.as_mut() {
             session.phase = MultiCursorPhase::Inserting;
+            session.typed = 0;
         }
         self.mode = super::Mode::Insert;
         self.insert_entry_cursor = None;
@@ -826,8 +849,59 @@ impl Editor {
         }
         let targets = self.cursor_selections().selected_ranges();
         self.replace_multi_cursor_targets(targets, text);
+        if let Some(session) = self.multi_cursor.as_mut() {
+            session.typed += text.chars().count();
+        }
         self.move_to_active_multi_cursor(true);
         true
+    }
+
+    /// Inserts a register at every cursor, as a paste divides it.
+    pub(super) fn insert_register_at_multi_cursors(&mut self, content: &Content) {
+        let targets = self.cursor_selections().selected_ranges();
+        let pieces = content_pieces(content, targets.len());
+        let length = pieces.first().map_or(0, |piece| piece.chars);
+        let equal = pieces.len() == targets.len() && pieces.iter().all(|p| p.chars == length);
+        self.apply_multi_cursor_replacements(targets, pieces, Placement::Insert);
+        if let Some(session) = self.multi_cursor.as_mut() {
+            // Without a common length, a deletion has no common place to stop.
+            session.typed = if equal { session.typed + length } else { 0 };
+        }
+        self.move_to_active_multi_cursor(true);
+    }
+
+    /// Deletes before every cursor. Each one stops once where its own typed text starts.
+    pub(super) fn delete_backwards_at_multi_cursors(&mut self, kind: Backwards) {
+        let typed = self
+            .current_multi_cursor()
+            .map_or(0, |session| session.typed);
+        let buffer = self.current_buffer();
+        let targets = self
+            .cursor_selections()
+            .ranges()
+            .map(|cursor| {
+                let end = cursor.start;
+                let start = buffer.char_idx_to_position(end.saturating_sub(typed));
+                let target = self
+                    .backwards_target(kind, buffer.char_idx_to_position(end), Some(start))
+                    .map_or(end, |target| buffer.position_to_char_idx(target));
+                CharRange::new(target, end)
+            })
+            .collect();
+        self.delete_multi_cursor_targets(targets);
+    }
+
+    fn delete_multi_cursor_targets(&mut self, targets: Vec<CharRange>) {
+        let removed = targets
+            .iter()
+            .map(|range| range.end - range.start)
+            .max()
+            .unwrap_or_default();
+        self.replace_multi_cursor_targets(targets, "");
+        if let Some(session) = self.multi_cursor.as_mut() {
+            session.typed = session.typed.saturating_sub(removed);
+        }
+        self.move_to_active_multi_cursor(true);
     }
 
     pub(super) fn delete_before_multi_cursors(&mut self) -> bool {
@@ -838,9 +912,8 @@ impl Editor {
             .cursor_selections()
             .ranges()
             .map(|cursor| CharRange::new(self.before_multi_cursor(cursor.start), cursor.start))
-            .collect::<Vec<_>>();
-        self.replace_multi_cursor_targets(targets, "");
-        self.move_to_active_multi_cursor(true);
+            .collect();
+        self.delete_multi_cursor_targets(targets);
         true
     }
 
@@ -914,23 +987,7 @@ impl Editor {
         }
 
         let selecting = targets.iter().any(|range| !range.is_empty());
-        let replacements = if content.kind == ContentKind::Charwise {
-            vec![Piece::new(&content.text); targets.len()]
-        } else if content.multi_cursor_segments.is_empty() {
-            content
-                .text
-                .lines()
-                .take(targets.len())
-                .map(Piece::new)
-                .collect()
-        } else {
-            content
-                .multi_cursor_segments
-                .iter()
-                .take(targets.len())
-                .map(|text| Piece::new(text))
-                .collect()
-        };
+        let replacements = content_pieces(&content, targets.len());
         self.begin_transaction("paste at multi-cursors");
         if selecting {
             self.apply_multi_cursor_replacements(targets, replacements, Placement::Select);

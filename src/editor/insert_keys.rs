@@ -1,0 +1,496 @@
+//! Vim's Insert-mode keys that delete backwards or insert a register.
+//!
+//! Text that the running insertion typed is taken back one character at a time, so dot, counts
+//! and the rows of a block insertion repeat what is left. Older text and registers with whole
+//! lines or blocks are edits of their own, which dot makes again at the new place.
+
+use super::{
+    file_vim::actual_file_edit, with_line_ending, Action, BoxFuture, Content, ContentKind, Editor,
+    KeyAction, Mode, RenderBuffer, Runtime, TextPosition, TextRange,
+};
+use crate::{
+    config::EditingModel,
+    keyboard::{modal_key, types_character},
+    tab_stops::TabStops,
+    unicode_utils::{display_width_with_tabs, trim_line_ending},
+};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
+use vimlet::{HostOutcome, Key, Shape};
+
+/// How far a key deletes backwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Backwards {
+    /// `Ctrl-w`
+    Word,
+    /// `Ctrl-u`
+    Line,
+}
+
+/// An edit inside an insertion that is more than typed text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InsertEdit {
+    Delete(Backwards),
+    /// Whole lines, which go above the line of the cursor.
+    Lines(String),
+    /// The rows of a block, which go to the column of the cursor.
+    Block(String),
+}
+
+impl Editor {
+    /// Closes the suggestions first when a key other than Escape leaves Insert mode.
+    pub(super) fn leaving_insert(&self, action: KeyAction) -> KeyAction {
+        match action {
+            KeyAction::Single(action @ Action::EnterMode(Mode::Normal))
+                if self.current_dialog.is_some() =>
+            {
+                KeyAction::Multiple(vec![Action::CloseDialog, action])
+            }
+            action => action,
+        }
+    }
+
+    /// The key that `Ctrl-h`, `Ctrl-j`, `Ctrl-m` or `Ctrl-i` stands for, unless it is mapped.
+    pub(super) fn insert_key_alias(&self, event: &Event) -> Option<Event> {
+        let Event::Key(key) = event else { return None };
+        // Helix has its own meanings for these keys.
+        if !self.inline_editor_focused()
+            || key.modifiers != KeyModifiers::CONTROL
+            || self.config.editing_model != EditingModel::Vim
+        {
+            return None;
+        }
+        let code = match key.code {
+            KeyCode::Char('h') => KeyCode::Backspace,
+            KeyCode::Char('j' | 'm') => KeyCode::Enter,
+            KeyCode::Char('i') => KeyCode::Tab,
+            _ => return None,
+        };
+        let mapped = Self::key_string_for_event(event)
+            .is_some_and(|key| self.config.keys.insert.contains_key(&key));
+        (!mapped).then_some(Event::Key(KeyEvent {
+            code,
+            modifiers: KeyModifiers::NONE,
+            ..*key
+        }))
+    }
+
+    /// Handles the key after `Ctrl-r`, which names the register.
+    pub(super) fn insert_register_input(&mut self, event: &Event) -> Option<KeyAction> {
+        if !self.insert_register_pending {
+            return None;
+        }
+        if !self.inline_editor_focused() {
+            self.cancel_insert_register();
+            return None;
+        }
+        let key = match event {
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
+            Event::Mouse(mouse) if mouse.kind != MouseEventKind::Moved => {
+                self.cancel_insert_register();
+                return None;
+            }
+            Event::Paste(_) => {
+                self.cancel_insert_register();
+                return None;
+            }
+            _ => return None,
+        };
+        let name = match key.code {
+            KeyCode::Char(name) if types_character(key.modifiers) => Some(name),
+            // In Vim these say how to insert the text. Red always inserts it unchanged.
+            _ if matches!(modal_key(*key), Some(Key::Ctrl('r' | 'o' | 'p'))) => {
+                return Some(KeyAction::None);
+            }
+            _ => None,
+        };
+        self.cancel_insert_register();
+        Some(name.map_or(KeyAction::None, |name| {
+            KeyAction::Single(Action::InsertFromRegister(name))
+        }))
+    }
+
+    fn cancel_insert_register(&mut self) {
+        self.insert_register_pending = false;
+        self.waiting_command = None;
+    }
+
+    pub(super) fn run_insert_key<'a>(
+        &'a mut self,
+        action: &'a Action,
+        buffer: &'a mut RenderBuffer,
+        runtime: &'a mut Runtime,
+    ) -> BoxFuture<'a, anyhow::Result<()>> {
+        Box::pin(async move {
+            if !self.is_insert() {
+                return Ok(());
+            }
+            self.scheduled_completion = None;
+            if self
+                .current_dialog
+                .as_ref()
+                .is_some_and(|dialog| dialog.allows_event_passthrough())
+            {
+                self.execute(&Action::CloseDialog, buffer, runtime).await?;
+            }
+            if *action == Action::InsertRegister {
+                self.insert_register_pending = true;
+                self.waiting_command = Some("Ctrl-r".into());
+                return self.render(buffer);
+            }
+            // The keys that make up one edit are drawn and published together.
+            self.begin_edit_batch();
+            let result = match action {
+                Action::DeletePreviousWord => {
+                    self.delete_backwards(Backwards::Word, buffer, runtime)
+                        .await
+                }
+                Action::DeleteToLineStart => {
+                    self.delete_backwards(Backwards::Line, buffer, runtime)
+                        .await
+                }
+                Action::InsertFromRegister(name) => {
+                    self.insert_from_register(*name, buffer, runtime).await
+                }
+                _ => Ok(()),
+            };
+            self.finish_edit_batch(buffer, runtime).await?;
+            result?;
+            self.render(buffer)
+        })
+    }
+
+    async fn delete_backwards(
+        &mut self,
+        kind: Backwards,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        // Undo brings back what the key deletes, but keeps what was typed before.
+        self.pause_edit_transaction();
+        self.begin_transaction("insert");
+        if self
+            .selected_snippet_range()
+            .is_some_and(|range| range.start != range.end)
+        {
+            self.execute(&Action::DeleteSnippetPlaceholder, buffer, runtime)
+                .await?;
+            return Ok(());
+        }
+        if self.multi_cursor_is_inserting() {
+            self.delete_backwards_at_multi_cursors(kind);
+            return self.notify_change(runtime).await;
+        }
+        let cursor = self.cursor_text_position();
+        let start = self.insertion_start();
+        let Some(target) = self.backwards_target(kind, cursor, start) else {
+            return Ok(());
+        };
+        if self.file_insertion_is_running() {
+            let typed = start.is_some_and(|start| target >= start);
+            if typed && self.take_back_typed_text(target, buffer, runtime).await? {
+                return Ok(());
+            }
+            return self
+                .run_insert_edit(InsertEdit::Delete(kind), buffer, runtime)
+                .await;
+        }
+        self.apply_insert_edit(&InsertEdit::Delete(kind), 1);
+        self.notify_change(runtime).await
+    }
+
+    async fn insert_from_register(
+        &mut self,
+        name: char,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        let register = match self.register_to_insert(name).await {
+            Ok(register) => register,
+            Err(message) => {
+                self.set_legacy_message(Some(message));
+                return Ok(());
+            }
+        };
+        let text = crate::unicode_utils::normalize_newlines(register.text()).into_owned();
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.begin_transaction("insert");
+        if self.multi_cursor_is_inserting() {
+            // The rows that several cursors yanked go back to one cursor each.
+            let content = match self.registers.get(&name.to_ascii_lowercase()) {
+                Some(content) if content.kind == ContentKind::Blockwise => content.clone(),
+                _ => Content::charwise(text),
+            };
+            self.insert_register_at_multi_cursors(&content);
+            return self.notify_change(runtime).await;
+        }
+        let edit = match register.shape() {
+            Shape::Line => InsertEdit::Lines(text),
+            Shape::Block { .. } => InsertEdit::Block(text),
+            Shape::Character => {
+                return self.type_text_literally(text, buffer, runtime).await;
+            }
+        };
+        if self.file_insertion_is_running() {
+            return self.run_insert_edit(edit, buffer, runtime).await;
+        }
+        self.apply_insert_edit(&edit, 1);
+        self.notify_change(runtime).await
+    }
+
+    async fn type_text_literally(
+        &mut self,
+        text: String,
+        buffer: &mut RenderBuffer,
+        runtime: &mut Runtime,
+    ) -> anyhow::Result<()> {
+        if self.file_insertion_is_running() {
+            return self.type_in_file_insertion(text, buffer, runtime).await;
+        }
+        let range = self
+            .take_selected_snippet_range()
+            .unwrap_or_else(|| TextRange::insertion(self.cursor_text_position()));
+        let end = self.current_buffer().range_for_text(range.start, &text).end;
+        self.replace_range(range, &text);
+        self.move_to_insert_text_position(end);
+        self.notify_change(runtime).await
+    }
+
+    /// Where the running insertion started. Moving the cursor starts a new one.
+    pub(super) fn insertion_start(&self) -> Option<TextPosition> {
+        self.insert_entry_cursor.map(|entry| {
+            TextPosition::new(entry.y, self.grapheme_to_char_on_line(entry.x, entry.y))
+        })
+    }
+
+    /// The first position that the key deletes, or `None` at the start of the file. A deletion
+    /// stops once at the start of the insertion, and the next one goes past it.
+    pub(super) fn backwards_target(
+        &self,
+        kind: Backwards,
+        cursor: TextPosition,
+        start: Option<TextPosition>,
+    ) -> Option<TextPosition> {
+        let line = cursor.line;
+        if cursor.character == 0 {
+            let previous = line.checked_sub(1)?;
+            return Some(TextPosition::new(
+                previous,
+                self.line_character_len(previous),
+            ));
+        }
+        let contents = self.current_buffer().get(line).unwrap_or_default();
+        let character = match kind {
+            Backwards::Word => {
+                let before: String = contents.chars().take(cursor.character).collect();
+                previous_word_start(&before)
+            }
+            Backwards::Line => {
+                let indentation = Self::leading_indentation_text(&contents).chars().count();
+                if indentation < cursor.character {
+                    indentation
+                } else {
+                    0
+                }
+            }
+        };
+        let stop = start
+            .filter(|start| start.line == line && start.character < cursor.character)
+            .map_or(0, |start| start.character);
+        Some(TextPosition::new(line, character.max(stop)))
+    }
+
+    /// Makes the edit at the cursor. Returns whether it changed the text.
+    pub(super) fn apply_insert_edit(&mut self, edit: &InsertEdit, copies: usize) -> bool {
+        let revision = self.current_buffer().revision();
+        match edit {
+            InsertEdit::Delete(kind) => {
+                let cursor = self.cursor_text_position();
+                let start = self.insertion_start();
+                let Some(target) = self.backwards_target(*kind, cursor, start) else {
+                    return false;
+                };
+                self.generated_indent = None;
+                self.replace_range(TextRange::new(target, cursor), "");
+                self.move_to_insert_text_position(target);
+                // Text typed from here on is a new piece for the next deletion.
+                if start.is_some_and(|start| start.line == target.line && target < start) {
+                    self.insert_entry_cursor = Some(self.cursor_snapshot());
+                }
+            }
+            InsertEdit::Lines(text) => {
+                let line = self.buffer_line();
+                let ending = self.line_ending_near(line);
+                let text = with_line_ending(text, ending).repeat(copies.max(1));
+                let lines = text.matches('\n').count();
+                self.replace_range(TextRange::insertion(TextPosition::new(line, 0)), &text);
+                self.move_to_insert_text_position(TextPosition::new(line + lines, 0));
+                self.insert_entry_cursor = Some(self.cursor_snapshot());
+            }
+            InsertEdit::Block(text) => {
+                self.insert_block_rows(text);
+                self.insert_entry_cursor = Some(self.cursor_snapshot());
+            }
+        }
+        self.current_buffer().revision() != revision
+    }
+
+    /// The outcome of [`Self::apply_insert_edit`] for an insertion that vimlet records.
+    pub(super) fn apply_recorded_insert_edit(
+        &mut self,
+        edit: &InsertEdit,
+        copies: usize,
+    ) -> HostOutcome {
+        if self.current_buffer().is_read_only() {
+            return HostOutcome::Rejected;
+        }
+        let before = self.current_buffer().contents_snapshot();
+        let changed = self.apply_insert_edit(edit, copies);
+        HostOutcome::Applied {
+            edits: actual_file_edit(&before, &self.current_buffer().contents_snapshot())
+                .into_iter()
+                .collect(),
+            changed,
+        }
+    }
+
+    /// Puts each row into its own line at the cursor's column, and the cursor behind the last.
+    fn insert_block_rows(&mut self, text: &str) {
+        let stops = self.active_tab_stops().clone();
+        let cursor = self.cursor_text_position();
+        let contents = self.current_buffer().get(cursor.line).unwrap_or_default();
+        let before: String = contents.chars().take(cursor.character).collect();
+        let column = display_width_with_tabs(&before, &stops);
+        let rows: Vec<&str> = text.split('\n').collect();
+        let width = rows
+            .iter()
+            .map(|row| display_width_with_tabs(row, 1))
+            .max()
+            .unwrap_or_default();
+        let ending = self.line_ending_near(cursor.line);
+        let mut end = cursor;
+        for (offset, row) in rows.into_iter().enumerate() {
+            let line = cursor.line + offset;
+            if line > self.current_buffer().last_navigable_line() {
+                let last = line - 1;
+                let end = TextPosition::new(last, self.line_character_len(last));
+                self.replace_range(TextRange::insertion(end), ending);
+            }
+            let contents = self.current_buffer().get(line).unwrap_or_default();
+            let contents = trim_line_ending(&contents);
+            let (range, mut inserted) = block_row_insertion(contents, column, &stops);
+            let character = range.start + inserted.chars().count() + row.chars().count();
+            let tab_rest = inserted.len();
+            inserted.push_str(row);
+            if range.end < contents.chars().count() || range.end > range.start {
+                let padding = width.saturating_sub(display_width_with_tabs(row, 1));
+                inserted.extend(std::iter::repeat_n(' ', padding));
+            }
+            if range.end > range.start {
+                // The other half of the tab that the block splits.
+                let tab = contents.chars().take(range.start).collect::<String>();
+                let start = display_width_with_tabs(&tab, &stops);
+                let rest = stops.advance(start).saturating_sub(tab_rest);
+                inserted.extend(std::iter::repeat_n(' ', rest));
+            }
+            self.replace_range(
+                TextRange::new(
+                    TextPosition::new(line, range.start),
+                    TextPosition::new(line, range.end),
+                ),
+                &inserted,
+            );
+            end = TextPosition::new(line, character);
+        }
+        self.move_to_insert_text_position(end);
+    }
+}
+
+/// The class of a character in Vim's words. A word ends where the class changes.
+fn word_class(character: char) -> u32 {
+    const SPACE: u32 = 0;
+    const PUNCTUATION: u32 = 1;
+    const WORD: u32 = 2;
+    const EMOJI: u32 = 3;
+    match character {
+        c if c.is_whitespace() => SPACE,
+        c if c.is_ascii() => {
+            if crate::unicode_utils::is_keyword_char(c) {
+                WORD
+            } else {
+                PUNCTUATION
+            }
+        }
+        '\u{80}'..='\u{ff}' if !character.is_alphanumeric() => PUNCTUATION,
+        // Superscripts and subscripts, then general punctuation and symbols.
+        '\u{2070}'..='\u{207f}' => 0x2070,
+        '\u{2080}'..='\u{2094}' => 0x2080,
+        '\u{2800}'..='\u{28ff}' => 0x2800,
+        '\u{2000}'..='\u{206f}'
+        | '\u{20a0}'..='\u{2998}'
+        | '\u{2e00}'..='\u{2e7f}'
+        | '\u{3001}'..='\u{3020}'
+        | '\u{fe30}'..='\u{fe6b}'
+        | '\u{ff00}'..='\u{ff0f}'
+        | '\u{ff1a}'..='\u{ff20}'
+        | '\u{ff3b}'..='\u{ff40}'
+        | '\u{ff5b}'..='\u{ff65}' => PUNCTUATION,
+        // Hiragana, Katakana, Chinese characters and Hangul.
+        '\u{3040}'..='\u{309f}' => 0x3040,
+        '\u{30a0}'..='\u{30ff}' => 0x30a0,
+        '\u{3300}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}' => 0x4e00,
+        '\u{ac00}'..='\u{d7a3}' => 0xac00,
+        '\u{1f000}'..='\u{1faff}' => EMOJI,
+        _ => WORD,
+    }
+}
+
+/// How many characters precede the last word of `text` and the blanks behind it.
+fn previous_word_start(text: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut start = text.chars().count();
+    let mut word = 0;
+    for grapheme in text.graphemes(true).rev() {
+        let class = grapheme.chars().next().map_or(0, word_class);
+        if word != 0 && class != word {
+            break;
+        }
+        word = class;
+        start -= grapheme.chars().count();
+    }
+    start
+}
+
+/// The characters to replace so that text starts at `column`, and the spaces before it.
+/// The range is empty unless the column is inside a tab or a wide character.
+fn block_row_insertion(
+    line: &str,
+    column: usize,
+    stops: &TabStops,
+) -> (std::ops::Range<usize>, String) {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let (mut width, mut character) = (0, 0);
+    for grapheme in line.graphemes(true) {
+        if width >= column {
+            break;
+        }
+        let next = if grapheme == "\t" {
+            width + stops.advance(width)
+        } else {
+            width + crate::unicode_utils::document_cell_width(grapheme).max(1)
+        };
+        if next > column && grapheme == "\t" {
+            return (character..character + 1, " ".repeat(column - width));
+        }
+        width = next;
+        character += grapheme.chars().count();
+    }
+    (
+        character..character,
+        " ".repeat(column.saturating_sub(width)),
+    )
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,7 +1,9 @@
 //! Drive Vimlet operations against Red file buffers, native edit transactions and window state.
 
 mod apply;
+pub(super) use apply::actual_file_edit;
 mod bindings;
+mod insertion;
 mod number;
 mod registers;
 pub(super) use registers::vim_register;
@@ -38,6 +40,9 @@ pub(super) struct FileVim {
     from_block: bool,
     /// Where the running insertion started, if it goes to every row of a block.
     block_insertion: Option<TextPosition>,
+    /// How often Escape repeats the running insertion.
+    insertion_count: usize,
+    insert_edits: insertion::InsertEdits,
 }
 
 impl FileVim {
@@ -264,6 +269,10 @@ impl Editor {
                     | Action::ApplyResolvedCompletion { .. }
                     | Action::CloseDialog
                     | Action::SignatureHelp
+                    | Action::DeletePreviousWord
+                    | Action::DeleteToLineStart
+                    | Action::InsertRegister
+                    | Action::InsertFromRegister(_)
             ) && self.file_vim.document == Some(self.file_version())
             {
                 return Ok(false);
@@ -378,6 +387,7 @@ impl Editor {
         if !self.file_vim.inserting() {
             self.file_vim.from_block = self.mode == Mode::VisualBlock;
             self.file_vim.block_insertion = None;
+            self.file_vim.note_insertion_count(&input);
         }
         let mut command = registers::CommandUse::new(
             &input,
@@ -478,7 +488,18 @@ impl Editor {
                     op.kind = vim.number_change.expect("number command").edit(view, count);
                 }
             }
-            let outcome = if let OperationKind::Resolve {
+            let insert_edit = match op.kind {
+                OperationKind::Host { command, .. } => vim.insert_edits.get(command.id),
+                _ => None,
+            };
+            let outcome = if let Some((edit, copies)) = insert_edit {
+                let outcome = self.apply_recorded_insert_edit(&edit, copies);
+                if self.file_version() != op.expected {
+                    self.notify_change(runtime).await?;
+                }
+                self.render(buffer)?;
+                outcome
+            } else if let OperationKind::Resolve {
                 request: vimlet::TargetRequest::Search { backward, repeat },
                 count,
             } = op.kind

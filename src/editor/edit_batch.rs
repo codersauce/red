@@ -120,6 +120,8 @@ impl Editor {
                     | Action::InsertTab
                     | Action::InsertText { .. }
                     | Action::DeletePreviousChar
+                    | Action::DeletePreviousWord
+                    | Action::DeleteToLineStart
                     | Action::DeleteCharAtCursorPos
                     | Action::DeleteCharAt(_, _)
                     | Action::DeleteCurrentLine

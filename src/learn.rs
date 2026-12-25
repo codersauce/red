@@ -400,6 +400,10 @@ pub(crate) fn practice_action_allowed(lesson: Lesson, action: &Action) -> bool {
         | Action::InsertLineBelowCursor
         | Action::InsertLineAtCursor
         | Action::DeletePreviousChar
+        | Action::DeletePreviousWord
+        | Action::DeleteToLineStart
+        | Action::InsertRegister
+        | Action::InsertFromRegister(_)
         | Action::DeleteCharAtCursorPos
         | Action::Undo
         | Action::Redo

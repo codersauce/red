@@ -440,7 +440,10 @@ fn follow_line_endings(cursor: usize, start: usize, old: &str, new: &str) -> usi
 }
 
 // Native indentation and snippet hooks can replace a larger range than the requested key.
-fn actual_file_edit(before: &ropey::Rope, after: &ropey::Rope) -> Option<AppliedEdit> {
+pub(in crate::editor) fn actual_file_edit(
+    before: &ropey::Rope,
+    after: &ropey::Rope,
+) -> Option<AppliedEdit> {
     let prefix = before
         .chars()
         .zip(after.chars())

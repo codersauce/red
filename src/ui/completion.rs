@@ -13,6 +13,7 @@ use rayon::prelude::*;
 use crate::{
     action::{Action, KeyAction},
     editing::Mode,
+    keyboard::types_character,
     lsp::types::{CompletionItemKind, CompletionResponseItem},
     theme::{Style, Theme, UiStyle},
     ui::RenderBuffer,
@@ -848,8 +849,9 @@ impl Component for CompletionUI {
             ])),
             Event::Key(KeyEvent {
                 code: KeyCode::Char(c),
+                modifiers,
                 ..
-            }) if self.commit_chars.contains(c) => {
+            }) if self.commit_chars.contains(c) && types_character(*modifiers) => {
                 if let Some(item) = self.selected_item() {
                     Some(KeyAction::Single(Action::ApplyCompletion {
                         item: Box::new(item.clone()),
@@ -863,7 +865,7 @@ impl Component for CompletionUI {
                 code: KeyCode::Char(c),
                 modifiers,
                 ..
-            }) if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+            }) if types_character(*modifiers) => {
                 self.push_filter_char(*c);
                 None
             }
@@ -1477,6 +1479,23 @@ mod tests {
             ui.handle_event(&key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
             Some(KeyAction::Single(Action::CloseDialog))
         );
+    }
+
+    #[test]
+    fn only_typed_characters_commit_a_completion() {
+        let mut ui = CompletionUI::new();
+        let mut alpha = item("alpha", Some(CompletionItemKind::Text));
+        alpha.commit_characters = Some(vec!["{".into()]);
+        ui.show(vec![alpha], 0, 0);
+
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            assert_eq!(ui.handle_event(&key(KeyCode::Char('{'), modifiers)), None);
+        }
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(matches!(
+            ui.handle_event(&key(KeyCode::Char('{'), alt_gr)),
+            Some(KeyAction::Single(Action::ApplyCompletion { .. }))
+        ));
     }
 
     #[test]

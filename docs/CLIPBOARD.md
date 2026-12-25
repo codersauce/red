@@ -80,7 +80,8 @@ older detached owners before attaching the updated frontend.
 
 In Vim mode, `"+` selects the system clipboard for the next yank, delete, change or
 paste, for example `"+yy` or `"+p`. They work when `sync_on_yank` and `sync_on_paste`
-are off, but need `clipboard.enabled`. `"*` selects the primary selection, or the
+are off, but need `clipboard.enabled`. In Insert mode, `Ctrl-r` and then `+` insert
+the system clipboard. `"*` selects the primary selection, or the
 system clipboard on platforms without one. If delivery fails, Red reports it and keeps
 the text in its own register. With a write-only route such as OSC 52, `"+p` pastes the
 last text that Red sent.

@@ -70,6 +70,7 @@ mod inline_expansion;
 mod inline_history;
 mod inline_jobs;
 mod inline_notifications;
+mod insert_keys;
 mod keyboard_shortcuts;
 mod learning;
 mod lsp_coordinator;
@@ -1980,6 +1981,8 @@ pub struct Editor {
 
     /// Cursor position where the current insert session began.
     insert_entry_cursor: Option<CursorSnapshot>,
+    /// `Ctrl-r` in Insert mode waits for the name of a register.
+    insert_register_pending: bool,
 
     /// Whitespace created by auto-indent that is still removable as a blank line.
     generated_indent: Option<GeneratedIndent>,
@@ -3970,6 +3973,7 @@ impl Editor {
             compact_hidden_panes: Default::default(),
             pending_panel_events: Vec::new(),
             insert_entry_cursor: None,
+            insert_register_pending: false,
             generated_indent: None,
             waiting_command: None,
             waiting_key_action: None,
@@ -14589,6 +14593,10 @@ impl Editor {
             return Ok(None);
         }
 
+        if let Some(action) = self.insert_register_input(ev) {
+            return Ok(Some(action));
+        }
+
         if let Some(ka) = self.waiting_key_action.take() {
             self.waiting_command = None;
             self.keymap_hint_deadline = None;
@@ -14618,6 +14626,9 @@ impl Editor {
         {
             return Ok(self.handle_agent_composer_event(ev));
         }
+
+        let alias = self.insert_key_alias(ev);
+        let ev = alias.as_ref().unwrap_or(ev);
 
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
@@ -17281,7 +17292,7 @@ impl Editor {
     fn handle_insert_event(&mut self, ev: &event::Event) -> anyhow::Result<Option<KeyAction>> {
         let insert = self.config.keys.insert.clone();
         if let Some(ka) = self.event_to_key_action(&insert, ev) {
-            return Ok(Some(ka));
+            return Ok(Some(self.leaving_insert(ka)));
         }
 
         match ev {
@@ -17301,6 +17312,8 @@ impl Editor {
                 }
             }
             Event::Key(event) => match event.code {
+                // Ctrl and Alt keys without a meaning type nothing.
+                KeyCode::Char(_) if !crate::keyboard::types_character(event.modifiers) => Ok(None),
                 KeyCode::Char(c) => {
                     // Check for trigger character first
                     if let Some(action) = self.handle_trigger_char(c)? {
@@ -19932,10 +19945,10 @@ impl Editor {
                 focused.cy += 1;
                 focused.cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
-                self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let target_line = line + 1;
                 let decision = self.indentation_decision_for_line(target_line);
                 let target_columns = self.apply_indentation_to_line(target_line, decision, true);
+                self.insert_entry_cursor = Some(self.cursor_snapshot());
                 self.mark_generated_indent(target_line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
@@ -19980,9 +19993,9 @@ impl Editor {
                 );
                 self.window_mut().cx = grapheme_len(inserted_prefix);
                 self.mode = Mode::Insert;
-                self.insert_entry_cursor = Some(self.cursor_snapshot());
                 let decision = self.indentation_decision_for_line(line);
                 let target_columns = self.apply_indentation_to_line(line, decision, true);
+                self.insert_entry_cursor = Some(self.cursor_snapshot());
                 self.mark_generated_indent(line, target_columns);
                 self.notify_change(runtime).await?;
                 self.refresh_cursor_goal();
@@ -21172,6 +21185,12 @@ impl Editor {
                         focused.cy = viewport_height - 1;
                         self.render(buffer)?;
                     }
+                }
+                Action::DeletePreviousWord
+                | Action::DeleteToLineStart
+                | Action::InsertRegister
+                | Action::InsertFromRegister(_) => {
+                    self.run_insert_key(action, buffer, runtime).await?;
                 }
                 Action::InsertTab => {
                     let settings = self.indentation();
