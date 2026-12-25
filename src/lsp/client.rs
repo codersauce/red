@@ -15,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -145,6 +145,19 @@ pub(crate) fn outbound_message_size(message: &OutboundMessage) -> usize {
     }
 }
 
+/// What a message counts in the writer's queue. A single one can fill it, but not overflow it.
+fn queued_size(message: &OutboundMessage) -> usize {
+    outbound_message_size(message).min(MAX_PENDING_LSP_BYTES)
+}
+
+/// What a message counts in the backlog. One above the limit counts nothing, or a large
+/// document would leave no room for the messages after it.
+fn backlog_size(message: &OutboundMessage) -> usize {
+    Some(outbound_message_size(message))
+        .filter(|bytes| *bytes <= MAX_PENDING_LSP_BYTES)
+        .unwrap_or(0)
+}
+
 fn did_open_params(
     file: &str,
     contents: &str,
@@ -236,11 +249,49 @@ async fn spawn_lsp_process(
         .stderr(Stdio::piped())
         // Closed input is not enough: a server may ignore it until the handshake ends.
         .kill_on_drop(true);
+    // Its own group, so that what it starts can be ended with it.
+    #[cfg(unix)]
+    command.process_group(0);
 
     Ok(command.spawn()?)
 }
 
+/// Ends a server and what it started, without asking.
+fn kill_lsp_process(child: &mut tokio::process::Child) -> std::io::Result<()> {
+    // A server that has been waited for has no id, so this can't hit another process.
+    #[cfg(unix)]
+    if let Some(group) = child.id().and_then(|id| i32::try_from(id).ok()) {
+        use nix::{sys::signal, unistd::Pid};
+        let _ = signal::killpg(Pid::from_raw(group), signal::Signal::SIGKILL);
+    }
+    child.start_kill()
+}
+
+/// The document whose text this change replaces as a whole.
+fn replaced_document(message: &OutboundMessage) -> Option<&str> {
+    let uri = changed_document(message)?;
+    let OutboundMessage::Notification(notification) = message else {
+        return None;
+    };
+    let first = notification.params["contentChanges"].get(0)?;
+    first["range"].is_null().then_some(uri)
+}
+
+fn changed_document(message: &OutboundMessage) -> Option<&str> {
+    match message {
+        OutboundMessage::Notification(notification)
+            if notification.method == "textDocument/didChange" =>
+        {
+            notification.params["textDocument"]["uri"].as_str()
+        }
+        _ => None,
+    }
+}
+
 struct LspProcessMonitor {
+    writer: tokio::task::AbortHandle,
+    /// Size of the messages that the writer task has not written yet.
+    queued_bytes: Arc<AtomicUsize>,
     stdout_closed: Arc<AtomicBool>,
     stderr_closed: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -362,9 +413,12 @@ impl RealLspClient {
 
         // Sends requests from the editor into LSP's stdin
         let rtx = response_tx.clone();
-        tokio::spawn(async move {
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let queued_bytes_task = Arc::clone(&queued_bytes);
+        let writer = tokio::spawn(async move {
             let mut stdin = BufWriter::new(stdin);
             while let Some(message) = request_rx.recv().await {
+                let bytes = queued_size(&message);
                 match message {
                     OutboundMessage::Request(req) => {
                         if let Err(err) = lsp_send_request(&mut stdin, &req).await {
@@ -382,8 +436,10 @@ impl RealLspClient {
                         }
                     }
                 }
+                queued_bytes_task.fetch_sub(bytes, Ordering::AcqRel);
             }
-        });
+        })
+        .abort_handle();
 
         // Sends responses from LSP's stdout to the editor
         let rtx = response_tx.clone();
@@ -479,6 +535,8 @@ impl RealLspClient {
             server_capabilities: None,
             child: Some(child),
             process_monitor: Some(LspProcessMonitor {
+                writer,
+                queued_bytes,
                 stdout_closed,
                 stderr_closed,
                 stderr_tail,
@@ -753,6 +811,15 @@ impl RealLspClient {
             );
         self.pending_message_bytes = 0;
         self.pending_diagnostics.clear();
+        // Nothing talks to the process from here on. Free what waits for it, and end it.
+        if let Some(monitor) = &self.process_monitor {
+            monitor.writer.abort();
+        }
+        if let Some(mut child) = self.child.take() {
+            if let Err(error) = kill_lsp_process(&mut child) {
+                log!("[lsp] could not end {}: {error}", self.config.command);
+            }
+        }
     }
 
     pub(super) fn stderr_watch(&self) -> Option<std::sync::MutexGuard<'_, StderrWatch>> {
@@ -772,7 +839,8 @@ impl RealLspClient {
         }
         // A server that no longer reads can't be asked to shut down.
         if let Some(mut child) = self.child.take() {
-            if let Err(error) = child.kill().await {
+            let ended = kill_lsp_process(&mut child);
+            if let Err(error) = ended.and(child.wait().await) {
                 log!("[lsp] could not end {}: {error}", self.config.command);
             }
         }
@@ -846,19 +914,13 @@ impl RealLspClient {
             )));
         }
 
-        let bytes = outbound_message_size(&message);
-        let total = self.pending_message_bytes.saturating_add(bytes);
-        if self.pending_messages.len() >= MAX_PENDING_LSP_MESSAGES || total > MAX_PENDING_LSP_BYTES
-        {
+        if !self.push_to_backlog(message) {
             let error = LspError::ProtocolError(format!(
                 "language server did not initialize before its pending queue exceeded {MAX_PENDING_LSP_MESSAGES} messages or {MAX_PENDING_LSP_BYTES} bytes"
             ));
             self.fail_server(error.to_string());
             return Err(error);
         }
-
-        self.pending_message_bytes = total;
-        self.pending_messages.push(message);
         Ok(())
     }
 
@@ -870,7 +932,7 @@ impl RealLspClient {
         let message = if self.initialized && !self.pending_messages.is_empty() {
             message
         } else {
-            match self.request_tx.try_send(message) {
+            match self.try_queue(message) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(message)) => message,
                 Err(TrySendError::Closed(message)) => {
@@ -878,49 +940,84 @@ impl RealLspClient {
                 }
             }
         };
-        let bytes = outbound_message_size(&message);
-        if self.initialized && self.backlog_is_full(bytes) {
-            // A burst can outrun a healthy server, so let it catch up once.
-            let has_room = tokio::time::timeout(STALLED_SERVER_GRACE, self.request_tx.reserve())
-                .await
-                .is_ok_and(|permit| permit.is_ok());
-            if has_room {
-                self.flush_backlog();
-            }
+        // A burst can outrun a healthy server, so let it catch up once.
+        let deadline = Instant::now() + STALLED_SERVER_GRACE;
+        while self.initialized && self.backlog_is_full(&message) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.flush_backlog();
         }
-        if !self.initialized || self.backlog_is_full(bytes) {
+        if !self.initialized || !self.push_to_backlog(message) {
             self.report_stalled_server();
-            return Ok(());
         }
-        self.pending_message_bytes = self.pending_message_bytes.saturating_add(bytes);
-        self.pending_messages.push(message);
         Ok(())
     }
 
-    fn backlog_is_full(&self, bytes: usize) -> bool {
+    /// Queues a message for the writer task. One message may exceed the limit, so that a
+    /// large document still gets through.
+    fn try_queue(&self, message: OutboundMessage) -> Result<(), TrySendError<OutboundMessage>> {
+        if self.queue_is_full() {
+            return Err(TrySendError::Full(message));
+        }
+        let Some(monitor) = &self.process_monitor else {
+            return self.request_tx.try_send(message);
+        };
+        let bytes = queued_size(&message);
+        monitor.queued_bytes.fetch_add(bytes, Ordering::AcqRel);
+        self.request_tx.try_send(message).inspect_err(|_| {
+            monitor.queued_bytes.fetch_sub(bytes, Ordering::AcqRel);
+        })
+    }
+
+    fn queue_is_full(&self) -> bool {
+        self.process_monitor.as_ref().is_some_and(|monitor| {
+            monitor.queued_bytes.load(Ordering::Acquire) >= MAX_PENDING_LSP_BYTES
+        })
+    }
+
+    fn backlog_is_full(&self, message: &OutboundMessage) -> bool {
         self.pending_messages.len() >= MAX_PENDING_LSP_MESSAGES
-            || (!self.pending_messages.is_empty()
-                && self.pending_message_bytes.saturating_add(bytes) > MAX_PENDING_LSP_BYTES)
+            || replaced_document(message).is_none()
+                && self.pending_message_bytes + backlog_size(message) > MAX_PENDING_LSP_BYTES
+    }
+
+    /// Returns `false` if the backlog has no room.
+    fn push_to_backlog(&mut self, message: OutboundMessage) -> bool {
+        if self.backlog_is_full(&message) {
+            return false;
+        }
+        let bytes = backlog_size(&message);
+        if bytes == 0 || self.pending_message_bytes + bytes > MAX_PENDING_LSP_BYTES {
+            // The new text makes the earlier changes of the document unnecessary.
+            let uri = replaced_document(&message);
+            self.pending_messages
+                .retain(|waiting| uri.is_none() || changed_document(waiting) != uri);
+            self.pending_message_bytes = self.pending_messages.iter().map(backlog_size).sum();
+        }
+        self.pending_message_bytes += bytes;
+        self.pending_messages.push(message);
+        true
     }
 
     /// Moves as much of the backlog to the writer task as it has room for.
     fn flush_backlog(&mut self) {
-        if !self.initialized || self.pending_messages.is_empty() {
+        if !self.initialized || self.pending_messages.is_empty() || self.queue_is_full() {
             return;
         }
         let mut waiting = std::mem::take(&mut self.pending_messages).into_iter();
-        while waiting.len() > 0 {
-            let Ok(permit) = self.request_tx.try_reserve() else {
-                break;
-            };
-            if let Some(message) = waiting.next() {
-                self.pending_message_bytes = self
-                    .pending_message_bytes
-                    .saturating_sub(outbound_message_size(&message));
-                permit.send(message);
+        let mut unsent = None;
+        for message in waiting.by_ref() {
+            let bytes = backlog_size(&message);
+            match self.try_queue(message) {
+                Ok(()) => {
+                    self.pending_message_bytes = self.pending_message_bytes.saturating_sub(bytes);
+                }
+                Err(TrySendError::Full(message) | TrySendError::Closed(message)) => {
+                    unsent = Some(message);
+                    break;
+                }
             }
         }
-        self.pending_messages = waiting.collect();
+        self.pending_messages = unsent.into_iter().chain(waiting).collect();
     }
 
     /// A request that timed out in the backlog has its answer already.
@@ -932,7 +1029,7 @@ impl RealLspClient {
             let message = self.pending_messages.remove(index);
             self.pending_message_bytes = self
                 .pending_message_bytes
-                .saturating_sub(outbound_message_size(&message));
+                .saturating_sub(backlog_size(&message));
         }
     }
 
@@ -1589,7 +1686,8 @@ impl LspClient for RealLspClient {
                 }
                 Ok(Some((msg, None)))
             }
-            Err(TryRecvError::Empty) => {
+            // The channel closes once a server that failed has been ended.
+            Err(closed) if closed == TryRecvError::Empty || self.initialize_failed => {
                 if let Some(error) = self.poll_process_failure() {
                     self.fail_server(error.to_string());
                     return Ok(Some((InboundMessage::ProcessingError(error), None)));
@@ -1928,40 +2026,7 @@ impl LspClient for RealLspClient {
 
     async fn shutdown(&mut self) -> Result<(), LspError> {
         if self.initialize_failed {
-            let Some(mut child) = self.child.take() else {
-                return Ok(());
-            };
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    log!(
-                        "[lsp] {} was already stopped during shutdown: {}",
-                        self.config.command,
-                        status
-                    );
-                }
-                Ok(None) => {
-                    log!(
-                        "[lsp] terminating unavailable language server: {}",
-                        self.config.command
-                    );
-                    if let Err(error) = child.start_kill() {
-                        log!(
-                            "[lsp] failed to terminate {}: {}",
-                            self.config.command,
-                            error
-                        );
-                    } else if let Err(error) = child.wait().await {
-                        log!("[lsp] error reaping {}: {}", self.config.command, error);
-                    }
-                }
-                Err(error) => {
-                    log!(
-                        "[lsp] failed to query {} during shutdown: {}",
-                        self.config.command,
-                        error
-                    );
-                }
-            }
+            // The process has ended already.
             return Ok(());
         }
 
@@ -2022,7 +2087,7 @@ impl LspClient for RealLspClient {
                     self.config.command,
                     PROCESS_EXIT_GRACE
                 );
-                match child.start_kill() {
+                match kill_lsp_process(&mut child) {
                     Ok(()) => {
                         if let Err(error) = child.wait().await {
                             log!("[lsp] error reaping {}: {}", self.config.command, error);
@@ -2304,6 +2369,171 @@ mod test {
             .await
             .expect("a stuck server must not block quitting")
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn process_exists(pid: i32) -> bool {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_stuck_server_with_a_large_file_is_ended_and_its_messages_are_freed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file.display());
+        let mut client = running_shell_server(&script).await;
+        let server = client.child.as_ref().unwrap().id().unwrap() as i32;
+        let text = "x".repeat(3 * 1024 * 1024);
+        let started = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                    .unwrap_or_default()
+                    .trim()
+                    .parse()
+                {
+                    break pid;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        for _ in 0..30 {
+            client
+                .did_change("/tmp/stuck.rs", text.clone())
+                .await
+                .unwrap();
+            client
+                .send_request("textDocument/hover", json!({}), false)
+                .await
+                .unwrap();
+        }
+        let queued = &client.process_monitor.as_ref().unwrap().queued_bytes;
+        let waiting = queued.load(Ordering::Acquire) + client.pending_message_bytes;
+        // The queue and the backlog may each be one text above their limit, of 90 MiB sent.
+        let limit = 2 * (MAX_PENDING_LSP_BYTES + text.len());
+        assert!(waiting < limit, "{waiting}");
+        assert!(!client.initialize_failed);
+
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !client.initialize_failed {
+                client
+                    .send_notification("test", json!({}), false)
+                    .await
+                    .unwrap();
+            }
+            while process_exists(server) || process_exists(started) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            // The writer task owns the messages that were left.
+            client.request_tx.closed().await;
+            while !client.response_rx.is_closed() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the server, what it started and its messages must go");
+        assert!(client.pending_messages.is_empty());
+        let mut errors = Vec::new();
+        for _ in 0..40 {
+            match client.recv_response().await.unwrap() {
+                Some((InboundMessage::ProcessingError(error), _)) => errors.push(error.to_string()),
+                Some((InboundMessage::RequestError { .. }, _)) | None => {}
+                Some(_) => panic!("the server never answers"),
+            }
+        }
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("stopped reading messages"), "{errors:?}");
+        client.end().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_busy_server_gets_everything_once_it_reads_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("output");
+        // Busy for longer than the editor is ready to wait.
+        let script = format!("sleep 2; cat > '{}'", output.display());
+        let mut client = running_shell_server(&script).await;
+        let mut requests = Vec::new();
+        for version in 0..30 {
+            let text = format!("{version:03}{}", "x".repeat(2 * 1024 * 1024));
+            client.did_change("/tmp/busy.rs", text).await.unwrap();
+            let params = json!({ "after": version });
+            requests.push(
+                client
+                    .send_request("textDocument/hover", params, false)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let last = format!("\"id\":{},", requests[29]);
+        let received = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                assert!(client.recv_response().await.unwrap().is_none());
+                let received = std::fs::read_to_string(&output).unwrap_or_default();
+                if received.contains(&last) {
+                    break received;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!client.initialize_failed);
+        for id in requests {
+            assert!(received.contains(&format!("\"id\":{id},")), "{id}");
+        }
+        let texts = received
+            .match_indices("\"text\":\"")
+            .map(|(at, start)| &received[at + start.len()..][..3])
+            .collect::<Vec<_>>();
+        // Texts that a newer one had replaced were left out.
+        assert!(texts.is_sorted() && texts.len() < 30, "{texts:?}");
+        assert_eq!(texts.last(), Some(&"029"));
+        client.fail_server("done");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_document_above_the_limit_gets_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("output");
+        let mut client = running_shell_server(&format!("cat > '{}'", output.display())).await;
+        client.initialized = false;
+        let text = "x".repeat(MAX_PENDING_LSP_BYTES + 1);
+        client.did_open("/tmp/large.rs", &text).await.unwrap();
+        client
+            .send_notification("before", json!({}), false)
+            .await
+            .unwrap();
+        client.initialized = true;
+        client
+            .did_change("/tmp/large.rs", text.clone())
+            .await
+            .unwrap();
+        client
+            .send_notification("after", json!({}), false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                assert!(client.recv_response().await.unwrap().is_none());
+                let received = std::fs::read_to_string(&output).unwrap_or_default();
+                if received.contains("\"after\"") {
+                    assert!(received.len() > 2 * text.len());
+                    assert!(received.contains("\"before\""));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!client.initialize_failed);
+        client.fail_server("done");
     }
 
     #[cfg(unix)]
@@ -3320,7 +3550,7 @@ mod test {
         let error = client
             .send_notification(
                 "textDocument/didChange",
-                json!({ "text": "x".repeat(MAX_PENDING_LSP_BYTES) }),
+                json!({ "text": "x".repeat(MAX_PENDING_LSP_BYTES - 100) }),
                 false,
             )
             .await
