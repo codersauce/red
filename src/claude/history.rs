@@ -346,6 +346,7 @@ pub(super) fn sessions(
 mod tests {
     use super::*;
     use crate::agent_backend::types::SessionScope;
+    use crate::agent_images::{absolute, markdown};
     use serde_json::json;
 
     #[test]
@@ -460,6 +461,7 @@ mod tests {
             .to_string()
         };
         let picture = "QUJD".repeat(SCAN_LIMIT / 3);
+        let source = format!("[Image source: {}]", absolute("/shot.png").display());
         let lines: Vec<_> = (1..=3)
             .flat_map(|turn| {
                 [
@@ -467,7 +469,7 @@ mod tests {
                         "user",
                         json!([
                             {"type":"text","text":format!("Question {turn} [Image #{turn}]")},
-                            {"type":"text","text":"[Image source: /shot.png]"},
+                            {"type":"text","text":source},
                             {"type":"image","source":{"type":"base64",
                                 "media_type":"image/png","data":picture}}
                         ]),
@@ -476,7 +478,7 @@ mod tests {
                         "assistant",
                         json!([
                             {"type":"text","text":format!("Answer {turn}")},
-                            {"type":"tool_use","name":"Read","input":{"file_path":"/b.png"}},
+                            {"type":"tool_use","name":"Read","input":{"file_path":absolute("/b.png")}},
                             {"type":"tool_use","name":"Read","input":{"file_path":"/b.rs"}}
                         ]),
                     ),
@@ -492,7 +494,7 @@ mod tests {
             panic!("the turn starts with the question");
         };
         assert_eq!(text.as_deref(), Some("Question 1 [Image #1]"));
-        assert_eq!(images, &[PathBuf::from("/shot.png")]);
+        assert_eq!(images, &[absolute("/shot.png")]);
         let answers: Vec<_> = history.turns[0].items[1..]
             .iter()
             .map(|item| match item {
@@ -500,7 +502,7 @@ mod tests {
                 other => panic!("unexpected {other:?}"),
             })
             .collect();
-        assert_eq!(answers, ["Answer 1", "![b.png](</b.png>)"]);
+        assert_eq!(answers, ["Answer 1", &markdown(&absolute("/b.png"))]);
         let (_, title) = open(&dir, root, &id, "red").unwrap();
         assert_eq!(title, "Question 1 [Image #1]");
     }

@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
+    agent_images::absolute,
     mermaid::{Budget, MermaidDrawing},
     ui::markdown::render_conversation_markdown_lines,
 };
 
 fn known(files: &[(&str, u32, u32)]) -> Pictures {
     let mut pictures = Pictures {
-        base: "/work".into(),
+        base: absolute("/work"),
         ..Pictures::default()
     };
     for (file, width, height) in files {
@@ -14,7 +15,9 @@ fn known(files: &[(&str, u32, u32)]) -> Pictures {
             width: *width,
             height: *height,
         };
-        pictures.sizes.insert(ImageSource::File(file.into()), size);
+        pictures
+            .sizes
+            .insert(ImageSource::File(absolute(file)), size);
     }
     pictures
 }
@@ -91,7 +94,7 @@ fn pictures_share_a_row_while_they_fit() {
     let pictures = known(&files);
     let sources: Vec<_> = files
         .iter()
-        .map(|(file, ..)| ImageSource::File(file.into()))
+        .map(|(file, ..)| ImageSource::File(absolute(file)))
         .collect();
     let lines = pictures.rows(&sources, &[], 24, (24, 8));
     // 10x2 and 10x4 next to each other, then 20x1.
@@ -109,7 +112,7 @@ fn pictures_share_a_row_while_they_fit() {
 fn a_small_picture_is_not_enlarged_and_a_large_one_is_limited() {
     let pictures = known(&[("/icon", 32, 32), ("/tall", 1000, 4000)]);
     let rows = |file: &str| {
-        let lines = pictures.rows(&[ImageSource::File(file.into())], &[], 60, IN_REPLY);
+        let lines = pictures.rows(&[ImageSource::File(absolute(file))], &[], 60, IN_REPLY);
         (lines[0].pictures[0].cols, lines.len())
     };
     assert_eq!(rows("/icon"), (4, 2));
@@ -118,11 +121,15 @@ fn a_small_picture_is_not_enlarged_and_a_large_one_is_limited() {
 
 #[test]
 fn only_local_files_are_named() {
-    let names = "![a](a%20b.png) ![b](</c d.png>) ![c](file:///e.png) \
-        ![n](//server/n.png) ![d](https://x.y/z.png) ![e](data:image/png;base64,AAAA) `![f](f.png)`";
+    let drive = if cfg!(windows) { "/C:" } else { "" };
+    let names = format!(
+        "![a](a%20b.png) ![b](<{}>) ![c](file://{drive}/e.png) ![n](//server/n.png) \
+        ![d](https://x.y/z.png) ![e](data:image/png;base64,AAAA) `![f](f.png)`",
+        absolute("/c d.png").display()
+    );
     let files = ["/work/a b.png", "/c d.png", "/e.png"];
     assert_eq!(
-        markdown_files(names, Path::new("/work")),
-        files.map(|file| ImageSource::File(file.into()))
+        markdown_files(&names, &absolute("/work")),
+        files.map(|file| ImageSource::File(absolute(file)))
     );
 }

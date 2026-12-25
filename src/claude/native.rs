@@ -215,18 +215,19 @@ impl NativeTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_images::{absolute, markdown};
 
     #[test]
     fn a_picture_that_claude_reads_is_shown_once_it_is_read() {
         let mut tools = NativeTools::default();
-        let cwd = Path::new("/workspace");
         let mut read = |id: &str, file: &str, failed: bool| {
-            let started = tools.start(id, "Read", &json!({"file_path":file}), cwd);
+            let input = json!({"file_path":absolute(file)});
+            let started = tools.start(id, "Read", &input, &absolute("/workspace"));
             assert_eq!(started.unwrap().picture, "");
             let result = json!({"tool_use_id":id,"content":"","is_error":failed});
             tools.finish(&result, false).unwrap().picture
         };
-        let shown = "![shot.PNG](</workspace/shot.PNG>)";
+        let shown = markdown(&absolute("/workspace/shot.PNG"));
         assert_eq!(read("a", "/workspace/shot.PNG", false), shown);
         assert_eq!(read("b", "/workspace/shot.PNG", true), "");
         assert_eq!(read("c", "/workspace/main.rs", false), "");

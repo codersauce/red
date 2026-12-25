@@ -241,6 +241,16 @@ pub(crate) fn markdown(path: &Path) -> String {
     format!("![{name}](<{path}>)")
 }
 
+/// `/a/b` as an absolute path of this system, which is `C:\a\b` on Windows.
+#[cfg(test)]
+pub(crate) fn absolute(path: &str) -> PathBuf {
+    if cfg!(windows) {
+        format!("C:{}", path.replace('/', "\\")).into()
+    } else {
+        path.into()
+    }
+}
+
 /// Whether Red can show a file, by its name.
 pub(crate) fn is_image_name(path: &Path) -> bool {
     path.extension()
@@ -504,9 +514,10 @@ mod tests {
             "/a b/we [ird] <name> (1) 100%20 *x*.png",
             "/a/line\nbreak & é.png",
         ] {
+            let path = absolute(path);
             assert_eq!(
-                markdown_files(&markdown(Path::new(path)), Path::new("/")),
-                [ImageSource::File(path.into())]
+                markdown_files(&markdown(&path), &absolute("/")),
+                [ImageSource::File(path)]
             );
         }
     }

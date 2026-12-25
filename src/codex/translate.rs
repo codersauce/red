@@ -598,25 +598,28 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::agent_images::{absolute, markdown};
 
     fn item_update(item: &Value, completed: bool, cwd: &Path) -> Option<Value> {
         activity(item, completed, cwd).map(|activity| serde_json::to_value(activity).unwrap())
     }
     #[test]
     fn a_picture_that_codex_opens_or_makes_is_shown_once_it_is_done() {
-        let cwd = Path::new("/work");
-        let viewed = json!({"id":"v", "type":"imageView", "path":"/work/out/shot.png"});
+        let cwd = &absolute("/work");
+        let (shot, new) = (absolute("/work/out/shot.png"), absolute("/tmp/new.png"));
+        let viewed = json!({"id":"v", "type":"imageView", "path":shot});
         let started = item_update(&viewed, false, cwd).unwrap();
-        assert_eq!(started["title"], "Reading out/shot.png");
+        let name = Path::new("out").join("shot.png");
+        assert_eq!(started["title"], format!("Reading {}", name.display()));
         assert!(started.get("picture").is_none());
         let done = item_update(&viewed, true, cwd).unwrap();
         assert_eq!(done["status"], "completed");
-        assert_eq!(done["picture"], "![shot.png](</work/out/shot.png>)");
+        assert_eq!(done["picture"], markdown(&shot));
 
         let made = json!({"id":"g", "type":"imageGeneration", "status":"completed",
-            "failure":null, "savedPath":"/tmp/new.png", "result":"QUJD"});
+            "failure":null, "savedPath":new, "result":"QUJD"});
         let done = item_update(&made, true, cwd).unwrap();
-        assert_eq!(done["picture"], "![new.png](</tmp/new.png>)");
+        assert_eq!(done["picture"], markdown(&new));
         let mut failed = made.clone();
         failed["failure"] = json!({"message":"no"});
         let done = item_update(&failed, true, cwd).unwrap();
@@ -626,7 +629,7 @@ mod tests {
         let Some(RestoredItem::Agent { text, .. }) = restored_item(&made) else {
             panic!("a restored conversation shows it as well");
         };
-        assert_eq!(text, "![new.png](</tmp/new.png>)");
+        assert_eq!(text, markdown(&new));
     }
 
     #[test]

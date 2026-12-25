@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use super::super::agent_draft_images::tests::{editor, render, sizes};
 use super::*;
 use crate::{
@@ -24,6 +26,12 @@ fn show(editor: &mut Editor, blocks: Vec<TextPanelBlock>) {
     editor
         .panel_manager
         .update_text_panel(AGENT_PANEL, blocks, 28, 100);
+}
+
+/// Backslashes would mean something else in Markdown.
+fn link(words: &str, file: &Path) -> String {
+    let file = file.display().to_string().replace('\\', "/");
+    format!("![{words}](<{file}>)")
 }
 
 /// Pictures with their places, from top to bottom.
@@ -81,7 +89,7 @@ fn scrolling_clips_a_picture_at_the_edge_of_the_panel() {
     let dir = tempfile::tempdir().unwrap();
     let file = agent_images::save_pasted(dir.path(), 100, 200, &[9; 80000]).unwrap();
     let mut editor = editor(MarkdownImagesMode::Kitty);
-    let reply = format!("![tall]({})\n\n{}", file.display(), "line\n\n".repeat(40));
+    let reply = format!("{}\n\n{}", link("tall", &file), "line\n\n".repeat(40));
     show(&mut editor, vec![block(TextPanelBlockKind::Agent, reply)]);
     let mut heights = Vec::new();
     for top in 0..14 {
@@ -134,7 +142,7 @@ fn what_floats_above_a_picture_stays_readable() {
     let dir = tempfile::tempdir().unwrap();
     let file = agent_images::save_pasted(dir.path(), 100, 60, &[9; 24000]).unwrap();
     let mut editor = editor(MarkdownImagesMode::Kitty);
-    let reply = format!("![shot]({})", file.display());
+    let reply = link("shot", &file);
     show(&mut editor, vec![block(TextPanelBlockKind::Agent, reply)]);
     render(&mut editor);
     let whole = places(&editor);
@@ -173,7 +181,7 @@ fn a_pinned_question_is_not_covered() {
     let dir = tempfile::tempdir().unwrap();
     let file = agent_images::save_pasted(dir.path(), 100, 200, &[9; 80000]).unwrap();
     let mut editor = editor(MarkdownImagesMode::Kitty);
-    let reply = format!("![tall]({})\n\n{}", file.display(), "line\n\n".repeat(40));
+    let reply = format!("{}\n\n{}", link("tall", &file), "line\n\n".repeat(40));
     show(
         &mut editor,
         vec![
@@ -200,7 +208,7 @@ fn a_terminal_without_pictures_shows_the_words() {
     let file = agent_images::save_pasted(dir.path(), 100, 60, &[9; 24000]).unwrap();
     let mut editor = editor(MarkdownImagesMode::Off);
     editor.panel_manager.images_mut().attach(file.clone());
-    let reply = format!("before ![the copy]({})\n\nafter", file.display());
+    let reply = format!("before {}\n\nafter", link("the copy", &file));
     show(
         &mut editor,
         vec![
