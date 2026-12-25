@@ -96,6 +96,10 @@ impl Detection {
         }
     }
 
+    pub(super) fn in_multiplexer(&self) -> bool {
+        !self.nearest.inside.is_empty()
+    }
+
     pub(super) fn in_tmux(&self) -> bool {
         let nearest = self.nearest.inside.first();
         nearest.is_some_and(|nearest| nearest.kind.value() == Some(&MultiplexerKind::Tmux))

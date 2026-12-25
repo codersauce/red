@@ -405,7 +405,7 @@ fn parse_destination(input: &str) -> Option<(String, &str)> {
     let input = input.trim_start();
     let (target, rest) = if let Some(rest) = input.strip_prefix('<') {
         let end = rest.find('>')?;
-        (percent_decode(&rest[..end]), &rest[end + 1..])
+        (crate::utils::percent_decode(&rest[..end]), &rest[end + 1..])
     } else {
         let end = input.find([' ', '\t', ')'])?;
         (input[..end].to_string(), &input[end..])
@@ -427,38 +427,13 @@ fn classify_target(target: &str) -> Option<ImageSource> {
     if lower.starts_with("https://") || lower.starts_with("http://") {
         Some(ImageSource::Url(target.to_string()))
     } else if let Some(path) = target.strip_prefix("file://") {
-        Some(ImageSource::File(PathBuf::from(percent_decode(path))))
+        Some(ImageSource::File(PathBuf::from(
+            crate::utils::percent_decode(path),
+        )))
     } else if lower.starts_with("data:") {
         None
     } else {
         Some(ImageSource::File(PathBuf::from(target)))
-    }
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
-                out.push((hi << 4) | lo);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
     }
 }
 

@@ -770,3 +770,64 @@ async fn freezing_and_resuming_a_terminal_keeps_what_dot_repeats() {
     assert_eq!(red.editor.mode, Mode::Normal);
     assert_eq!(red.editor.current_buffer().contents(), "urce\nsecond\n");
 }
+
+#[tokio::test]
+async fn a_terminal_window_is_free_of_pictures() {
+    use crate::{
+        config::MarkdownImagesMode,
+        plugin::{
+            panel::draft_images::AGENT_PANEL, PanelConfig, PanelSide, TextPanelBlock,
+            TextPanelBlockFormat, TextPanelBlockKind,
+        },
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = crate::agent_images::save_pasted(dir.path(), 100, 100, &[9; 40_000]).unwrap();
+    let picture = crate::agent_images::markdown(&file);
+    let document = dir.path().join("page.md");
+    std::fs::write(&document, format!("# Page\n\n{picture}\n\nend\n")).unwrap();
+    let mut red = Harness::with_config(|config| config.markdown_images = MarkdownImagesMode::Kitty);
+    let config = PanelConfig {
+        side: PanelSide::Right,
+        width: 24,
+        ..PanelConfig::default()
+    };
+    let panels = &mut red.editor.panel_manager;
+    panels.create_text_panel(AGENT_PANEL.into(), config);
+    let reply = TextPanelBlock {
+        id: "reply".into(),
+        kind: TextPanelBlockKind::Agent,
+        format: TextPanelBlockFormat::Markdown,
+        text: picture,
+    };
+    panels.update_text_panel(AGENT_PANEL, vec![reply], HEIGHT - 2, WIDTH);
+    let draw = |red: &mut Harness| -> Vec<(usize, usize, usize, usize)> {
+        red.editor.render(&mut red.screen).unwrap();
+        red.editor.images.borrow_mut().store.finish_loading();
+        red.editor.render(&mut red.screen).unwrap();
+        let images = red.editor.images.borrow();
+        let images = images.frame.native_images();
+        let place = |image: &crate::editor::image_frame::NativeImage| {
+            let ((x, y), (width, height)) = (image.origin, image.size);
+            (x.into(), y.into(), width.into(), height.into())
+        };
+        images.iter().map(place).collect()
+    };
+    red.run(Action::OpenFile(document.display().to_string()))
+        .await;
+    assert_eq!(draw(&mut red).len(), 2, "one each: {:#?}", red.rows());
+
+    red.run(Action::RunInTerminal("printf ready; exec cat".into()))
+        .await;
+    let shows = |red: &Harness| red.rows().iter().any(|row| row.starts_with(" ready"));
+    red.until("the terminal", shows).await;
+    let images = draw(&mut red);
+    assert!(!images.is_empty(), "{:#?}", red.rows());
+    let terminal = red.editor.window_manager.active_window().unwrap();
+    assert!(red.editor.window_terminal(terminal).is_some());
+    let (left, top, width, height) = red.editor.terminal_area(terminal);
+    for (x, y, cols, rows) in images {
+        let beside = x >= left + width || x + cols <= left || y >= top + height || y + rows <= top;
+        assert!(beside, "{:#?}", red.rows());
+    }
+}

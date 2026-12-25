@@ -1,6 +1,12 @@
 {
-  "api_version": "0.24.0",
+  "api_version": "0.25.0",
   "changes": [
+    {
+      "version": "0.25.0",
+      "kind": "introduced",
+      "symbols": ["agent:activity.update.picture"],
+      "migration_note": "docs/PLUGIN_API.md#agent-event-fields"
+    },
     {
       "version": "0.24.0",
       "kind": "introduced",

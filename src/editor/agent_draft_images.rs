@@ -301,4 +301,4 @@ fn fitting(widths: &[usize], available: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

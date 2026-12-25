@@ -643,6 +643,12 @@ pub(crate) fn draw_learn_coach(
     let palette = SurfacePalette::new(theme, &theme.ui_style.dialog);
     if layout.top > 0 {
         buffer.fill_rect(0, 0, buffer.width, layout.top, ' ', &palette.surface, theme);
+        buffer.note_overlay(ScreenRect {
+            x: 0,
+            y: 0,
+            width: buffer.width,
+            height: layout.top,
+        });
         put(
             buffer,
             2,
@@ -685,6 +691,12 @@ pub(crate) fn draw_learn_coach(
         &palette.surface,
         theme,
     );
+    buffer.note_overlay(ScreenRect {
+        x: area.x,
+        y: area.y,
+        width: area.width,
+        height: area.height,
+    });
     let left = area.x + 2;
     let text_width = area.width.saturating_sub(4);
     let instruction = step.instruction(lesson, shortcut);

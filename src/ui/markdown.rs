@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use unicode_segmentation::UnicodeSegmentation;
 
+use super::pictures::{Pictures, RowPicture, IN_REPLY};
 #[cfg(test)]
 use super::text_link::TextPanelFileLocation;
 use super::text_link::{
@@ -13,6 +14,7 @@ use super::text_link::{
 use crate::{
     highlighter::Highlighter,
     highlighter::StyleInfo,
+    images::ImageSource,
     mermaid::{self, Budget, MermaidDrawing},
     theme::{DiffPalette, Style, Theme},
     unicode_utils::display_width,
@@ -67,6 +69,8 @@ pub(crate) struct RenderedTextLine {
     pub(crate) selection: TextPanelLineSelection,
     /// What copying gives instead of the visible text. All rows of one drawing share it.
     pub(crate) copy_source: Option<Arc<str>>,
+    /// Pictures that pass through this row, from left to right.
+    pub(crate) pictures: Vec<RowPicture>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -97,6 +101,7 @@ impl RenderedTextLine {
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
             copy_source: None,
+            pictures: Vec::new(),
         }
     }
 
@@ -112,11 +117,12 @@ impl RenderedTextLine {
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Chrome,
             copy_source: None,
+            pictures: Vec::new(),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.spans.iter().all(|span| span.text.is_empty())
+        self.pictures.is_empty() && self.spans.iter().all(|span| span.text.is_empty())
     }
 }
 
@@ -186,6 +192,11 @@ impl TableState {
     }
 }
 
+/// What replies, hovers and release notes may use.
+pub(crate) fn markdown_options() -> Options {
+    Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH
+}
+
 struct MarkdownRenderer<'a> {
     width: usize,
     lines: Vec<RenderedTextLine>,
@@ -202,6 +213,12 @@ struct MarkdownRenderer<'a> {
     /// The current code block has its closing fence.
     code_closed: bool,
     diagrams: usize,
+    /// Only conversations show pictures.
+    pictures: Option<&'a Pictures>,
+    /// The destination of the open image, until it has a description.
+    image: Option<String>,
+    /// Pictures of the current paragraph. They go below it.
+    below: Vec<ImageSource>,
     code_block_chrome: CodeBlockChrome,
     table: Option<TableState>,
     highlighter: Option<&'a mut Highlighter>,
@@ -228,6 +245,9 @@ impl<'a> MarkdownRenderer<'a> {
             budget: None,
             code_closed: false,
             diagrams: 0,
+            pictures: None,
+            image: None,
+            below: Vec::new(),
             code_block_chrome,
             table: None,
             highlighter,
@@ -235,12 +255,7 @@ impl<'a> MarkdownRenderer<'a> {
     }
 
     fn render(mut self, text: &str) -> Vec<RenderedTextLine> {
-        let mut options = Options::empty();
-        options.insert(Options::ENABLE_TABLES);
-        options.insert(Options::ENABLE_TASKLISTS);
-        options.insert(Options::ENABLE_STRIKETHROUGH);
-
-        for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        for (event, range) in Parser::new_ext(text, markdown_options()).into_offset_iter() {
             if matches!(event, Event::Start(Tag::CodeBlock(_))) {
                 self.code_closed = has_closing_fence(&text[range]);
             }
@@ -280,6 +295,7 @@ impl<'a> MarkdownRenderer<'a> {
                     break_after: RenderedTextLineBreak::Hard,
                     selection: TextPanelLineSelection::Chrome,
                     copy_source: None,
+                    pictures: Vec::new(),
                 };
                 push_chrome_span(
                     &mut line.spans,
@@ -373,7 +389,15 @@ impl<'a> MarkdownRenderer<'a> {
                 let link = markdown_link_target(&dest_url).map(|target| self.new_link(target));
                 self.links.push(link);
             }
-            Tag::Image { .. } => self.styles.push(TextPanelSpanStyle::Link),
+            Tag::Image { dest_url, .. } => {
+                self.styles.push(TextPanelSpanStyle::Link);
+                if let Some(pictures) = self.pictures {
+                    if self.table.is_none() {
+                        self.below.extend(pictures.in_reply(&dest_url));
+                    }
+                    self.image = Some(dest_url.into_string());
+                }
+            }
             Tag::Table(alignments) => {
                 self.flush_current();
                 self.blank_line();
@@ -490,7 +514,16 @@ impl<'a> MarkdownRenderer<'a> {
                 self.styles.pop();
                 self.links.pop();
             }
-            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Image => {
+            TagEnd::Image => {
+                if let Some(destination) = self.image.take() {
+                    self.append(
+                        super::pictures::name(&destination),
+                        TextPanelSpanStyle::Link,
+                    );
+                }
+                self.styles.pop();
+            }
+            TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
             TagEnd::TableCell => {
@@ -560,6 +593,7 @@ impl<'a> MarkdownRenderer<'a> {
                 break_after: RenderedTextLineBreak::Hard,
                 selection: TextPanelLineSelection::Semantic,
                 copy_source: Some(Arc::clone(&source)),
+                pictures: Vec::new(),
             }
         });
         Some(rows.collect())
@@ -616,6 +650,8 @@ impl<'a> MarkdownRenderer<'a> {
         if text.is_empty() {
             return;
         }
+        // Any words describe the image.
+        self.image = None;
         if let Some(table) = self.table.as_mut() {
             if let Some(cell) = table.current_cell.as_mut() {
                 push_span_with_link(&mut cell.spans, text.to_string(), style, link);
@@ -642,6 +678,11 @@ impl<'a> MarkdownRenderer<'a> {
         let (first, continuation) = self.take_prefixes();
         self.lines
             .extend(wrap_spans(&current, self.width, &first, &continuation));
+        let below = std::mem::take(&mut self.below);
+        if let Some(pictures) = self.pictures.filter(|_| !below.is_empty()) {
+            self.lines
+                .extend(pictures.rows(&below, &continuation, self.width, IN_REPLY));
+        }
     }
 
     fn take_prefixes(&mut self) -> (Vec<RenderedTextSpan>, Vec<RenderedTextSpan>) {
@@ -681,6 +722,7 @@ impl<'a> MarkdownRenderer<'a> {
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
             copy_source: None,
+            pictures: Vec::new(),
         });
     }
 }
@@ -746,12 +788,13 @@ pub(crate) fn render_markdown_lines(text: &str, width: usize) -> Vec<RenderedTex
     render_markdown_lines_with_highlighter(text, width, None)
 }
 
-/// Markdown of a conversation, with complete Mermaid blocks as diagrams. All messages of
-/// one layout share the budget.
+/// Markdown of a conversation, with complete Mermaid blocks as diagrams and room
+/// for local pictures. All messages of one layout share the budget.
 pub(crate) fn render_conversation_markdown_lines(
     text: &str,
     width: usize,
     mermaid: MermaidDrawing,
+    pictures: &Pictures,
     budget: &Budget,
 ) -> Vec<RenderedTextLine> {
     if width == 0 || text.is_empty() {
@@ -759,6 +802,7 @@ pub(crate) fn render_conversation_markdown_lines(
     }
     let mut renderer = MarkdownRenderer::new(width, None, CodeBlockChrome::Framed);
     renderer.mermaid = mermaid;
+    renderer.pictures = Some(pictures);
     renderer.budget = Some(budget);
     renderer.render(text)
 }
@@ -1134,6 +1178,7 @@ pub(crate) fn wrap_spans(
             spans,
             break_after: RenderedTextLineBreak::Hard,
             copy_source: None,
+            pictures: Vec::new(),
         }];
     }
 
@@ -1170,6 +1215,7 @@ pub(crate) fn wrap_spans(
                 },
                 selection,
                 copy_source: None,
+                pictures: Vec::new(),
             });
             prefix = fit_prefix(continuation_prefix, width.saturating_sub(1));
             content_width = 0;
@@ -1216,6 +1262,7 @@ pub(crate) fn wrap_spans(
                         break_after: RenderedTextLineBreak::Soft,
                         selection,
                         copy_source: None,
+                        pictures: Vec::new(),
                     });
                     prefix = fit_prefix(continuation_prefix, width.saturating_sub(1));
                     content_width = 0;
@@ -1254,6 +1301,7 @@ pub(crate) fn wrap_spans(
         break_after: RenderedTextLineBreak::Hard,
         selection,
         copy_source: None,
+        pictures: Vec::new(),
     });
     lines
 }
@@ -1282,6 +1330,7 @@ fn wrap_verbatim(
                     break_after: RenderedTextLineBreak::Soft,
                     selection,
                     copy_source: None,
+                    pictures: Vec::new(),
                 });
                 current = fit_prefix(continuation_prefix, width.saturating_sub(1));
                 content_width = 0;
@@ -1319,6 +1368,7 @@ fn wrap_verbatim(
         break_after: RenderedTextLineBreak::Hard,
         selection,
         copy_source: None,
+        pictures: Vec::new(),
     });
     lines
 }
@@ -1439,6 +1489,7 @@ fn render_table(
         break_after: RenderedTextLineBreak::Hard,
         selection: TextPanelLineSelection::Chrome,
         copy_source: None,
+        pictures: Vec::new(),
     });
     for row in &table.rows {
         push_table_row(
@@ -1540,6 +1591,7 @@ fn push_table_row(
             break_after: RenderedTextLineBreak::Hard,
             selection,
             copy_source: None,
+            pictures: Vec::new(),
         });
     }
 }
@@ -1614,6 +1666,7 @@ fn render_table_records(
                 break_after: RenderedTextLineBreak::Hard,
                 selection: TextPanelLineSelection::Chrome,
                 copy_source: None,
+                pictures: Vec::new(),
             });
         }
     }
@@ -1950,7 +2003,8 @@ mod tests {
     }
 
     fn conversation(text: &str, width: usize, mermaid: MermaidDrawing) -> Vec<RenderedTextLine> {
-        render_conversation_markdown_lines(text, width, mermaid, &Budget::default())
+        let pictures = Pictures::default();
+        render_conversation_markdown_lines(text, width, mermaid, &pictures, &Budget::default())
     }
 
     #[test]

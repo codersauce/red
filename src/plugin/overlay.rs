@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::{
     theme::Style,
-    ui::{render_buffer::RenderBuffer, spinner_frame, SPINNER_FRAME_INTERVAL_MS},
+    ui::{render_buffer::RenderBuffer, spinner_frame, ScreenRect, SPINNER_FRAME_INTERVAL_MS},
     unicode_utils::{display_width, truncate_display_width_with_marker, TruncationSide},
     window::Point,
 };
@@ -247,6 +247,12 @@ impl PluginOverlay {
                 let text_width = display_width(&rendered);
                 let text_x = pos.x.saturating_add(self.width.saturating_sub(text_width));
                 buffer.set_text(text_x, y, &rendered, style);
+                buffer.note_overlay(ScreenRect {
+                    x: text_x,
+                    y,
+                    width: text_width,
+                    height: 1,
+                });
             }
         }
     }

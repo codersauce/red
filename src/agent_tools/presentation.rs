@@ -15,6 +15,7 @@ pub(crate) fn started(id: &str, tool: &str, arguments: &Value, cwd: &Path) -> To
         full_title,
         status: ToolStatus::InProgress,
         detail: String::new(),
+        picture: String::new(),
     }
 }
 

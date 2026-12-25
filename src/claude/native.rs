@@ -13,7 +13,7 @@ use crate::{
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -24,6 +24,8 @@ use tokio::{sync::Mutex, task::JoinSet, time::timeout};
 #[derive(Default)]
 pub(super) struct NativeTools {
     activities: HashMap<String, ToolActivity>,
+    /// Image files that are being read.
+    pictures: HashMap<String, PathBuf>,
     pending: HashMap<String, Question>,
     requests: std::collections::HashSet<String>,
     pub answers: JoinSet<(String, bool)>,
@@ -77,7 +79,12 @@ impl NativeTools {
             status: ToolStatus::InProgress,
             kind,
             detail: String::new(),
+            picture: String::new(),
         };
+        if name == "Read" {
+            self.pictures
+                .extend(super::content::picture_read(input).map(|path| (id.into(), path)));
+        }
         self.activities.insert(id.into(), tool.clone());
         Some(tool)
     }
@@ -193,6 +200,10 @@ impl NativeTools {
         } else {
             ToolStatus::Completed
         };
+        let picture = self.pictures.remove(id);
+        if let (Some(path), ToolStatus::Completed) = (picture, tool.status) {
+            tool.picture = crate::agent_images::markdown(&path);
+        }
         // Only Bash has an output preview. Even file-tool errors may quote source.
         if matches!(tool.kind, ToolKind::Tool) {
             let content = &block["content"];
@@ -254,6 +265,24 @@ impl NativeTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent_images::{absolute, markdown};
+
+    #[test]
+    fn a_picture_that_claude_reads_is_shown_once_it_is_read() {
+        let mut tools = NativeTools::default();
+        let mut read = |id: &str, file: &str, failed: bool| {
+            let input = json!({"file_path":absolute(file)});
+            let started = tools.start(id, "Read", &input, &absolute("/workspace"));
+            assert_eq!(started.unwrap().picture, "");
+            let result = json!({"tool_use_id":id,"content":"","is_error":failed});
+            tools.finish(&result, false).unwrap().picture
+        };
+        let shown = markdown(&absolute("/workspace/shot.PNG"));
+        assert_eq!(read("a", "/workspace/shot.PNG", false), shown);
+        assert_eq!(read("b", "/workspace/shot.PNG", true), "");
+        assert_eq!(read("c", "/workspace/main.rs", false), "");
+        assert!(tools.pictures.is_empty());
+    }
 
     #[test]
     fn a_finished_command_reports_its_whole_output_and_exit_code() {

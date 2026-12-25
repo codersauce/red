@@ -306,7 +306,7 @@ fn transcript_items(turns: &[RestoredTurn]) -> Vec<AgentTranscriptItem> {
         let mut agent_text = Vec::new();
         for item in &turn.items {
             match item {
-                RestoredItem::User { id, text } => {
+                RestoredItem::User { id, text, .. } => {
                     user_id = user_id.or(id.as_deref());
                     user_text = user_text.or(text.as_deref());
                 }
@@ -430,6 +430,7 @@ mod tests {
         RestoredItem::User {
             id: id.map(str::to_string),
             text: text.map(str::to_string),
+            images: Vec::new(),
         }
     }
 

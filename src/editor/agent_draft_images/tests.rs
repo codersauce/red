@@ -38,7 +38,7 @@ fn picture(width: u32, height: u32) -> ClipboardImage {
     }
 }
 
-fn editor(mode: MarkdownImagesMode) -> Editor {
+pub(in crate::editor) fn editor(mode: MarkdownImagesMode) -> Editor {
     let mut config: Config = toml::from_str(include_str!("../../../default_config.toml")).unwrap();
     config.lsp.servers.clear();
     config.clipboard.enabled = false;
@@ -69,7 +69,7 @@ fn editor(mode: MarkdownImagesMode) -> Editor {
     editor
 }
 
-fn draft(editor: &Editor) -> String {
+pub(in crate::editor) fn draft(editor: &Editor) -> String {
     editor.panel_manager.draft(PANEL).unwrap()
 }
 
@@ -87,7 +87,7 @@ fn paste(editor: &mut Editor, directory: &Path) -> bool {
 }
 
 /// Draws until every picture has loaded, and returns the text of the panel.
-fn render(editor: &mut Editor) -> String {
+pub(in crate::editor) fn render(editor: &mut Editor) -> String {
     let mut buffer = RenderBuffer::new(100, 30, &Style::default());
     editor.render(&mut buffer).unwrap();
     editor.images.borrow_mut().store.finish_loading();
@@ -104,7 +104,7 @@ fn render(editor: &mut Editor) -> String {
         .collect()
 }
 
-fn sizes(editor: &Editor) -> Vec<(u16, u16)> {
+pub(in crate::editor) fn sizes(editor: &Editor) -> Vec<(u16, u16)> {
     let images = editor.images.borrow();
     let images = images.frame.native_images();
     images.iter().map(|image| image.size).collect()

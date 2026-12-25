@@ -107,6 +107,8 @@ pub struct RenderBuffer {
     pub(crate) shortcut_help_regions: Vec<crate::ui::ShortcutHelpRegion>,
     /// Screen rectangles painted by popups, menus, and other floating surfaces.
     pub(crate) overlay_rects: Vec<crate::ui::ScreenRect>,
+    /// Pictures that panels left room for, until the editor paints them.
+    pub(crate) pictures: Vec<crate::ui::pictures::PlacedPicture>,
     pub width: usize,
     #[allow(unused)]
     pub height: usize,
@@ -119,6 +121,7 @@ impl RenderBuffer {
         RenderBuffer {
             shortcut_help_regions: Vec::new(),
             overlay_rects: Vec::new(),
+            pictures: Vec::new(),
             visual_selection: None,
             cells,
             width,
@@ -153,6 +156,7 @@ impl RenderBuffer {
         RenderBuffer {
             shortcut_help_regions: Vec::new(),
             overlay_rects: Vec::new(),
+            pictures: Vec::new(),
             visual_selection: None,
             cells,
             width,
@@ -176,6 +180,7 @@ impl RenderBuffer {
     pub(crate) fn reset(&mut self, width: usize, height: usize, style: &Style) {
         self.shortcut_help_regions.clear();
         self.overlay_rects.clear();
+        self.pictures.clear();
         self.visual_selection = None;
         self.cells
             .resize_with(width * height, || Cell::new(' ', style.clone()));

@@ -6,19 +6,17 @@
 
 use std::{
     io::{BufRead as _, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
-#[cfg(test)]
-use crate::agent_tools::presentation::compact_path;
-use crate::agent_tools::presentation::label;
+use crate::agent_tools::presentation::{compact_path, label};
 use serde_json::{Map, Value};
 
 use crate::agent_backend::types::{
     Activity, AnnotationChange, AnnotationDraft, EffortOption, ModelInfo, ModelOption,
     RestoredHistory, RestoredItem, RestoredTurn, SessionPreview, SessionQuery, SessionScope,
-    SessionSummary, ToolStatus,
+    SessionSummary, ToolActivity, ToolKind, ToolStatus,
 };
 use crate::agent_conversation::{typed_prompt, EDITOR_CONTEXT_PREFIX, RECAP_PREFIX};
 
@@ -315,6 +313,15 @@ fn restored_item(item: &Value) -> Option<RestoredItem> {
                 .filter(|input| input.get("type").and_then(Value::as_str) == Some("text"))
                 .find_map(|input| input.get("text").and_then(Value::as_str))
                 .map(clean_persisted_user_text),
+            images: item
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|input| input.get("type").and_then(Value::as_str) == Some("localImage"))
+                .filter_map(|input| input.get("path").and_then(Value::as_str))
+                .map(PathBuf::from)
+                .collect(),
         }),
         "agentMessage" => Some(RestoredItem::Agent {
             id,
@@ -325,6 +332,10 @@ fn restored_item(item: &Value) -> Option<RestoredItem> {
                 .to_string(),
         }),
         "dynamicToolCall" => annotation_change(item).map(RestoredItem::Annotations),
+        "imageView" | "imageGeneration" => Some(RestoredItem::Agent {
+            text: crate::agent_images::markdown(picture_file(item)?),
+            id,
+        }),
         _ => None,
     }
 }
@@ -480,10 +491,56 @@ fn take_efforts(map: &mut Map<String, Value>) -> Option<Vec<EffortOption>> {
 }
 
 /// Converts only recognized items; never forwards raw arguments or file contents.
+/// The file of an image that Codex opened or made.
+fn picture_file(item: &Value) -> Option<&Path> {
+    let field = match item["type"].as_str()? {
+        "imageView" => "path",
+        "imageGeneration" => "savedPath",
+        _ => return None,
+    };
+    let path = Path::new(item[field].as_str()?);
+    path.is_absolute().then_some(path)
+}
+
+fn picture_activity(item: &Value, completed: bool, cwd: &Path) -> Option<Activity> {
+    let id = item["id"].as_str().filter(|id| !id.is_empty())?;
+    let file = picture_file(item);
+    let title = match file {
+        Some(file) if item["type"] == "imageView" => {
+            format!("Reading {}", compact_path(&file.to_string_lossy(), cwd))
+        }
+        None if item["type"] == "imageView" => "Reading an image".to_string(),
+        _ => "Making an image".to_string(),
+    };
+    let failed = item["failure"].is_object() || item["status"] == "failed";
+    let tool = ToolActivity {
+        tool_call_id: id.into(),
+        title: label(&title, 72),
+        full_title: title,
+        status: match (completed, failed) {
+            (false, _) => ToolStatus::InProgress,
+            (true, true) => ToolStatus::Failed,
+            (true, false) => ToolStatus::Completed,
+        },
+        kind: ToolKind::Read,
+        detail: String::new(),
+        picture: file
+            .filter(|_| completed && !failed)
+            .map(crate::agent_images::markdown)
+            .unwrap_or_default(),
+    };
+    Some(if completed {
+        Activity::ToolFinished(tool)
+    } else {
+        Activity::ToolStarted(tool)
+    })
+}
+
 pub(super) fn activity(item: &Value, completed: bool, cwd: &Path) -> Option<Activity> {
     match item["type"].as_str()? {
         "reasoning" if !completed => return Some(Activity::Thought),
         "dynamicToolCall" => {}
+        "imageView" | "imageGeneration" => return picture_activity(item, completed, cwd),
         _ => return None,
     }
     let id = item["id"].as_str().filter(|id| !id.is_empty())?;
@@ -546,10 +603,57 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::agent_images::{absolute, markdown};
 
     fn item_update(item: &Value, completed: bool, cwd: &Path) -> Option<Value> {
         activity(item, completed, cwd).map(|activity| serde_json::to_value(activity).unwrap())
     }
+    #[test]
+    fn a_picture_that_codex_opens_or_makes_is_shown_once_it_is_done() {
+        let cwd = &absolute("/work");
+        let (shot, new) = (absolute("/work/out/shot.png"), absolute("/tmp/new.png"));
+        let viewed = json!({"id":"v", "type":"imageView", "path":shot});
+        let started = item_update(&viewed, false, cwd).unwrap();
+        let name = Path::new("out").join("shot.png");
+        assert_eq!(started["title"], format!("Reading {}", name.display()));
+        assert!(started.get("picture").is_none());
+        let done = item_update(&viewed, true, cwd).unwrap();
+        assert_eq!(done["status"], "completed");
+        assert_eq!(done["picture"], markdown(&shot));
+
+        let made = json!({"id":"g", "type":"imageGeneration", "status":"completed",
+            "failure":null, "savedPath":new, "result":"QUJD"});
+        let done = item_update(&made, true, cwd).unwrap();
+        assert_eq!(done["picture"], markdown(&new));
+        let mut failed = made.clone();
+        failed["failure"] = json!({"message":"no"});
+        let done = item_update(&failed, true, cwd).unwrap();
+        assert_eq!(done["status"], "failed");
+        assert!(done.get("picture").is_none());
+
+        let Some(RestoredItem::Agent { text, .. }) = restored_item(&made) else {
+            panic!("a restored conversation shows it as well");
+        };
+        assert_eq!(text, markdown(&new));
+    }
+
+    #[test]
+    fn a_restored_message_names_its_files() {
+        let message = json!({"id":"u", "type":"userMessage", "content":[
+            {"type":"text", "text":"see [Image #1]"},
+            {"type":"localImage", "path":"/a b.png"},
+            {"type":"text", "text":"Active editor context from file:///a.rs:\n\nx"}
+        ]});
+        assert_eq!(
+            restored_item(&message),
+            Some(RestoredItem::User {
+                id: Some("u".into()),
+                text: Some("see [Image #1]".into()),
+                images: vec!["/a b.png".into()],
+            })
+        );
+    }
+
     #[test]
     fn summary_filters_scope_and_formats_red_origin() {
         let cwd = PathBuf::from("/work/red");

@@ -27,12 +27,14 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::TreePanelModel;
 use crate::agent_images::AttachedImages;
+use crate::images::ImageSource;
 use crate::ui::draft_images::{remove_leftovers, remove_whole_reference};
 use crate::ui::markdown::{
     render_code_lines, render_conversation_markdown_lines, render_markdown_lines, wrap_plain_text,
     RenderedTextLine, RenderedTextLineBreak, RenderedTextSpan, TextPanelLineSelection,
     TextPanelSpanSelection, TextPanelSpanStyle,
 };
+use crate::ui::pictures::{Pictures, PlacedPicture, IN_PROMPT};
 use crate::ui::text_link::{TextPanelLink, TextPanelLinkTarget};
 use crate::{
     buffer::BufferId,
@@ -58,6 +60,7 @@ use crate::{
 
 pub(crate) mod draft_images;
 mod notice;
+mod pictures;
 mod transcript_navigation;
 pub(crate) use notice::TextPanelNotice;
 pub(crate) use transcript_navigation::{TranscriptJump, TranscriptJumpKeys};
@@ -635,6 +638,9 @@ pub struct TextPanel {
     temporary_context: Option<TextPanelContext>,
     picker_memory: HashMap<String, TextPanelPickerMemory>,
     mermaid: MermaidDrawing,
+    pictures: Pictures,
+    /// The files that the blocks name, until the blocks change.
+    picture_files: RefCell<Option<Vec<ImageSource>>>,
     layout_cache: RefCell<Option<(usize, Arc<TextPanelLayout>)>>,
     search_cache: RefCell<Option<TextPanelSearchCache>>,
 }
@@ -1224,6 +1230,8 @@ impl TextPanel {
             layout_cache: RefCell::new(None),
             search_cache: RefCell::new(None),
             mermaid: MermaidDrawing::Off,
+            pictures: Pictures::default(),
+            picture_files: RefCell::new(None),
         }
     }
 
@@ -1899,6 +1907,8 @@ impl TextPanel {
                         TextPanelSpanStyle::Text,
                     ));
                 }
+                let sent = self.pictures.in_prompt(&block.text);
+                block_lines.extend(self.pictures.rows(&sent, &[], content_width, IN_PROMPT));
                 if queued {
                     // Dim every format alike, including markdown and code.
                     for span in block_lines
@@ -2321,7 +2331,7 @@ impl TextPanelLayout {
 
 impl TextPanel {
     fn markdown_lines(&self, text: &str, width: usize, budget: &Budget) -> Vec<RenderedTextLine> {
-        render_conversation_markdown_lines(text, width, self.mermaid, budget)
+        render_conversation_markdown_lines(text, width, self.mermaid, &self.pictures, budget)
     }
 
     fn set_mermaid(&mut self, mermaid: MermaidDrawing) {
@@ -2359,6 +2369,7 @@ impl TextPanel {
     }
 
     fn invalidate_layout(&self) {
+        self.picture_files.borrow_mut().take();
         self.layout_cache.borrow_mut().take();
         self.search_cache.borrow_mut().take();
     }
@@ -6752,6 +6763,14 @@ fn render_text_panel(
             theme,
             prompt_palette.map_or(&palette, |prompt| &prompt.content),
         );
+        buffer
+            .pictures
+            .extend(line.pictures.iter().map(|picture| PlacedPicture {
+                picture: picture.clone(),
+                x: content_position.x + picture.column,
+                y,
+                first_line: line_index - usize::from(picture.index),
+            }));
         if framed_prompt {
             if let Some(prompt) = prompt_palette {
                 render_prompt_rails(
@@ -8247,12 +8266,19 @@ fn render_prompt_rails(
     );
 }
 
+/// Space between the edge of a prompt card and its text.
+const USER_PADDING: &str = "  ";
+
 fn user_padded(line: RenderedTextLine) -> RenderedTextLine {
     let break_after = line.break_after;
     let selection = line.selection;
     let copy_source = line.copy_source;
+    let mut pictures = line.pictures;
+    for picture in &mut pictures {
+        picture.column += USER_PADDING.len();
+    }
     let mut spans = vec![RenderedTextSpan {
-        text: "  ".to_string(),
+        text: USER_PADDING.to_string(),
         style: TextPanelSpanStyle::User,
         syntax_style: None,
         link: None,
@@ -8264,6 +8290,7 @@ fn user_padded(line: RenderedTextLine) -> RenderedTextLine {
         break_after,
         selection,
         copy_source,
+        pictures,
     }
 }
 
@@ -9966,6 +9993,7 @@ mod tests {
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
             copy_source: None,
+            pictures: Vec::new(),
         };
         let mut buffer = RenderBuffer::new(2, 1, &theme.style);
         let palette = text_panel_palette(&theme, &PanelConfig::default());
@@ -10029,6 +10057,7 @@ mod tests {
             break_after: RenderedTextLineBreak::Hard,
             selection: TextPanelLineSelection::Semantic,
             copy_source: None,
+            pictures: Vec::new(),
         };
         let mut normal = RenderBuffer::new(3, 1, &theme.style);
         let mut selected = RenderBuffer::new(3, 1, &theme.style);

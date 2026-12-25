@@ -180,3 +180,4 @@
 ---@field full_title? string
 ---@field status? "in_progress"|"completed"|"failed"|"cancelled"
 ---@field detail? string
+---@field picture? string Markdown for an image file that the tool opened or made.

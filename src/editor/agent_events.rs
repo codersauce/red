@@ -357,9 +357,11 @@ impl Editor {
             .root()
             .map(Path::to_path_buf)
             .unwrap_or_default();
+        let mut shown = thread.clone();
+        self.adopt_images(&mut shown);
         let conversation = self
             .agent_manager
-            .reconcile_conversation(session_id, &root, thread)
+            .reconcile_conversation(session_id, &root, &shown)
             .cloned();
         if let Some(conversation) = conversation {
             self.agent_pane.check_delivery(session_id, thread);

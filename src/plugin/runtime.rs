@@ -8018,6 +8018,52 @@ red.command { name = "AgentClose", run = function(ctx) ctx.agent.close_session("
     }
 
     #[tokio::test]
+    async fn bundled_agent_shows_a_picture_that_a_tool_opened_once_and_below_its_step() {
+        use serde_json::json;
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("agent").await.unwrap();
+        let session = json!({"session_id": "pictures"});
+        core_notify(&mut runtime, "agent:session_created", session).await;
+        drain_requests();
+        submit_agent_prompt(&mut runtime, "look at the page").await;
+        let picture = "![page.png](</work/page.png>)";
+        for (phase, status) in [
+            ("started", "in_progress"),
+            ("finished", "completed"),
+            ("finished", "completed"),
+        ] {
+            let mut update = json!({"activity":"tool", "phase":phase, "status":status,
+                "tool_call_id":"view", "kind":"read", "title":"Reading page.png"});
+            if phase == "finished" {
+                update["picture"] = json!(picture);
+            }
+            let event = json!({"session_id":"pictures", "update":update});
+            core_notify(&mut runtime, "agent:activity", event).await;
+        }
+        let answer = json!({"session_id":"pictures", "text":"A page."});
+        core_notify(&mut runtime, "agent:message_completed", answer).await;
+        let done = json!({"session_id":"pictures", "turn_id":"turn-1", "stop_reason":"completed"});
+        core_notify(&mut runtime, "agent:completed", done).await;
+
+        let mut last = Vec::new();
+        while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
+            if let PluginRequest::UpdateTextPanel { blocks, .. } = request {
+                last = blocks;
+            }
+        }
+        let at = |text: &str| {
+            let mut found = (0..last.len()).filter(|index| last[*index].text.contains(text));
+            let first = found.next().unwrap_or_else(|| panic!("{text} in {last:?}"));
+            assert_eq!(found.next(), None, "{text} is there once");
+            first
+        };
+        assert!(at("1 action") < at(picture) && at(picture) < at("A page."));
+        let shown = &last[at(picture)];
+        assert_eq!(shown.format, crate::plugin::TextPanelBlockFormat::Markdown);
+    }
+
+    #[tokio::test]
     async fn bundled_agent_progress_groups_actions_and_retains_failure_details() {
         drain_requests();
         let mut runtime = Runtime::new();

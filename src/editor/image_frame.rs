@@ -30,6 +30,8 @@ pub(super) enum ImageSurface {
     Window(WindowId),
     /// Docked panels keep their cells while only editor windows are repainted.
     Panels,
+    /// The transcript of a docked panel, above its draft.
+    Conversation,
     /// The dialog, which is above all the others.
     Dialog,
 }
@@ -206,7 +208,7 @@ pub(super) struct ImageFrame {
 }
 
 impl ImageFrame {
-    fn new() -> Self {
+    fn new(next_id: u32) -> Self {
         Self {
             staged: Vec::new(),
             pending: Vec::new(),
@@ -214,7 +216,7 @@ impl ImageFrame {
             count: 0,
             placed: HashMap::new(),
             resident: HashMap::new(),
-            next_id: 0,
+            next_id,
             terminal_budget: TERMINAL_BUDGET,
             drawn: Vec::new(),
         }
@@ -648,10 +650,11 @@ pub(super) struct EditorImages {
 
 impl EditorImages {
     pub(super) fn new() -> Self {
+        let terminal = TerminalGraphics::from_env();
         Self {
-            terminal: TerminalGraphics::from_env(),
+            frame: ImageFrame::new(terminal.image_ids_after()),
+            terminal,
             store: ImageStore::new(),
-            frame: ImageFrame::new(),
             markdown: super::markdown_images::MarkdownImages::default(),
             halfblocks: HalfblockCache::default(),
             terminal_epoch: 0,
@@ -685,7 +688,9 @@ impl EditorImages {
             ImagePresentation::Graphics(protocol) => {
                 let overlays_below = match row.slot.surface {
                     ImageSurface::Dialog => buffer.overlay_rects.len(),
-                    ImageSurface::Window(_) | ImageSurface::Panels => 0,
+                    ImageSurface::Window(_) | ImageSurface::Panels | ImageSurface::Conversation => {
+                        0
+                    }
                 };
                 self.frame
                     .observe(row, &image, protocol, self.terminal.cell(), overlays_below);
@@ -713,6 +718,12 @@ impl EditorImages {
 }
 
 impl super::Editor {
+    /// Leaves out the images of a window that something else is drawn over.
+    pub(super) fn drop_window_images(&self, window: WindowId) {
+        let staged = &mut self.images.borrow_mut().frame.staged;
+        staged.retain(|image| image.slot.surface != ImageSurface::Window(window));
+    }
+
     pub(super) fn set_image_output(&self, output: ImageOutput) {
         self.images.borrow_mut().terminal.set_output(output);
     }
@@ -857,7 +868,7 @@ mod tests {
     impl Screen {
         fn new(protocol: GraphicsProtocol) -> Self {
             Self {
-                frame: ImageFrame::new(),
+                frame: ImageFrame::new(0),
                 terminal: TerminalGraphics::outside_tmux(),
                 buffer: RenderBuffer::new(20, 20, &Style::default()),
                 protocol,

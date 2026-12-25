@@ -1998,6 +1998,12 @@ impl WorkspaceManager {
         let Some(workspace) = &self.active else {
             return;
         };
+        buffer.note_overlay(ScreenRect {
+            x: 0,
+            y: 0,
+            width: buffer.width,
+            height: buffer.height.saturating_sub(1),
+        });
         let editor_style = &theme.style;
         for y in 0..buffer.height.saturating_sub(1) {
             buffer.set_text(0, y, &" ".repeat(buffer.width), editor_style);

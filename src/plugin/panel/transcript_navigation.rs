@@ -135,6 +135,12 @@ impl<'a> TranscriptWindow<'a> {
             ..end - usize::from(self.has_banner())
     }
 
+    /// The rows on the screen between the pinned question and the banner.
+    fn rows_between_overlays(&self, keys: &TranscriptJumpKeys) -> Range<usize> {
+        let end = self.banner(keys).map_or(self.rows, |it| it.screen_row);
+        usize::from(self.pinned().is_some())..end
+    }
+
     /// How far a page goes. A row that an overlay covers now must not come to lie under
     /// the other one, so this allows for both, wherever the page ends.
     pub(super) fn page_rows(&self) -> usize {
@@ -484,9 +490,18 @@ impl PanelManager {
             TextPanelContentMetrics::new(placement.width).x(placement.x),
             placement.y + text_panel_header_rows(&panel.config),
         );
-        panel
-            .transcript_window(&layout, placement.height, placement.width)
-            .render(buffer, position, &self.transcript_jump_keys, theme);
+        let window = panel.transcript_window(&layout, placement.height, placement.width);
+        window.render(buffer, position, &self.transcript_jump_keys, theme);
+        // Pictures are painted later, so they leave out the rows of the overlays.
+        let rows = window.rows_between_overlays(&self.transcript_jump_keys);
+        let columns = placement.x..placement.x + placement.width;
+        let covered = position.y..position.y + window.rows;
+        let shown = position.y + rows.start..position.y + rows.end;
+        buffer.pictures.retain(|picture| {
+            !columns.contains(&picture.x)
+                || !covered.contains(&picture.y)
+                || shown.contains(&picture.y)
+        });
     }
 
     /// Whether the focused panel has a transcript to jump in. Lists shown in its place,

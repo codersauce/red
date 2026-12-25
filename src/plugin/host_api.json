@@ -1,5 +1,5 @@
 {
-  "version": "0.24.0",
+  "version": "0.25.0",
   "calls": [
     { "name": "PublishIssue", "lua": "ui.publish_issue", "description": "Publish an issue with a stable key and a user-facing remedy.", "kind": "execute", "signature": "(key: String, message: String, remedy: String)", "introduced": "0.21.0" },
     { "name": "ResolveIssue", "lua": "ui.resolve_issue", "description": "Clear the issue with this key.", "kind": "execute", "signature": "(key: String)", "introduced": "0.21.0" },

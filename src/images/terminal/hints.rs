@@ -99,6 +99,10 @@ impl Detection {
         false
     }
 
+    pub(super) fn in_multiplexer(&self) -> bool {
+        self.tmux || self.herdr || self.zellij || self.screen
+    }
+
     pub(super) fn in_tmux(&self) -> bool {
         self.tmux
     }
@@ -109,7 +113,7 @@ impl Detection {
 
     /// Nothing in a multiplexer, where the variables describe the wrong terminal.
     pub(super) fn graphics(&self) -> Option<GraphicsProtocol> {
-        if self.tmux || self.herdr || self.zellij || self.screen {
+        if self.in_multiplexer() {
             None
         } else if self.kitty || self.wezterm || self.ghostty || self.konsole {
             Some(GraphicsProtocol::Kitty)
