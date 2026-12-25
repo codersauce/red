@@ -14160,6 +14160,125 @@ async fn a_register_prefix_never_edits_the_file_by_itself() {
     }
 }
 
+/// The results are those of Neovim 0.12 for the same keys. `\u{1b}` stands for each key that
+/// is Escape there.
+#[tokio::test]
+async fn escape_drops_counts_and_registers_like_neovim() {
+    let control = KeyModifiers::CONTROL;
+    let one_line = ["l4", "l5", "l6"];
+    let one_character = ["3", "l4", "l5", "l6"];
+    let nothing = ["l3", "l4", "l5", "l6"];
+    let cases: &[(&str, &[&str], (usize, usize))] = &[
+        // A count, alone and around an operator or a register.
+        ("2\u{1b}dd", &one_line, (0, 2)),
+        ("23\u{1b}dd", &one_line, (0, 2)),
+        ("2\u{1b}\u{1b}dd", &one_line, (0, 2)),
+        ("2d\u{1b}dd", &one_line, (0, 2)),
+        ("d2\u{1b}dd", &one_line, (0, 2)),
+        ("2d3\u{1b}dd", &one_line, (0, 2)),
+        ("\"a2\u{1b}dd", &one_line, (0, 2)),
+        ("2\"a\u{1b}dd", &one_line, (0, 2)),
+        ("\"a2d\u{1b}dd", &one_line, (0, 2)),
+        ("2\u{1b}3x", &["", "l4", "l5", "l6"], (0, 2)),
+        ("2\u{1b}j", &nothing, (0, 3)),
+        ("2\u{1b}G", &nothing, (0, 6)),
+        ("2\"a\u{1b}p", &["lU3", "l4", "l5", "l6"], (1, 2)),
+        ("\"a2\u{1b}p", &["lU3", "l4", "l5", "l6"], (1, 2)),
+        // A count before a key that waits for another one.
+        ("2g\u{1b}x", &one_character, (0, 2)),
+        ("2z\u{1b}x", &one_character, (0, 2)),
+        ("2\u{17}\u{1b}x", &one_character, (0, 2)),
+        ("2f\u{1b}x", &one_character, (0, 2)),
+        ("2t\u{1b}x", &one_character, (0, 2)),
+        ("2r\u{1b}x", &one_character, (0, 2)),
+        ("2@\u{1b}x", &one_character, (0, 2)),
+        ("2q\u{1b}x", &one_character, (0, 2)),
+        ("2m\u{1b}x", &one_character, (0, 2)),
+        ("2'\u{1b}x", &one_character, (0, 2)),
+        ("2[\u{1b}x", &one_character, (0, 2)),
+        ("2>\u{1b}x", &one_character, (0, 2)),
+        ("2gu\u{1b}x", &one_character, (0, 2)),
+        ("2di\u{1b}x", &one_character, (0, 2)),
+        ("2df\u{1b}x", &one_character, (0, 2)),
+        // Escape also ends a selection.
+        ("v2\u{1b}j", &nothing, (0, 3)),
+        ("v2\u{1b}jx", &["l3", "4", "l5", "l6"], (0, 3)),
+        ("V2\u{1b}jx", &["l3", "4", "l5", "l6"], (0, 3)),
+        ("\u{16}2\u{1b}jx", &["l3", "4", "l5", "l6"], (0, 3)),
+        ("v2\"a\u{1b}jx", &["l3", "4", "l5", "l6"], (0, 3)),
+        ("v2f\u{1b}x", &one_character, (0, 2)),
+        // The count of the change that dot repeats stays.
+        ("2dd3\u{1b}.", &[], (0, 2)),
+        ("x3\u{1b}.", &["", "l4", "l5", "l6"], (0, 2)),
+    ];
+    for escape in [
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        KeyEvent::new(KeyCode::Char('['), control),
+        KeyEvent::new(KeyCode::Char('c'), control),
+    ] {
+        for (keys, rest, cursor) in cases {
+            let mut harness = register_harness("l1\nU\nl3\nl4\nl5\nl6\nl7\n");
+            type_register_keys(&mut harness, "jylj").await;
+            for key in keys.chars() {
+                match key {
+                    '\u{1b}' => harness.execute_event(Event::Key(escape)).await.unwrap(),
+                    '\u{17}' => ctrl(&mut harness, 'w').await,
+                    key => type_register_keys(&mut harness, &key.to_string()).await,
+                }
+            }
+            let expected = ["l1", "U"].iter().chain(*rest).chain(&["l7"]);
+            let expected: String = expected.map(|line| format!("{line}\n")).collect();
+            assert_eq!(harness.buffer_contents(), expected, "{keys:?} {escape:?}");
+            assert_eq!(harness.cursor_position(), *cursor, "{keys:?} {escape:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn escape_drops_a_count_whatever_else_it_does() {
+    // It closes a popup.
+    let mut harness = register_harness("one\ntwo\nthree\n");
+    type_register_keys(&mut harness, "2").await;
+    harness
+        .execute_action(Action::CommandPalette)
+        .await
+        .unwrap();
+    type_register_keys(&mut harness, "j\u{1b}dd").await;
+    harness.assert_buffer_contents("two\nthree\n");
+
+    // It leaves the extra cursors.
+    let mut harness = register_harness("foo\nfoo\nfoo\n");
+    ctrl(&mut harness, 'n').await;
+    ctrl(&mut harness, 'n').await;
+    type_register_keys(&mut harness, "2\u{1b}x").await;
+    let contents = harness.buffer_contents();
+    assert_eq!(contents.matches("foo").count(), 2, "{contents:?}");
+    assert_eq!(contents.len(), "foo\nfoo\nfo\n".len(), "{contents:?}");
+
+    // It runs what the user mapped it to, once.
+    let mut config = register_config();
+    let down = KeyAction::Single(Action::MoveDown);
+    config.keys.normal.insert("Esc".into(), down);
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "one\ntwo\nthree\nfour\n".into()), config);
+    type_register_keys(&mut harness, "2\u{1b}").await;
+    harness.assert_cursor_at(0, 1);
+    type_register_keys(&mut harness, "dd").await;
+    harness.assert_buffer_contents("one\nthree\nfour\n");
+}
+
+#[tokio::test]
+async fn a_mapped_ctrl_c_is_not_escape() {
+    let mut config = register_config();
+    let down = KeyAction::Single(Action::MoveDown);
+    config.keys.normal.insert("Ctrl-c".into(), down);
+    let mut harness =
+        EditorHarness::with_config(Buffer::new(None, "one\ntwo\nthree\nfour\n".into()), config);
+    type_register_keys(&mut harness, "2").await;
+    ctrl(&mut harness, 'c').await;
+    harness.assert_cursor_at(0, 2);
+}
+
 /// The results are those of Neovim 0.12 for the same keys.
 #[tokio::test]
 async fn selected_registers_match_neovim() {

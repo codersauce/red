@@ -237,9 +237,10 @@ impl Editor {
         if self.file_vim.pending() {
             return None;
         }
-        if key.code == KeyCode::Esc && self.is_normal() {
+        if key.code == KeyCode::Esc {
             self.cancel_register_prefix();
-            return Some(KeyAction::None);
+            // In Visual mode, Escape also ends the selection.
+            return self.is_normal().then_some(KeyAction::None);
         }
         let name = self.file_vim.register.as_ref().and_then(|r| r.name);
         if let Some(name) = name.filter(|name| is_missing_register(*name)) {
