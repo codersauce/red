@@ -796,31 +796,37 @@ fn programs_that_ignore_the_hangup_do_not_outlive_red() {
 
 #[test]
 fn typing_before_the_prompt_does_not_hide_the_shell() {
-    let mut session = TerminalSession::spawn(SpawnOptions {
-        // On macOS this becomes bash a moment after it starts.
-        shell: "/bin/sh".into(),
-        command: None,
-        cwd: std::env::temp_dir(),
-        for_agent: false,
-        screen: ScreenOptions {
-            cols: 40,
-            rows: 6,
-            scrollback_lines: 100,
-            colors: TerminalColors::default(),
-        },
-    })
-    .unwrap();
-    assert_eq!(session.shell, Shell::Starting);
-    session.paste("echo early\n");
-    assert_eq!(session.shell, Shell::TypedAhead);
-    wait(&mut session, |session| {
-        session.output().unwrap().contains("\nearly") && !session.is_busy()
-    });
-    session.paste("exec cat\n");
-    if session.edits_line() {
-        // Only a shell that edits its line can be told apart after typing ahead.
+    // On macOS, sh becomes bash a moment after it starts. On Linux it is often dash.
+    for shell in ["/bin/sh", "/bin/dash"] {
+        if !std::path::Path::new(shell).exists() {
+            continue;
+        }
+        let mut session = TerminalSession::spawn(SpawnOptions {
+            shell: shell.into(),
+            command: None,
+            cwd: std::env::temp_dir(),
+            for_agent: false,
+            screen: ScreenOptions {
+                cols: 40,
+                rows: 6,
+                scrollback_lines: 100,
+                colors: TerminalColors::default(),
+            },
+        })
+        .unwrap();
+        assert_eq!(session.shell, Shell::Starting);
+        session.paste("echo early\n");
+        assert_eq!(session.shell, Shell::TypedAhead);
+        // The prompt can come before or after the line that was typed.
         wait(&mut session, |session| {
-            session.is_busy() && !session.edits_line()
+            session.output().unwrap().matches("early").count() > 1 && !session.is_busy()
         });
+        // Only a shell that edits its line can be told apart after typing ahead.
+        if session.edits_line() {
+            session.paste("exec cat\n");
+            wait(&mut session, |session| {
+                session.is_busy() && !session.edits_line()
+            });
+        }
     }
 }
