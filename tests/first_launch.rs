@@ -24,10 +24,11 @@ fn first_launch_creates_config_directory_before_opening_default_log() {
 fn a_start_without_a_terminal_leaves_no_session_to_resume() {
     use std::os::unix::process::CommandExt as _;
     let home = tempfile::tempdir().unwrap();
-    let run = |argument: &str| {
+    let run = |argument: &str, term: &str| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_red"));
         command
             .arg(argument)
+            .env("TERM", term)
             .current_dir(home.path())
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())
@@ -44,9 +45,12 @@ fn a_start_without_a_terminal_leaves_no_session_to_resume() {
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
 
-    let error = run("notes.txt");
-    assert!(error.contains("Red needs a terminal"), "{error}");
-    let error = run("--resume");
+    // With a known terminal type, Red gets a default size and fails only later.
+    for term in ["", "xterm-256color"] {
+        let error = run("notes.txt", term);
+        assert!(error.contains("Red needs a terminal"), "{term}: {error}");
+    }
+    let error = run("--resume", "xterm-256color");
     assert!(error.contains("no session snapshots found"), "{error}");
 }
 

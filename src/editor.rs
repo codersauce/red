@@ -4079,7 +4079,8 @@ impl Editor {
         buffers: Vec<Buffer>,
         preferences: PreferencesStore,
     ) -> anyhow::Result<Self> {
-        let size = terminal::size()?;
+        // Without a terminal, the size query fails with an unrelated system error.
+        let size = anyhow::Context::context(terminal::size(), "Red needs a terminal")?;
         Self::with_size_and_preferences(
             lsp,
             size.0 as usize,
