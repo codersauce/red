@@ -1424,6 +1424,7 @@ impl Editor {
             return Ok(());
         }
         self.begin_image_frame(super::image_frame::Repaint::Everything);
+        self.reserve_draft_images();
 
         buffer.shortcut_help_regions.clear();
         buffer.overlay_rects.clear();
@@ -1497,6 +1498,7 @@ impl Editor {
             &active_panel_dividers,
             self.config.window_borders_ascii,
         );
+        self.paint_panel_draft_images(buffer);
         drop(panels_span);
 
         // Render global UI elements
@@ -4031,6 +4033,7 @@ impl Editor {
                 help.context = current_dialog.shortcut_context().to_owned();
             }
         }
+        self.paint_dialog_draft_images(buffer);
 
         if self.keymap_hints_visible {
             if let Some(KeyAction::Nested(mappings)) = &self.waiting_key_action {

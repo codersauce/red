@@ -233,6 +233,8 @@ pub enum CodexCommand {
         turn: TurnId,
         /// User prompt.
         text: String,
+        /// Image files that the prompt refers to.
+        images: Vec<PathBuf>,
     },
     /// Submits user text with bounded editor context.
     PromptWithContext {
@@ -242,6 +244,8 @@ pub enum CodexCommand {
         turn: TurnId,
         /// User prompt.
         text: String,
+        /// Image files that the prompt refers to.
+        images: Vec<PathBuf>,
         /// Active document URI.
         uri: String,
         /// Bounded editor-provided context.
@@ -1146,11 +1150,12 @@ async fn handle_command(
             session_id,
             turn,
             text,
+            images,
         } => {
             start_turn(
                 session_id,
                 Some(turn),
-                json!([{"type": "text", "text": text}]),
+                user_input(&text, &images, None),
                 input,
                 events,
                 pending,
@@ -1163,22 +1168,18 @@ async fn handle_command(
             session_id,
             turn,
             text,
+            images,
             uri,
             context,
         } => {
+            let context = format!(
+                "{}{uri}:\n\n```text\n{context}\n```",
+                crate::agent_conversation::EDITOR_CONTEXT_PREFIX
+            );
             start_turn(
                 session_id,
                 Some(turn),
-                json!([
-                    {"type": "text", "text": text},
-                    {
-                        "type": "text",
-                        "text": format!(
-                            "{}{uri}:\n\n```text\n{context}\n```",
-                            crate::agent_conversation::EDITOR_CONTEXT_PREFIX
-                        )
-                    }
-                ]),
+                user_input(&text, &images, Some(&context)),
                 input,
                 events,
                 pending,
@@ -1195,6 +1196,19 @@ async fn handle_command(
         }
     }
     Ok(())
+}
+
+/// The parts of a prompt. Codex reads and scales the image files itself.
+fn user_input(text: &str, images: &[PathBuf], context: Option<&str>) -> Value {
+    let text_part = |text: &str| json!({"type": "text", "text": text});
+    std::iter::once(text_part(text))
+        .chain(
+            images
+                .iter()
+                .map(|path| json!({"type": "localImage", "path": path})),
+        )
+        .chain(context.map(text_part))
+        .collect()
 }
 
 async fn start_thread_request(
@@ -4185,5 +4199,23 @@ mod tests {
                 result: Err(message),
             }) if message.contains("timed out")
         ));
+    }
+
+    #[test]
+    fn images_go_between_the_prompt_and_the_editor_context() {
+        let images = [PathBuf::from("/a.png"), PathBuf::from("/b.png")];
+        assert_eq!(
+            user_input("look", &images, Some("context")),
+            json!([
+                {"type": "text", "text": "look"},
+                {"type": "localImage", "path": "/a.png"},
+                {"type": "localImage", "path": "/b.png"},
+                {"type": "text", "text": "context"}
+            ])
+        );
+        assert_eq!(
+            user_input("look", &[], None),
+            json!([{"type": "text", "text": "look"}])
+        );
     }
 }

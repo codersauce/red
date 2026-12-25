@@ -29,8 +29,9 @@ const TERMINAL_BUDGET: usize = 64 * 1024 * 1024;
 pub(super) enum ImageSurface {
     Window(WindowId),
     /// Docked panels keep their cells while only editor windows are repainted.
-    #[allow(dead_code)] // The agent window is the first panel with images.
     Panels,
+    /// The dialog, which is above all the others.
+    Dialog,
 }
 
 /// One image on one surface. It stays the same while the image scrolls.
@@ -96,6 +97,8 @@ struct StagedImage {
     /// The cells below the image before overlays painted over them. Only for
     /// protocols that can't clip an image.
     cells: Option<u64>,
+    /// Overlays that were painted before the image, such as its own dialog.
+    overlays_below: usize,
 }
 
 /// The pixels a terminal needs for an image at one size.
@@ -231,6 +234,7 @@ impl ImageFrame {
         image: &Arc<DecodedImage>,
         protocol: GraphicsProtocol,
         cell: CellPixels,
+        overlays_below: usize,
     ) {
         let (Ok(x), Ok(y)) = (u16::try_from(row.x), u16::try_from(row.y)) else {
             return;
@@ -264,6 +268,7 @@ impl ImageFrame {
                 protocol,
             },
             cells: None,
+            overlays_below,
         });
     }
 
@@ -286,11 +291,15 @@ impl ImageFrame {
         for (staged, image) in self.staged.iter().enumerate() {
             let rect = image.rect();
             let source = image.source();
+            let overlays = buffer
+                .overlay_rects
+                .get(image.overlays_below..)
+                .unwrap_or_default();
             if image.raster.protocol != GraphicsProtocol::Kitty {
                 let covered = image
                     .cells
                     .is_some_and(|cells| hash_region(buffer, rect) != cells)
-                    || image_hidden_by_overlays(rect, &buffer.overlay_rects);
+                    || image_hidden_by_overlays(rect, overlays);
                 if !covered {
                     self.pending.push(PendingDraw {
                         staged,
@@ -307,7 +316,7 @@ impl ImageFrame {
                 w: image.raster.width,
                 h: image.raster.height,
             });
-            let mut pieces = uncovered_cell_rects(rect, &buffer.overlay_rects);
+            let mut pieces = uncovered_cell_rects(rect, overlays);
             pieces.sort_by_key(|piece| (piece.y, piece.x));
             for piece in pieces {
                 let source = source_for_piece(rect, piece, base, image.raster.height);
@@ -670,8 +679,12 @@ impl EditorImages {
             // Graphics keep their cells blank. Block glyphs have their own
             // background and would punch holes into a picture below the text.
             ImagePresentation::Graphics(protocol) => {
+                let overlays_below = match row.slot.surface {
+                    ImageSurface::Dialog => buffer.overlay_rects.len(),
+                    ImageSurface::Window(_) | ImageSurface::Panels => 0,
+                };
                 self.frame
-                    .observe(row, &image, protocol, self.terminal.cell());
+                    .observe(row, &image, protocol, self.terminal.cell(), overlays_below);
             }
             ImagePresentation::Halfblocks => {
                 let grid = self.halfblocks.samples(&image, row.cols, row.rows);
@@ -872,6 +885,7 @@ mod tests {
                     image,
                     self.protocol,
                     CellPixels::default(),
+                    0,
                 );
             }
             self.frame.seal(&self.buffer);

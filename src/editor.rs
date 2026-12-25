@@ -19,6 +19,7 @@ mod agent_annotations;
 mod agent_changes;
 mod agent_commands;
 mod agent_continuity;
+mod agent_draft_images;
 mod agent_edit_decision;
 mod agent_follow;
 mod agent_trust;
@@ -2132,6 +2133,7 @@ pub struct Editor {
 
     /// System clipboard bridge for the default register.
     clipboard: Box<dyn ClipboardProvider>,
+    picture_paste: agent_draft_images::clipboard::PicturePaste,
     clipboard_notice: Option<String>,
     /// The text panel whose text was written to the clipboard last, if it was one.
     clipboard_source_panel: Option<String>,
@@ -2293,7 +2295,43 @@ impl DetachedEditorCore {
             .service_background(&mut self.render_buffer, &mut self.runtime)
             .await?;
         self.stopped |= self.editor.take_deferred_quit();
+        self.replay_held_input().await
+    }
+
+    /// Handles what was typed while a picture was pasted. The terminal's event loop
+    /// does the same with its own queue.
+    async fn replay_held_input(&mut self) -> anyhow::Result<()> {
+        let mut events = VecDeque::new();
+        while !self.stopped {
+            // One of these events can start another paste, which holds the rest.
+            self.editor.picture_paste.release_into(&mut events);
+            let Some(event) = events.pop_front() else {
+                break;
+            };
+            self.process_event(event).await?;
+        }
         Ok(())
+    }
+
+    /// Returns whether background work was done as well.
+    async fn process_event(&mut self, event: Event) -> anyhow::Result<bool> {
+        let processed = self
+            .editor
+            .process_editor_event(
+                event,
+                &mut self.render_buffer,
+                &mut self.runtime,
+                EventRenderMode::CoalescedNavigation,
+            )
+            .await?;
+        self.stopped = processed.quit;
+        if processed.navigation_deferred {
+            self.editor
+                .finish_navigation_batch(&mut self.render_buffer, &mut self.runtime)
+                .await?;
+            self.stopped |= self.editor.take_deferred_quit();
+        }
+        Ok(processed.navigation_deferred)
     }
 
     #[must_use]
@@ -2401,22 +2439,8 @@ impl DetachedEditorCore {
                     detached_input_to_crossterm(event)
                 }
             };
-            let processed = self
-                .editor
-                .process_editor_event(
-                    event,
-                    &mut self.render_buffer,
-                    &mut self.runtime,
-                    EventRenderMode::CoalescedNavigation,
-                )
-                .await?;
-            self.stopped = processed.quit;
-            if processed.navigation_deferred {
-                self.editor
-                    .finish_navigation_batch(&mut self.render_buffer, &mut self.runtime)
-                    .await?;
-                self.stopped |= self.editor.take_deferred_quit();
-            } else {
+            self.replay_held_input().await?;
+            if !self.stopped && !self.process_event(event).await? {
                 self.service_background().await?;
             }
             if self.editor.persist_session_snapshot(/*force*/ false) {
@@ -4010,6 +4034,7 @@ impl Editor {
             mouse_selection: mouse::MouseSelectionState::default(),
             registers: HashMap::new(),
             clipboard,
+            picture_paste: Default::default(),
             clipboard_notice: None,
             clipboard_source_panel: None,
             diagnostics: HashMap::new(),
@@ -9565,6 +9590,7 @@ impl Editor {
                 break 'editor_loop;
             }
             pending_events.append(&mut self.edit_batch.pending_input);
+            self.picture_paste.release_into(&mut pending_events);
             // Wait for input, but at most 10ms so LSP messages, timers, and
             // plugin requests are still serviced on a steady tick. Unlike an
             // unconditional sleep, this wakes the moment a key arrives.
@@ -9859,7 +9885,7 @@ impl Editor {
             self.layout_cache.borrow_mut().clear();
             self.bracket_match_cache = None;
         }
-        let images_ready = self.poll_images();
+        let images_ready = self.poll_images() | self.poll_picture_paste();
         if resumed_workspace || detected {
             self.force_full_redraw = true;
         }
@@ -11923,6 +11949,10 @@ impl Editor {
                 repeat_signature: None,
                 navigation_deferred: false,
             });
+        }
+
+        if self.picture_paste.hold(&ev) {
+            return Ok(ProcessedEvent::default());
         }
 
         if let Some(trace) = &mut self.input_trace {
@@ -14564,6 +14594,14 @@ impl Editor {
             return Ok(Some(action));
         }
 
+        if self
+            .current_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.agent_composer().is_some())
+        {
+            return Ok(self.handle_agent_composer_event(ev));
+        }
+
         if let Some(current_dialog) = &mut self.current_dialog {
             let action = current_dialog.handle_event(ev);
             if action.is_none()
@@ -14881,6 +14919,9 @@ impl Editor {
         {
             self.repeater = None;
             return Some(KeyAction::Single(Action::Refresh));
+        }
+        if let Some(action) = self.paste_draft_image(ev) {
+            return Some(action);
         }
         if let Some(event) = self
             .panel_manager
