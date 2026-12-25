@@ -116,8 +116,6 @@ impl Editor {
         self.guide.dirty = true;
     }
 
-    /// Whether something that a command opened takes the user's keys: a menu, a dialog or
-    /// the mode for resizing.
     /// Whether the user is busy with the keyboard, so that a question which opens now
     /// could take the next letter for an answer.
     pub(super) fn is_being_typed(&self) -> bool {
@@ -154,6 +152,8 @@ impl Editor {
         self.guide.keys.opening = Some(Instant::now() + LATE);
     }
 
+    /// Whether something that a command opened takes the user's keys: a menu, a dialog or
+    /// the mode for resizing.
     pub(super) fn menu_is_open(&self) -> bool {
         self.current_dialog.is_some()
             || self.keyboard_shortcuts.is_some()

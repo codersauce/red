@@ -244,7 +244,8 @@ impl Editor {
             .any(|file| files.contains(&file.id()) && file.is_dirty())
     }
 
-    /// The same for the one window and buffer that a late result can arrive in.
+    /// What a late result can change, for comparing: the cursor and the file of one window,
+    /// and the text of one buffer.
     fn late_print(&self, window: WindowId, buffer: BufferId) -> String {
         let shown = self.window_manager.window(window).map(|window| {
             let shows = self.buffer_manager.get(window.buffer_index);
