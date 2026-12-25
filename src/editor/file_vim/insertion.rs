@@ -1,6 +1,7 @@
 //! Edits that Insert-mode keys make inside the insertion that Vimlet records for dot.
 
 use super::FileVim;
+use crate::config::EditingModel;
 use crate::editor::{insert_keys::InsertEdit, Action, Editor, RenderBuffer, Runtime, TextPosition};
 use vimlet::{Binding, Command, HostCommand, Input, Key, Lifecycle, Mode};
 
@@ -63,6 +64,22 @@ impl FileVim {
 }
 
 impl Editor {
+    /// Whether arrow keys and Delete in Insert mode go to Vimlet.
+    pub(in crate::editor) fn vim_insertion_takes_keys(&self) -> bool {
+        self.file_vim.inserting()
+            || self.is_insert()
+                && self.config.editing_model == EditingModel::Vim
+                && !self.multi_cursor_is_inserting()
+    }
+
+    /// Something else, such as an accepted suggestion, can have ended the insertion that
+    /// Vimlet records. An arrow key starts a new one anyway.
+    pub(super) fn resume_vim_insertion(&mut self) {
+        if !self.file_vim.inserting() && self.vim_insertion_takes_keys() {
+            self.file_vim.restart_insertion();
+        }
+    }
+
     /// Whether typed text goes to an insertion that Vimlet records.
     pub(in crate::editor) fn file_insertion_is_running(&self) -> bool {
         self.is_insert()

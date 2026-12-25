@@ -212,6 +212,15 @@ async fn insert_keys_leave_the_same_text_as_neovim() {
         ("o <C-u>X<Esc>", "    foo bar\n", (0, 0), "    foo bar|X", (1, 0)),
         ("O <C-w>abx<C-w>X<Esc>", "    foo bar\n", (0, 0), "X|    foo bar", (0, 0)),
         ("oab<Right><C-u>X<Esc>", "    foo bar\n", (0, 0), "    foo bar|    X", (1, 4)),
+        ("i<C-r>b<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar b1 baz|below teb22xZt qq", (2, 12)),
+        ("iab<C-r>b<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar abb1 baz|Zqq", (2, 0)),
+        ("i<C-r>b<C-r>a<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar b1 baz|Zt qq", (2, 0)),
+        ("i<C-r>l<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|l1|  l2|l3|fZoo bar baz|below text qq", (4, 1)),
+        ("iab<C-r>l<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|l1|  l2|l3|fZoo bar abbaz|below text qq", (4, 1)),
+        ("i<C-r>a<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar Zaz|below text qq", (1, 8)),
+        ("i<C-r>b<Left>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar b1 baz|below teb2Z2xt qq", (2, 10)),
+        ("i<C-r>bx<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar b1 baz|Zxt qq", (2, 0)),
+        ("ia<Left><C-r>b<Right>x<C-u>Z<Esc>", TEXT, (1, 8), "above word|foo bar b1 abaz|Zt qq", (2, 0)),
         ("iab<Del><C-w>X<Esc>", TEXT, (1, 8), "above word|foo bar Xaz|below text qq", (1, 8)),
     ];
     for (keys, text, cursor, expected, at) in cases {
@@ -492,6 +501,47 @@ async fn the_keys_close_the_list_of_suggestions() {
     }
 }
 
+/// Types `keys`, accepts the first suggestion for them and types `more`.
+async fn after_suggestion(text: &str, cursor: (usize, usize), keys: &str, more: &str) -> Editor {
+    let mut editor = editor(text, cursor);
+    type_keys(&mut editor, keys).await;
+    editor
+        .test_execute_production_action(Action::RequestCompletion)
+        .await
+        .unwrap();
+    type_keys(&mut editor, "<Tab>").await;
+    assert!(editor.current_dialog.is_none());
+    type_keys(&mut editor, more).await;
+    editor
+}
+
+#[tokio::test]
+async fn the_stop_follows_a_joined_line_after_a_suggestion() {
+    let text = "albaz word\n\n";
+    let editor = after_suggestion(text, (1, 0), "ial", "").await;
+    assert_eq!(outcome(&editor).0, "albaz word|albaz");
+    let keys = format!("{}xy<C-u>", "<BS>".repeat(6));
+    let editor = after_suggestion(text, (1, 0), "ial", &keys).await;
+    assert_eq!(outcome(&editor), ("albaz word".into(), (0, 10)));
+}
+
+#[tokio::test]
+async fn arrow_keys_work_after_a_suggestion_and_more_typing() {
+    let text = "albaz word\n\n";
+    for (keys, expected, at) in [
+        ("xy<Left>Z", "albaz word|albazxZy", (1, 7)),
+        ("xy<Left><Left><Right>Z", "albaz word|albazxZy", (1, 7)),
+        ("xy<Home>Z", "albaz word|Zalbazxy", (1, 1)),
+        ("xy<Up>Z", "albaz wZord|albazxy", (0, 8)),
+        ("xy<Left><Del>Z", "albaz word|albazxZ", (1, 7)),
+        ("xy<Left>Z<Esc>u", "albaz word|albazxy", (1, 6)),
+        ("xy<Left>Z<Esc>k0.", "Zalbaz word|albazxZy", (0, 0)),
+    ] {
+        let editor = after_suggestion(text, (1, 0), "ial", keys).await;
+        assert_eq!(outcome(&editor), (expected.to_string(), at), "{keys}");
+    }
+}
+
 #[tokio::test]
 async fn a_block_insertion_goes_on_after_a_suggestion_and_ctrl_w() {
     let mut editor = editor("alpha\n  one\n  two\n", (1, 0));
@@ -502,6 +552,130 @@ async fn a_block_insertion_goes_on_after_a_suggestion_and_ctrl_w() {
         .unwrap();
     type_keys(&mut editor, "<C-w>be<Esc>").await;
     assert_eq!(outcome(&editor).0, "alpha|be  one|be  two");
+}
+
+#[tokio::test]
+async fn counts_dot_and_blocks_repeat_what_is_left_as_in_neovim() {
+    let text = "above word\nfoo bar baz\nbelow text qq\nlast one\n";
+    for (keys, cursor, expected, at) in [
+        (
+            "<C-v>jjIab<CR><C-w>cd<Esc>",
+            (0, 0),
+            "abcdabove word|abcdfoo bar baz|abcdbelow text qq|last one",
+            (0, 0),
+        ),
+        (
+            "2A<CR><C-u>x<Esc>",
+            (0, 0),
+            "above wordxx|foo bar baz|below text qq|last one",
+            (0, 11),
+        ),
+        (
+            "3ix<C-u>  <Esc>",
+            (0, 0),
+            "      above word|foo bar baz|below text qq|last one",
+            (0, 5),
+        ),
+        (
+            "3oab<C-w><BS><Esc>",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "3oab<C-u><BS><Esc>",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "2o<BS>ab<C-w><Esc>",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "oab<C-w><BS><Esc>3.",
+            (0, 0),
+            "above word|foo bar baz|below text qq|last one",
+            (0, 9),
+        ),
+        (
+            "i<C-u>x<Esc>gg03.",
+            (0, 0),
+            "xxxxabove word|foo bar baz|below text qq|last one",
+            (0, 2),
+        ),
+        (
+            "2A<CR>ab<C-w>cd<Esc>",
+            (0, 0),
+            "above word|cd|cd|foo bar baz|below text qq|last one",
+            (2, 1),
+        ),
+        (
+            "3iab<CR>cd<C-u>x<Esc>",
+            (0, 0),
+            "ab|xab|xab|xabove word|foo bar baz|below text qq|last one",
+            (3, 0),
+        ),
+        (
+            "3a<Left><C-w><C-r>l<Esc>",
+            (1, 4),
+            "above word|l1|  l2|l3|bar baz|below text qq|last one",
+            (4, 0),
+        ),
+        (
+            "3a<Left><C-r>l<Esc>",
+            (1, 4),
+            "above word|l1|  l2|l3|foo bar baz|below text qq|last one",
+            (4, 0),
+        ),
+        (
+            "3a<Left>x<Esc>",
+            (1, 4),
+            "above word|foo xbar baz|below text qq|last one",
+            (1, 4),
+        ),
+        (
+            "3a<Left><C-r>a<Esc>",
+            (1, 4),
+            "above word|foo AAAbar baz|below text qq|last one",
+            (1, 6),
+        ),
+        (
+            "2A<Left>x<C-r>b<Esc>",
+            (1, 4),
+            "above word|foo bar baxb1 z|below text b22qq|last one",
+            (2, 13),
+        ),
+        (
+            "3iab<Left><C-r>lx<Esc>",
+            (1, 4),
+            "above word|l1|  l2|l3|xfoo abbar baz|below text qq|last one",
+            (4, 0),
+        ),
+    ] {
+        let mut editor = editor(text, cursor);
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor), (expected.to_string(), at), "{keys}");
+    }
+    // Only the text, because the cursor ends elsewhere than in Neovim.
+    for (keys, expected) in [
+        ("<C-v>jj$cab<CR><C-w>cd<Esc>", "abcd|abcd|abcd|last one"),
+        ("<C-v>jj$cab<CR><C-u>cd<Esc>", "abcd|abcd|abcd|last one"),
+        (
+            "3iab<C-u>cd<CR><Esc>",
+            "cd|cd|cd|above word|foo bar baz|below text qq|last one",
+        ),
+        (
+            "iab<C-u>cd<CR><Esc>2.",
+            "cd|cd|cd|above word|foo bar baz|below text qq|last one",
+        ),
+    ] {
+        let mut editor = editor(text, (0, 0));
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor).0, expected, "{keys}");
+    }
 }
 
 #[tokio::test]

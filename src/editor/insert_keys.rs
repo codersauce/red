@@ -424,8 +424,11 @@ impl Editor {
     /// Makes the edit at the cursor. Returns whether it changed the text.
     pub(super) fn apply_insert_edit(&mut self, edit: &InsertEdit, copies: usize) -> bool {
         let revision = self.current_buffer().revision();
-        self.insertion_edit_starts();
         let from = self.cursor_text_position();
+        // As in Neovim, whole lines and blocks don't count as typing for the stop.
+        if !matches!(edit, InsertEdit::Lines(_) | InsertEdit::Block(_)) {
+            self.insertion_edit_starts();
+        }
         match edit {
             InsertEdit::Delete(kind) => {
                 let cursor = self.cursor_text_position();
