@@ -336,6 +336,26 @@ impl TextArea {
         self.replace_graphemes(start, self.state.cursor, "", start, "delete to line start")
     }
 
+    /// Removes a byte range as one edit and leaves the cursor in its place.
+    pub fn remove(&mut self, range: std::ops::Range<usize>) -> bool {
+        let text = self.text();
+        let start = grapheme_len(&text[..range.start]);
+        let end = start + grapheme_len(&text[range]);
+        self.replace_graphemes(start, end, "", start, "remove")
+    }
+
+    /// Removes a byte range as a part of the last edit, so that one undo brings
+    /// back both.
+    pub(crate) fn remove_with_last_edit(&mut self, range: std::ops::Range<usize>) -> bool {
+        self.close_transaction();
+        let history = &self.buffer.undo_history;
+        let last = history.latest_transaction().map(|edit| edit.id.clone());
+        let text = self.text();
+        let start = grapheme_len(&text[..range.start]);
+        let end = start + grapheme_len(&text[range]);
+        self.replace_graphemes_after(start, end, "", start, "remove", last.as_deref())
+    }
+
     /// Undoes one transaction and restores its exact grapheme cursor snapshot.
     pub fn undo(&mut self) -> bool {
         self.replay(HistoryDirection::Undo)
@@ -412,6 +432,21 @@ impl TextArea {
         cursor: usize,
         label: &str,
     ) -> bool {
+        // Programmatic prompt edits each form their own undo group.
+        self.replace_graphemes_after(start, end, replacement, cursor, label, None)
+    }
+
+    /// Replaces a range, in one undo group with the edit `previous` if that is
+    /// the last one.
+    fn replace_graphemes_after(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: &str,
+        cursor: usize,
+        label: &str,
+        previous: Option<&str>,
+    ) -> bool {
         let ascii = self.buffer.is_ascii() && replacement.is_ascii();
         let range = if ascii {
             let range = TextRange::new(
@@ -451,7 +486,6 @@ impl TextArea {
                     .char_idx_to_position(contents[..end_byte].chars().count()),
             )
         };
-        // Programmatic prompt edits each form their own undo group.
         self.close_transaction();
         let before = self.cursor_snapshot();
         self.buffer.undo_history.begin_transaction(label, before);
@@ -464,16 +498,20 @@ impl TextArea {
         };
         self.state.preferred_column = None;
         self.sync_buffer_cursor();
-        self.close_transaction();
+        self.close_transaction_after(previous);
         true
     }
 
     fn close_transaction(&mut self) {
+        self.close_transaction_after(None);
+    }
+
+    fn close_transaction_after(&mut self, previous: Option<&str>) {
         if self.buffer.undo_history.is_transaction_active() {
             let (x, y) = self.buffer.pos;
             self.buffer
                 .undo_history
-                .commit_transaction(CursorSnapshot::new(x, y, 0));
+                .commit_with_previous_user_edit(CursorSnapshot::new(x, y, 0), previous);
             self.buffer.refresh_dirty();
         }
     }

@@ -372,6 +372,7 @@ mod tests {
                         session_id: "one".into(),
                         turn: TurnId::mint(),
                         text: "Run tests".into(),
+                        images: Vec::new(),
                     })
                     .await;
                 harness.serve(&mut responder).await;

@@ -495,6 +495,7 @@ impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
                 session_id,
                 turn,
                 text,
+                images: prompt.images,
                 uri: context.uri,
                 context: context.text,
             },
@@ -502,6 +503,7 @@ impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
                 session_id,
                 turn,
                 text,
+                images: prompt.images,
             },
         })?;
         self.live.insert(
@@ -866,6 +868,7 @@ mod tests {
             text: text.to_string(),
             context: None,
             recap: None,
+            images: Vec::new(),
         }
     }
 
@@ -941,7 +944,7 @@ mod tests {
         rig.ledger.prompt(&session, turn, say("hello")).unwrap();
         assert!(matches!(
             rig.command().await,
-            CodexCommand::Prompt { session_id, turn: sent, text }
+            CodexCommand::Prompt { session_id, turn: sent, text, .. }
                 if session_id == "s1" && sent == turn && text == "hello"
         ));
         (rig, session, turn)
@@ -1629,13 +1632,14 @@ mod tests {
                         text: "fn a() {}".to_string(),
                     }),
                     recap: Some("earlier".to_string()),
+                    images: Vec::new(),
                 },
             )
             .unwrap();
         let expected = format!("{RECAP_PREFIX}\nearlier{RECAP_FOLLOW_UP}next");
         assert!(matches!(
             rig.command().await,
-            CodexCommand::PromptWithContext { session_id, turn: sent, text, uri, context }
+            CodexCommand::PromptWithContext { session_id, turn: sent, text, uri, context, .. }
                 if session_id == "s1"
                     && sent == turn
                     && text == expected

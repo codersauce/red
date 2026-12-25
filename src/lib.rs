@@ -17,6 +17,7 @@ mod action;
 pub mod agent_backend;
 pub mod agent_check;
 pub mod agent_conversation;
+mod agent_images;
 mod agent_provider;
 pub mod agent_tools;
 pub mod assets;

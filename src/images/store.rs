@@ -17,7 +17,8 @@ use super::{DecodedImage, PixelSize};
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8_192;
-const MAX_DECODER_BYTES: u64 = 32 * 1024 * 1024;
+/// Enough for a screenshot of a 5K display, which has 59 MB of pixels.
+const MAX_DECODER_BYTES: u64 = 128 * 1024 * 1024;
 /// Memory for images that may be painted again soon.
 const MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 
@@ -29,20 +30,42 @@ const TOO_LARGE: &str = "too large";
 pub(crate) enum ImageSource {
     /// A local file, by absolute path.
     File(PathBuf),
-    /// An encoded image that has no file, such as one from the clipboard.
-    #[allow(dead_code)] // Pasting into the agent window is the first caller.
+    /// An encoded image that has no file, such as one an agent made.
+    #[allow(dead_code)] // Images in the conversation are the first caller.
     Bytes(ImageBytes),
     /// A download. Only Markdown buffers fetch images.
     Url(String),
 }
 
-/// An encoded image in memory, compared by its content.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct ImageBytes(Arc<[u8]>);
+/// An encoded image in memory. Equal content is the same image.
+#[derive(Debug, Clone)]
+pub(crate) struct ImageBytes {
+    bytes: Arc<[u8]>,
+    /// Computed once, because the store looks images up for every painted row.
+    content: [u8; 32],
+}
 
 impl From<Vec<u8>> for ImageBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(bytes.into())
+        use sha2::{Digest, Sha256};
+        Self {
+            content: Sha256::digest(&bytes).into(),
+            bytes: bytes.into(),
+        }
+    }
+}
+
+impl PartialEq for ImageBytes {
+    fn eq(&self, other: &Self) -> bool {
+        self.content == other.content
+    }
+}
+
+impl Eq for ImageBytes {}
+
+impl std::hash::Hash for ImageBytes {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.content.hash(state);
     }
 }
 
@@ -69,8 +92,8 @@ struct Entry {
     version: Option<FileVersion>,
     size: Option<PixelSize>,
     state: ImageState,
-    /// The encoded download, so that dropping its pixels doesn't mean
-    /// downloading it again.
+    /// The encoded image, unless it is a file. It stays when the pixels go, so
+    /// that a download isn't repeated.
     encoded: Option<ImageBytes>,
     /// Counts this entry's jobs. An answer to an older job is ignored.
     job: u64,
@@ -98,7 +121,7 @@ impl Entry {
             (ImageState::Loading | ImageState::Ready(_), Some(size)) => size.rgba_bytes(),
             _ => 0,
         };
-        pixels + self.encoded.as_ref().map_or(0, |bytes| bytes.0.len())
+        pixels + self.encoded.as_ref().map_or(0, |bytes| bytes.bytes.len())
     }
 }
 
@@ -197,7 +220,7 @@ impl ImageStore {
                 if self.entries.contains_key(source) {
                     return;
                 }
-                (None, encoded_size(&bytes.0))
+                (None, bounded(&bytes.bytes).and_then(encoded_size))
             }
             ImageSource::Url(_) => return,
         };
@@ -210,6 +233,9 @@ impl ImageStore {
         match header {
             Ok(size) => entry.size = Some(size),
             Err(reason) => entry.state = ImageState::Failed(reason),
+        }
+        if let ImageSource::Bytes(bytes) = source {
+            entry.encoded = Some(bytes.clone());
         }
         self.entries.insert(source.clone(), entry);
         self.epoch = self.epoch.wrapping_add(1);
@@ -363,21 +389,21 @@ impl ImageStore {
     }
 
     /// Drops what was painted longest ago until the rest fits the budget. An
-    /// encoded download outlives its pixels, because fetching it again is slow.
+    /// encoded image outlives its pixels, because fetching it again is slow.
     fn drop_unused(&mut self) {
         let mut used = self.used_bytes();
         while used > self.budget {
             let frame = self.frame;
-            let Some(entry) = self
+            let Some((source, entry)) = self
                 .entries
-                .values_mut()
-                .filter(|entry| entry.last_used != frame)
-                .filter(|entry| match entry.state {
+                .iter_mut()
+                .filter(|(_, entry)| entry.last_used != frame)
+                .filter(|(_, entry)| match entry.state {
                     ImageState::Ready(_) => true,
                     ImageState::Loading => false,
                     ImageState::Idle | ImageState::Failed(_) => entry.encoded.is_some(),
                 })
-                .min_by_key(|entry| {
+                .min_by_key(|(_, entry)| {
                     (
                         !matches!(entry.state, ImageState::Ready(_)),
                         entry.last_used,
@@ -389,6 +415,12 @@ impl ImageStore {
             let before = entry.bytes();
             if matches!(entry.state, ImageState::Ready(_)) {
                 entry.state = ImageState::Idle;
+            } else if matches!(source, ImageSource::Bytes(_)) {
+                // The source holds the same bytes, so the whole entry goes.
+                let source = source.clone();
+                self.entries.remove(&source);
+                used -= before;
+                continue;
             } else {
                 entry.encoded = None;
             }
@@ -418,16 +450,18 @@ impl Job {
     fn run(self) -> Outcome {
         let _span = crate::perf::PerfSpan::start("images:decode");
         let result = match &self.input {
-            JobInput::File(path) => read_file(path).and_then(|bytes| decode_image_bytes(&bytes)),
-            JobInput::Bytes(bytes) => decode_image_bytes(&bytes.0),
+            JobInput::File(path) => {
+                read_file(path, MAX_IMAGE_BYTES as u64).and_then(|bytes| decode_image_bytes(&bytes))
+            }
+            JobInput::Bytes(bytes) => bounded(&bytes.bytes).and_then(decode_image_bytes),
         };
         if let Ok(image) = &result {
             image.content_hash();
         }
         Outcome {
-            encoded: match (&self.source, self.input) {
-                (ImageSource::Url(_), JobInput::Bytes(bytes)) => Some(bytes),
-                _ => None,
+            encoded: match self.input {
+                JobInput::Bytes(bytes) => Some(bytes),
+                JobInput::File(_) => None,
             },
             source: self.source,
             job: self.job,
@@ -447,26 +481,37 @@ fn readable_file(metadata: std::io::Result<std::fs::Metadata>) -> Result<(), Str
     Err(reason.to_string())
 }
 
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
-    let unreadable = |_| "unreadable".to_string();
+pub(crate) fn read_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let unreadable = |error: std::io::Error| match error.kind() {
+        std::io::ErrorKind::NotFound => "not found".to_string(),
+        _ => "unreadable".to_string(),
+    };
     let file = std::fs::File::open(path).map_err(unreadable)?;
     let mut bytes = Vec::new();
     // The file can grow after its length was checked.
-    file.take(MAX_IMAGE_BYTES as u64 + 1)
+    file.take(max_bytes + 1)
         .read_to_end(&mut bytes)
         .map_err(unreadable)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(TOO_LARGE.to_string());
+    }
     Ok(bytes)
 }
 
-fn file_size(path: &Path) -> Result<PixelSize, String> {
+/// The size of the image in a file, or a short reason why it isn't one.
+pub(crate) fn file_size(path: &Path) -> Result<PixelSize, String> {
     let file = std::fs::File::open(path).map_err(|_| "unreadable".to_string())?;
     header_size(std::io::BufReader::new(file))
 }
 
-fn encoded_size(bytes: &[u8]) -> Result<PixelSize, String> {
+fn bounded(bytes: &[u8]) -> Result<&[u8], String> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(TOO_LARGE.to_string());
     }
+    Ok(bytes)
+}
+
+pub(crate) fn encoded_size(bytes: &[u8]) -> Result<PixelSize, String> {
     header_size(Cursor::new(bytes))
 }
 
@@ -530,10 +575,7 @@ fn append_bounded(bytes: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> bool {
     true
 }
 
-fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(TOO_LARGE.to_string());
-    }
+pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedImage, String> {
     // A damaged file can make a decoder panic instead of returning an error.
     crate::recovered_panic::catch(|| decode_image(bytes))
         .unwrap_or_else(|| Err(UNSUPPORTED.to_string()))
@@ -731,8 +773,10 @@ mod tests {
             height: 10,
         }
         .rgba_bytes();
-        let mut store = ImageStore::with_budget(2 * one);
-        let images: Vec<_> = (0..3).map(|gray| bytes(png(10, 10, gray))).collect();
+        let encoded: Vec<_> = (0..3).map(|gray| png(10, 10, gray)).collect();
+        let kept = encoded.iter().map(Vec::len).sum::<usize>();
+        let mut store = ImageStore::with_budget(2 * one + kept);
+        let images: Vec<_> = encoded.into_iter().map(bytes).collect();
         for image in &images {
             store.begin_frame();
             store.paint(image);
@@ -759,6 +803,28 @@ mod tests {
         }
         store.finish_loading();
         assert!(images.iter().all(|image| store.paint(image).is_some()));
+    }
+
+    #[test]
+    fn an_image_without_a_file_counts_and_is_forgotten_when_memory_runs_short() {
+        let encoded = png(10, 10, 1);
+        let first = bytes(encoded.clone());
+        let mut store = ImageStore::with_budget(encoded.len());
+        store.track(&first);
+        assert_eq!(store.used_bytes(), encoded.len());
+        store.paint(&first);
+        store.finish_loading();
+        assert!(store.used_bytes() > encoded.len());
+
+        store.begin_frame();
+        let second = bytes(png(10, 10, 2));
+        store.paint(&second);
+        store.finish_loading();
+        assert_eq!(store.entries.len(), 1, "only the visible one is left");
+        assert!(store.size(&first).is_none());
+        store.paint(&first);
+        store.finish_loading();
+        assert_eq!(store.paint(&first).unwrap().rgba[0], 1);
     }
 
     #[test]
