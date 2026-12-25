@@ -10,11 +10,15 @@
 //! ignores keys for a moment after it opens, and only "keep unsaved" is on Enter.
 
 use super::*;
-use crate::ui::{Confirmation, ConfirmationChoice};
+use crate::{
+    agent_tools::terminal::TerminalAccess,
+    ui::{Confirmation, ConfirmationChoice},
+};
 
 /// Input pause before the question may interrupt the user.
 const TYPING_PAUSE: Duration = Duration::from_millis(700);
 
+pub(super) const APPROVAL_TITLE: &str = "Agent approval";
 const BUFFER_CHANGED: &str = "the buffer awaiting approval was closed or renamed";
 
 #[derive(Clone, Copy)]
@@ -86,12 +90,35 @@ impl Editor {
                 && self
                     .agent_manager
                     .tool_is_live(&tool.request, &tool.response);
+            if accept {
+                self.agent_command_approved(tool.request.session_id.as_str());
+            }
             let _ = tool.response.send(Ok(json!({"approved": accept})));
         }
     }
 
+    pub(super) fn answer_terminal_request(
+        &mut self,
+        id: uuid::Uuid,
+        access: Option<TerminalAccess>,
+    ) {
+        let held = &mut self.agent_edit_decisions.approval;
+        let Some((_, tool)) = held.take_if(|(current, _)| *current == id) else {
+            return;
+        };
+        let EditorToolCall::RequestTerminal { terminal, .. } = &tool.request.call else {
+            return;
+        };
+        let is_live = self
+            .agent_manager
+            .tool_is_live(&tool.request, &tool.response);
+        let access = access.filter(|_| is_live);
+        let session = tool.request.session_id.as_str();
+        let answer = self.answer_own_terminal(session, terminal, access);
+        let _ = tool.response.send(answer);
+    }
+
     fn service_native_approval(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
-        const TITLE: &str = "Agent approval";
         let Some((id, tool)) = self.agent_edit_decisions.approval.as_ref() else {
             return Ok(());
         };
@@ -99,11 +126,17 @@ impl Editor {
             .agent_manager
             .tool_is_live(&tool.request, &tool.response)
         {
-            self.answer_native_approval(*id, false);
+            let id = *id;
+            if matches!(tool.request.call, EditorToolCall::RequestTerminal { .. }) {
+                // Nobody waits for the answer, so it is not one to remember.
+                self.agent_edit_decisions.approval = None;
+            } else {
+                self.answer_native_approval(id, false);
+            }
             if self
                 .current_dialog
                 .as_ref()
-                .is_some_and(|d| d.shortcut_context() == TITLE)
+                .is_some_and(|d| d.shortcut_context() == APPROVAL_TITLE)
             {
                 self.current_dialog = None;
                 self.render(buffer)?;
@@ -117,21 +150,56 @@ impl Editor {
         {
             return Ok(());
         }
-        let EditorToolCall::ApproveNative { message } = &tool.request.call else {
+        if let EditorToolCall::RequestTerminal { terminal, access } = &tool.request.call {
+            match self.own_terminal_dialog(*id, terminal, *access) {
+                Some(dialog) => self.current_dialog = Some(Box::new(dialog)),
+                // The user closed it before the question came up.
+                None => {
+                    let id = *id;
+                    self.answer_terminal_request(id, None);
+                }
+            }
+            return self.render(buffer);
+        }
+        let EditorToolCall::ApproveNative {
+            message,
+            command,
+            lasting,
+        } = &tool.request.call
+        else {
             return Ok(());
+        };
+        let (question, detail) = message.split_once('\n').unwrap_or((message, ""));
+        let (message, shown) = match command {
+            Some(command) => {
+                let start = question.graphemes(true).count() + 2;
+                let command = format!("$ {command}");
+                let end = start + command.graphemes(true).count();
+                (
+                    format!("{question}\n\n{command}\n\n{detail}"),
+                    Some(start..end),
+                )
+            }
+            None => (message.clone(), None),
         };
         let action = |accept| Action::AgentNativeApproval { id: *id, accept };
         let dialog = Confirmation::new_choices(
             self,
-            TITLE,
+            APPROVAL_TITLE,
             message,
             vec![
                 ConfirmationChoice::new("Decline", Some('n'), action(false)),
-                ConfirmationChoice::new("Allow once", None, action(true)),
+                ConfirmationChoice::new(
+                    if *lasting { "Allow" } else { "Allow once" },
+                    None,
+                    action(true),
+                ),
             ],
             0,
             0,
-        );
+        )
+        .with_emphasis(shown)
+        .must_be_read();
         self.current_dialog = Some(Box::new(dialog));
         self.render(buffer)
     }

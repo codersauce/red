@@ -6,6 +6,7 @@ mod history;
 pub(crate) mod launch;
 mod native;
 mod session;
+mod terminal;
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -31,7 +32,7 @@ use crate::{
             TurnEventKind,
         },
         ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId, TurnId},
-        types::{ModelResult, ModelSelection, Prompt, SessionQuery},
+        types::{AgentProgram, ModelResult, ModelSelection, Prompt, SessionQuery, TerminalCommand},
     },
     agent_conversation::AGENT_TOOL_CONTRACT_VERSION,
     agent_tools::EditorToolHost,
@@ -375,6 +376,14 @@ impl AgentBackend for ClaudeBackend {
             .map_err(|_| unavailable("Claude Code exited before receiving the prompt"))?;
         worker.turn = Some(turn);
         Ok(())
+    }
+    fn run_in_terminal(
+        &mut self,
+        session: &SessionId,
+        _: TerminalCommand,
+    ) -> Result<AgentProgram, AgentError> {
+        self.worker(session)?;
+        Ok(AgentProgram::RunByRed)
     }
     fn stop(&mut self, session: &SessionId, turn: TurnId) -> Result<(), AgentError> {
         let worker = self.worker(session)?;

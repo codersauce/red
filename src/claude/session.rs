@@ -2,6 +2,8 @@
 use super::{
     history,
     launch::{validate_model, Launch, Process, SETUP_TIMEOUT},
+    native::NativeTools,
+    terminal,
 };
 use crate::{
     agent_backend::{
@@ -11,7 +13,8 @@ use crate::{
         },
         ids::{QueryId, SessionId, TurnId},
         types::{
-            Activity, ModelInfo, ModelResult, ModelSelection, Prompt, ToolActivity, ToolStatus,
+            Activity, CommandEvent, ModelInfo, ModelResult, ModelSelection, Prompt, ToolActivity,
+            ToolStatus,
         },
     },
     agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX},
@@ -90,7 +93,9 @@ struct Actor {
     native_names: HashSet<String>,
     turn: Option<Running>,
     calls: JoinSet<ToolReply>,
-    native: super::native::NativeTools,
+    native: NativeTools,
+    /// Commands the user agreed to in this conversation.
+    approved: terminal::Approved,
     model: ModelInfo,
 }
 
@@ -182,6 +187,7 @@ impl Session {
             turn: None,
             calls: JoinSet::new(),
             native: Default::default(),
+            approved: Default::default(),
             authorized: HashSet::new(),
             native_names: HashSet::new(),
         }
@@ -454,6 +460,11 @@ impl Actor {
                             block,
                             f["tool_use_result"]["interrupted"] == true || turn.interrupt.is_some(),
                         ) {
+                            if let Some(event) = NativeTools::command_finished(&tool, block) {
+                                self.session
+                                    .emit(turn.id, TurnEventKind::Command(event))
+                                    .await?;
+                            }
                             self.session
                                 .emit(
                                     turn.id,
@@ -512,6 +523,17 @@ impl Actor {
                                     self.native
                                         .start(id, name, &block["input"], &self.session.cwd)
                                 {
+                                    if name == "Bash" {
+                                        let command = block["input"]["command"].as_str();
+                                        let event = CommandEvent::Started {
+                                            id: id.into(),
+                                            command: command.unwrap_or_default().into(),
+                                            cwd: self.session.cwd.to_string_lossy().into(),
+                                        };
+                                        self.session
+                                            .emit(turn.id, TurnEventKind::Command(event))
+                                            .await?;
+                                    }
                                     self.session
                                         .emit(
                                             turn.id,
@@ -639,6 +661,7 @@ impl Actor {
         let cwd = self.session.cwd.clone();
         let allow_sensitive_paths = self.session.launch.allow_sensitive_paths;
         let arguments = params["arguments"].clone();
+        let approved = self.approved.clone();
         let mut activity = presentation::started(id, name, &arguments, &cwd);
         self.session
             .emit(
@@ -658,7 +681,15 @@ impl Actor {
                 allow_sensitive_paths,
             };
             let labels = tool_error::context(&arguments);
-            let result = timeout(tool_timeout(&name), context.call(&host, &name, arguments))
+            let is_terminal = crate::agent_tools::terminal::is_tool(&name);
+            let call = async {
+                if is_terminal {
+                    terminal::call(context, &host, &approved, &name, arguments).await
+                } else {
+                    context.call(&host, &name, arguments).await
+                }
+            };
+            let result = timeout(tool_timeout(&name), call)
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Editor tool timed out")))
                 .and_then(|value| {
@@ -671,9 +702,14 @@ impl Actor {
                     activity.status = ToolStatus::Completed;
                     activity.detail = format!("{} ms", started.elapsed().as_millis());
                     presentation::edit_outcome(&mut activity, &value);
+                    if is_terminal {
+                        presentation::terminal_outcome(&mut activity, &value);
+                    }
                     Ok(text)
                 });
-            let is_error = result.is_err() || activity.status != ToolStatus::Completed;
+            // A command that failed is a result, unlike an edit that was not made.
+            let is_error =
+                result.is_err() || !is_terminal && activity.status != ToolStatus::Completed;
             let text = match result {
                 Ok(value) => value,
                 Err(error) => {

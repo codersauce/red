@@ -28,7 +28,7 @@ package() {
     install -Dm644 "$srcdir/$notice" "$pkgdir/usr/share/licenses/$pkgname/$notice"
   done
   # Older release archives omit these notices.
-  for notice in neovim.txt tree-sitter-blood-MIT.txt; do
+  for notice in neovim.txt tree-sitter-blood-MIT.txt ghostty-MIT.txt; do
     if [[ -f "$srcdir/$notice" ]]; then
       install -Dm644 "$srcdir/$notice" "$pkgdir/usr/share/licenses/$pkgname/$notice"
     fi

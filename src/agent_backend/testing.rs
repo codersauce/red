@@ -19,8 +19,9 @@ use super::{
     events::{Event, Lost, LostScope, TurnEvent, TurnEventKind},
     ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId, TurnId},
     ledger::Ledger,
-    types::{ModelSelection, Prompt, SessionQuery},
+    types::{AgentProgram, ModelSelection, Prompt, SessionQuery, TerminalCommand},
 };
+use crate::embedded_terminal::{ProcessControl, ProcessOutput, RemoteProcess};
 
 /// A command the editor sent to the backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,14 +81,27 @@ pub(crate) enum Call {
         cwd: PathBuf,
         prompt: String,
     },
+    RunInTerminal {
+        session: SessionId,
+        command: TerminalCommand,
+    },
     DetachForExit,
     Shutdown,
+}
+
+/// The running end of a command the editor started in a terminal.
+#[cfg_attr(not(feature = "terminal"), allow(dead_code))]
+pub(crate) struct ScriptedProcess {
+    pub(crate) process: ProcessOutput,
+    pub(crate) requests: tokio::sync::mpsc::UnboundedReceiver<ProcessControl>,
 }
 
 #[derive(Default)]
 struct Shared {
     calls: Vec<Call>,
     inbox: VecDeque<Event>,
+    processes: Vec<ScriptedProcess>,
+    runs_locally: bool,
     failure: Option<AgentError>,
     stopped: bool,
     without_capabilities: bool,
@@ -238,6 +252,25 @@ impl AgentBackend for ScriptedBackend {
         })
     }
 
+    fn run_in_terminal(
+        &mut self,
+        session: &SessionId,
+        command: TerminalCommand,
+    ) -> Result<AgentProgram, AgentError> {
+        self.record(Call::RunInTerminal {
+            session: session.clone(),
+            command,
+        })?;
+        if lock(&self.shared).runs_locally {
+            return Ok(AgentProgram::RunByRed);
+        }
+        let (remote, process, requests) = RemoteProcess::channel();
+        lock(&self.shared)
+            .processes
+            .push(ScriptedProcess { process, requests });
+        Ok(AgentProgram::RunByProvider(remote))
+    }
+
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
         self.record(Call::Close(session.clone()))
     }
@@ -386,6 +419,18 @@ impl Script {
             turn,
             kind,
         }));
+    }
+
+    /// Leaves running commands to the editor, as Claude Code does.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn run_locally(&self) {
+        lock(&self.shared).runs_locally = true;
+    }
+
+    /// The program the editor started last. The test plays its part.
+    #[cfg(feature = "terminal")]
+    pub(crate) fn take_process(&self) -> Option<ScriptedProcess> {
+        lock(&self.shared).processes.pop()
     }
 
     /// Every command the backend received so far, failed ones included.
@@ -542,6 +587,14 @@ impl AgentBackend for ScriptedLedger {
 
     fn stop(&mut self, session: &SessionId, turn: TurnId) -> Result<(), AgentError> {
         self.with(|ledger| ledger.stop(session, turn))
+    }
+
+    fn run_in_terminal(
+        &mut self,
+        session: &SessionId,
+        command: TerminalCommand,
+    ) -> Result<AgentProgram, AgentError> {
+        self.with(|ledger| ledger.run_in_terminal(session, command))
     }
 
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
@@ -714,7 +767,8 @@ pub(crate) fn assert_turn_discipline(events: &[Event]) {
             }
             TurnEventKind::Delta(_)
             | TurnEventKind::MessageDone(_)
-            | TurnEventKind::Activity(_) => this.content = true,
+            | TurnEventKind::Activity(_)
+            | TurnEventKind::Command(_) => this.content = true,
             TurnEventKind::StopRequested | TurnEventKind::StopFailed { .. } => {}
             TurnEventKind::End(_) => this.ended = true,
         }

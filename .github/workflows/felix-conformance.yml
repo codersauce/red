@@ -68,6 +68,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install Zig for the terminal engine
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
       - name: Ensure tmux is available for terminal comparisons
         run: |
           if ! command -v tmux; then

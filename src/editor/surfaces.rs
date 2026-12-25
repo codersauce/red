@@ -22,6 +22,10 @@ impl SurfaceSource for Editor {
             height: self.vheight(),
         }
     }
+
+    fn full_surface_view(&self) -> SurfaceView<'_> {
+        self.full_view()
+    }
 }
 
 impl Editor {

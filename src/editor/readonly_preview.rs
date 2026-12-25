@@ -165,7 +165,11 @@ impl Editor {
 
     /// A suspended workspace owns the preview, even when the split focus
     /// preference leaves the cursor in the source. Do not let :q exit Red.
-    pub(super) fn focus_preview_for_quit(&mut self) -> bool {
+    pub(super) fn focus_preview_for_quit(&mut self, all: bool) -> bool {
+        if self.current_buffer().terminal {
+            // `:q` hides a terminal, but in the last window it quits Red as usual.
+            return !all && self.window_manager.window_count() > 1;
+        }
         if self.current_buffer().is_read_only() {
             return true;
         }
@@ -209,19 +213,27 @@ impl Editor {
                     continue;
                 }
                 let id = pane.buffer_id;
-                self.forget_jumps_for_buffer(id);
-                self.plugin_registry.queue_rpc_document_closed(id.as_u64());
-                self.buffer_manager.remove_buffer(index);
-                for window in self.window_manager.windows_mut() {
-                    if window.buffer_index > index {
-                        window.buffer_index -= 1;
-                    }
-                }
-                self.layout_cache.borrow_mut().clear();
+                self.drop_hidden_buffer(id);
             }
             self.readonly_previews.remove(i);
         }
         self.readonly_previews.is_empty() && self.workspace_manager.resume()
+    }
+
+    /// Removes a generated buffer that no window shows.
+    pub(super) fn drop_hidden_buffer(&mut self, id: BufferId) {
+        let Some(index) = self.preview_buffer_index(id) else {
+            return;
+        };
+        self.forget_jumps_for_buffer(id);
+        self.plugin_registry.queue_rpc_document_closed(id.as_u64());
+        self.buffer_manager.remove_buffer(index);
+        for window in self.window_manager.windows_mut() {
+            if window.buffer_index > index {
+                window.buffer_index -= 1;
+            }
+        }
+        self.layout_cache.borrow_mut().clear();
     }
 
     pub(super) fn block_readonly_mutation(&mut self, action: &Action) -> bool {
@@ -263,6 +275,8 @@ impl Editor {
         }
         let message = if directory {
             "Directory buffers are read-only"
+        } else if self.current_buffer().terminal {
+            "Terminal output is read-only · i returns to the terminal"
         } else {
             "Preview is read-only"
         };
@@ -319,7 +333,7 @@ impl Editor {
             .map(str::to_string)
     }
 
-    fn preview_buffer_index(&self, buffer_id: BufferId) -> Option<usize> {
+    pub(super) fn preview_buffer_index(&self, buffer_id: BufferId) -> Option<usize> {
         self.buffer_manager
             .iter()
             .position(|buffer| buffer.id() == buffer_id)
@@ -450,6 +464,26 @@ mod tests {
         assert!(!editor.workspace_manager.is_suspended());
         assert!(editor.readonly_previews.is_empty());
         assert_eq!(editor.current_buffer().contents(), "source\n");
+    }
+
+    #[tokio::test]
+    async fn quitting_all_leaves_the_diff_and_red() {
+        for in_preview in [false, true] {
+            let mut editor = editor();
+            open(&mut editor, preview("old\n", 0)).await;
+            if in_preview {
+                let window = editor.readonly_previews[0].window;
+                let index = editor.window_manager.window_index(window).unwrap();
+                editor.set_active_window(index);
+            }
+            let mut screen = RenderBuffer::new(100, 24, &Style::default());
+            let quits = editor
+                .execute(&Action::QuitAll(false), &mut screen, &mut Runtime::new())
+                .await
+                .unwrap();
+            assert!(quits, "from the preview: {in_preview}");
+            assert!(editor.workspace_manager.is_active());
+        }
     }
 
     #[tokio::test]

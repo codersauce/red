@@ -67,6 +67,7 @@ f = { FelixSplitAtFile = false }
 F = { FelixSplitAtFile = true }
 t = "FelixTransposeWindow"
 "Ctrl-t" = "FelixTransposeWindow"
+T = "ToggleTerminal"
 H = { FelixSwapWindow = "Left" }
 J = { FelixSwapWindow = "Down" }
 K = { FelixSwapWindow = "Up" }

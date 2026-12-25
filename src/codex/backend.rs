@@ -44,11 +44,12 @@ use crate::{
             Lost, LostScope, QueryKind, ReplyBody, SessionEvent, TurnEnd, TurnEvent, TurnEventKind,
         },
         ids::{BackendKind, Continuity, ContractStamp, QueryId, SavedSession, SessionId, TurnId},
-        types::{ModelQuery, ModelSelection, Prompt, SessionQuery},
+        types::{AgentProgram, ModelQuery, ModelSelection, Prompt, SessionQuery, TerminalCommand},
     },
     agent_conversation::{AGENT_TOOL_CONTRACT_VERSION, RECAP_FOLLOW_UP, RECAP_PREFIX},
     agent_tools::ToolHost,
     config::AgentConfig,
+    embedded_terminal::{ProcessControl, RemoteProcess},
 };
 
 /// Events the worker may have buffered before the editor reads them.
@@ -343,6 +344,9 @@ impl<H: ToolHost + Clone> CodexBackend<H> {
             CodexEvent::Activity { session_id, update } => {
                 return self.turn_event(session(session_id), TurnEventKind::Activity(update));
             }
+            CodexEvent::Command { session_id, event } => {
+                return self.turn_event(session(session_id), TurnEventKind::Command(event));
+            }
             CodexEvent::Completed {
                 session_id,
                 stop_reason,
@@ -529,6 +533,42 @@ impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
         self.send(CodexCommand::Cancel {
             session_id: session.as_str().to_string(),
         })
+    }
+
+    fn run_in_terminal(
+        &mut self,
+        session: &SessionId,
+        command: TerminalCommand,
+    ) -> Result<AgentProgram, AgentError> {
+        let (remote, process, mut requests) = RemoteProcess::channel();
+        let process_id = format!("red-{}", uuid::Uuid::new_v4());
+        self.send(CodexCommand::RunTerminal {
+            session_id: session.as_str().to_string(),
+            process_id: process_id.clone(),
+            command,
+            process,
+        })?;
+        if let Some(worker) = &self.worker {
+            // A terminal must not keep the worker alive.
+            let commands = worker.bridge.commands.downgrade();
+            tokio::spawn(async move {
+                loop {
+                    let request = requests.recv().await;
+                    let is_last = request.is_none();
+                    let Some(commands) = commands.upgrade() else {
+                        return;
+                    };
+                    let sent = commands.send(CodexCommand::ControlTerminal {
+                        process_id: process_id.clone(),
+                        control: request.unwrap_or(ProcessControl::Stop),
+                    });
+                    if is_last || sent.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Ok(AgentProgram::RunByProvider(remote))
     }
 
     fn close(&mut self, session: &SessionId) -> Result<(), AgentError> {
@@ -732,6 +772,7 @@ pub(super) mod test_support {
             | CodexEvent::Update { session_id, .. }
             | CodexEvent::MessageCompleted { session_id, .. }
             | CodexEvent::Activity { session_id, .. }
+            | CodexEvent::Command { session_id, .. }
             | CodexEvent::Completed { session_id, .. }
             | CodexEvent::Cancelled { session_id }
             | CodexEvent::CancelFailed { session_id, .. } => Some(session_id),
