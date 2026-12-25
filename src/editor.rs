@@ -8069,7 +8069,7 @@ impl Editor {
 
             scrolloff_vtop = scrolloff_vtop.min(max_vtop);
             if (!self.window().wrap && !has_comments)
-                || self.buffer_line_visible_from(scrolloff_vtop, buffer_line)
+                || self.cursor_visible_from(scrolloff_vtop, buffer_line)
             {
                 let focused = self.window_mut();
                 focused.vtop = scrolloff_vtop;
@@ -8084,17 +8084,20 @@ impl Editor {
         old_position != (self.window().cx, self.window().cy, self.window().vtop)
     }
 
-    fn buffer_line_visible_from(&self, vtop: usize, buffer_line: usize) -> bool {
+    /// Whether the cursor's row stays in the window with this first line. Another row of a
+    /// long wrapped line isn't enough.
+    fn cursor_visible_from(&self, vtop: usize, buffer_line: usize) -> bool {
         let Some(mut window) = self.window_manager.active_window().cloned() else {
             return (vtop..vtop + self.vheight()).contains(&buffer_line);
         };
         window.vtop = vtop;
         window.cy = buffer_line.saturating_sub(vtop);
 
+        let display_col = self.current_cursor_display_col();
         self.layout_for_window(&window)
             .rows
             .iter()
-            .any(|segment| segment.line == buffer_line)
+            .any(|segment| segment.line == buffer_line && segment.contains_cursor_col(display_col))
     }
 
     /// What the user sends along with a prompt.

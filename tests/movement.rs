@@ -2401,6 +2401,30 @@ async fn nearby_cursor_reveal_scrolls_only_enough_for_scrolloff() {
 }
 
 #[tokio::test]
+async fn scrolloff_keeps_the_cursor_row_of_a_long_wrapped_line_visible() {
+    let short = "short\n".repeat(12);
+    // From a line that fits with three lines above it to one that is longer than the window.
+    for length in (300..=600).step_by(20) {
+        let config = Config {
+            scrolloff: Some(3),
+            wrap: Some(true),
+            ..Default::default()
+        };
+        let buffer = Buffer::new(None, format!("{short}{}E\n{short}", "x".repeat(length)));
+        let mut harness = EditorHarness::with_config_and_size(buffer, config, 24, 24);
+        harness
+            .execute_action(Action::SetCursor(0, 12))
+            .await
+            .unwrap();
+        harness.execute_action(Action::MoveToLineEnd).await.unwrap();
+
+        assert_eq!(harness.cursor_position().0, length);
+        let cursor_is_visible = (0..22).any(|y| harness.render_row(y).unwrap().contains('E'));
+        assert!(cursor_is_visible, "{length}");
+    }
+}
+
+#[tokio::test]
 async fn distant_cursor_reveal_backfills_the_viewport_at_eof() {
     let content = (0..80)
         .map(|line| format!("line-{line:02}"))
