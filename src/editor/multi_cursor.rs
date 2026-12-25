@@ -9,12 +9,30 @@ use crate::{
 };
 use futures::future::BoxFuture;
 
-use super::{Action, Content, ContentKind, Editor, Mode, RenderBuffer, Runtime};
+use super::{
+    insert_keys::Backwards, Action, Content, ContentKind, Editor, Mode, RenderBuffer, Runtime,
+};
 
 #[derive(Clone, Copy)]
 struct Piece<'a> {
     text: &'a str,
     chars: usize,
+}
+
+/// What each of `cursors` gets from a register. A block has one row for each.
+fn content_pieces(content: &Content, cursors: usize) -> Vec<Piece<'_>> {
+    if content.kind != ContentKind::Blockwise {
+        vec![Piece::new(&content.text); cursors]
+    } else if content.multi_cursor_segments.is_empty() {
+        content.text.lines().take(cursors).map(Piece::new).collect()
+    } else {
+        content
+            .multi_cursor_segments
+            .iter()
+            .take(cursors)
+            .map(|text| Piece::new(text))
+            .collect()
+    }
 }
 
 impl<'a> Piece<'a> {
@@ -106,6 +124,9 @@ pub(super) struct MultiCursorSession {
     selections: SelectionSet,
     extend_selections: Option<Vec<MultiCursorSelection>>,
     occurrence_navigation: bool,
+    /// How many characters each cursor has typed in this insertion, in the order of
+    /// `selections`. A missing entry is zero.
+    typed: Vec<usize>,
 }
 
 impl MultiCursorSession {
@@ -373,6 +394,7 @@ impl Editor {
             phase: MultiCursorPhase::Selecting,
             extend_selections: Some(extend_selections),
             occurrence_navigation: true,
+            typed: Vec::new(),
             selections,
         });
         true
@@ -473,6 +495,7 @@ impl Editor {
                 selections,
                 extend_selections: None,
                 occurrence_navigation: false,
+                typed: Vec::new(),
             });
         }
 
@@ -790,9 +813,11 @@ impl Editor {
         }
         if let Some(session) = self.multi_cursor.as_mut() {
             session.phase = MultiCursorPhase::Inserting;
+            session.typed.clear();
         }
         self.mode = super::Mode::Insert;
         self.insert_entry_cursor = None;
+        self.insertion_stop = None;
         self.generated_indent = None;
         self.move_to_active_multi_cursor(true);
         true
@@ -830,6 +855,38 @@ impl Editor {
         true
     }
 
+    /// Inserts a register at every cursor, as a paste divides it.
+    pub(super) fn insert_register_at_multi_cursors(&mut self, content: &Content) {
+        let targets = self.cursor_selections().selected_ranges();
+        let pieces = content_pieces(content, targets.len());
+        self.apply_multi_cursor_replacements(targets, pieces, Placement::Insert);
+        self.move_to_active_multi_cursor(true);
+    }
+
+    /// Deletes before every cursor. Each one stops once where its own typed text starts.
+    pub(super) fn delete_backwards_at_multi_cursors(&mut self, kind: Backwards) {
+        let typed = self
+            .current_multi_cursor()
+            .map_or(&[][..], |session| &session.typed);
+        let buffer = self.current_buffer();
+        let targets = self
+            .cursor_selections()
+            .ranges()
+            .enumerate()
+            .map(|(index, cursor)| {
+                let end = cursor.start;
+                let typed = typed.get(index).copied().unwrap_or_default();
+                let start = buffer.char_idx_to_position(end.saturating_sub(typed));
+                let target = self
+                    .backwards_target(kind, buffer.char_idx_to_position(end), Some(start))
+                    .map_or(end, |target| buffer.position_to_char_idx(target));
+                CharRange::new(target, end)
+            })
+            .collect();
+        self.replace_multi_cursor_targets(targets, "");
+        self.move_to_active_multi_cursor(true);
+    }
+
     pub(super) fn delete_before_multi_cursors(&mut self) -> bool {
         if !self.multi_cursor_is_inserting() {
             return false;
@@ -838,7 +895,7 @@ impl Editor {
             .cursor_selections()
             .ranges()
             .map(|cursor| CharRange::new(self.before_multi_cursor(cursor.start), cursor.start))
-            .collect::<Vec<_>>();
+            .collect();
         self.replace_multi_cursor_targets(targets, "");
         self.move_to_active_multi_cursor(true);
         true
@@ -850,6 +907,7 @@ impl Editor {
         }
         self.mode = super::Mode::Normal;
         self.insert_entry_cursor = None;
+        self.insertion_stop = None;
         self.commit_transaction(self.cursor_snapshot());
         self.cancel_transaction_if_empty();
         if let Some(session) = self.multi_cursor.as_mut() {
@@ -914,23 +972,7 @@ impl Editor {
         }
 
         let selecting = targets.iter().any(|range| !range.is_empty());
-        let replacements = if content.kind == ContentKind::Charwise {
-            vec![Piece::new(&content.text); targets.len()]
-        } else if content.multi_cursor_segments.is_empty() {
-            content
-                .text
-                .lines()
-                .take(targets.len())
-                .map(Piece::new)
-                .collect()
-        } else {
-            content
-                .multi_cursor_segments
-                .iter()
-                .take(targets.len())
-                .map(|text| Piece::new(text))
-                .collect()
-        };
+        let replacements = content_pieces(&content, targets.len());
         self.begin_transaction("paste at multi-cursors");
         if selecting {
             self.apply_multi_cursor_replacements(targets, replacements, Placement::Select);
@@ -1092,6 +1134,21 @@ impl Editor {
             .map(|(index, range)| (index, range, pieces.next()))
             .collect::<Vec<_>>();
         order.sort_by_key(|(_, range, _)| range.start);
+        // A target that starts before its cursor deletes what that cursor has typed.
+        let mut typed: Vec<usize> = self
+            .current_multi_cursor()
+            .map_or_else(Vec::new, |session| {
+                session
+                    .selections
+                    .ranges()
+                    .zip(&targets)
+                    .enumerate()
+                    .map(|(index, (cursor, target))| {
+                        let typed = session.typed.get(index).copied().unwrap_or_default();
+                        typed.saturating_sub(cursor.start.saturating_sub(target.start))
+                    })
+                    .collect()
+            });
         let mut updated = targets;
         let mut edits = Vec::with_capacity(order.len());
         let mut shift = 0isize;
@@ -1105,6 +1162,9 @@ impl Editor {
                 covered = target.end;
                 edits.push((target.text_range(self.current_buffer()), piece.text));
                 updated[index] = placement.range(start, piece);
+                if let Some(typed) = typed.get_mut(index) {
+                    *typed += piece.chars;
+                }
                 shift += piece.chars as isize - (target.end - target.start) as isize;
             } else {
                 // A short block register leaves the unmatched source intact.
@@ -1131,7 +1191,16 @@ impl Editor {
                 .windows(2)
                 .filter(|p| p[0] != p[1])
                 .count();
-            updated.dedup();
+            let mut cursors: Vec<_> = updated.into_iter().zip(typed).collect();
+            // Cursors that meet go on as one, which has typed what the last one did.
+            cursors.dedup_by(|next, kept| {
+                let meet = next.0 == kept.0;
+                if meet {
+                    kept.1 = next.1;
+                }
+                meet
+            });
+            (updated, typed) = cursors.into_iter().unzip();
         }
         let revision = self.current_buffer().revision();
         let session = self
@@ -1139,6 +1208,7 @@ impl Editor {
             .as_mut()
             .expect("current multi-cursor session");
         session.revision = revision;
+        session.typed = typed;
         session.selections.replace_ranges(updated, active);
         session.extend_selections = None;
         session.occurrence_navigation = false;

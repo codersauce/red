@@ -53,7 +53,18 @@ pub enum EditOrigin {
 ///
 /// `character` is not a UTF-8 byte, user-perceived grapheme, terminal column, or UTF-16
 /// code-unit offset. Callers crossing one of those boundaries must convert explicitly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Default,
+    serde::Serialize,
+    serde::Deserialize,
+)]
 pub struct TextPosition {
     /// Zero-based logical line.
     pub line: usize,

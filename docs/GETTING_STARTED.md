@@ -106,6 +106,10 @@ and intentional differences precisely.
 - `J` and `gJ` join lines with normalized or preserved whitespace.
 - `~`, `gu{motion}`, `gU{motion}`, and `g~{motion}` change case.
 - `u` undoes; `Ctrl-r` or `U` redoes.
+- In Insert mode, `Ctrl-w` deletes the word before the cursor and `Ctrl-u` the
+  text before it on the line. Both stop once where you started typing, and `u`
+  brings back what they delete. `Ctrl-r` and the name of a register, such as `"`
+  or `a`, insert that register unchanged. `Ctrl-c` leaves Insert mode like `Esc`.
 - `p` and `P` paste after or before the cursor.
 - `>>` and `<<` indent or unindent the current line.
 

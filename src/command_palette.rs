@@ -1830,6 +1830,9 @@ fn action_label(action: &Action) -> String {
         Action::DumpDiagnostics => "Dump diagnostics".to_string(),
         Action::DumpCapabilities => "Dump LSP capabilities".to_string(),
         Action::DumpHistory => "Dump history".to_string(),
+        Action::DeletePreviousWord => "Delete previous word".to_string(),
+        Action::DeleteToLineStart => "Delete to line start".to_string(),
+        Action::InsertRegister => "Insert register".to_string(),
         _ => humanize_identifier(&action_variant_name(action)),
     }
 }

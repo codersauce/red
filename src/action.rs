@@ -461,6 +461,14 @@ pub enum Action {
     SetRelativeLineNumbers(bool),
 
     DeletePreviousChar,
+    /// In Insert mode, deletes the word before the cursor (`Ctrl-w`).
+    DeletePreviousWord,
+    /// In Insert mode, deletes the text before the cursor on this line (`Ctrl-u`).
+    DeleteToLineStart,
+    /// In Insert mode, waits for the name of the register to insert (`Ctrl-r`).
+    InsertRegister,
+    /// In Insert mode, inserts a register at the cursor.
+    InsertFromRegister(char),
     DeleteCharAtCursorPos,
     DeleteCurrentLine,
     DeleteCurrentLines(u16),

@@ -273,7 +273,7 @@ impl Editor {
                 self.move_to_insert_text_position(pos);
                 self.finish_cursor_motion(buffer, false)?;
             }
-            self.insert_entry_cursor = Some(self.cursor_snapshot());
+            self.insertion_cursor_moved();
             return Ok(HostOutcome::Applied {
                 edits: vec![],
                 changed: false,
@@ -295,6 +295,10 @@ impl Editor {
         let typed = matches!(transaction, Transaction::Continue | Transaction::End);
         if typed || !visual && matches!(semantic, Some(vimlet::Action::ReplaceChar('\n'))) {
             self.adopt_line_endings(&mut edits, &mut cursor);
+        }
+        let inserting = self.is_insert().then(|| self.cursor_text_position());
+        if inserting.is_some() {
+            self.insertion_edit_starts();
         }
         if let Some(action) = native.filter(|_| {
             self.is_insert() && matches!(transaction, Transaction::Continue | Transaction::Begin)
@@ -322,6 +326,9 @@ impl Editor {
                 if !matches {
                     edits = actual_file_edit(&before, &after).into_iter().collect();
                 }
+            }
+            if let Some(from) = inserting {
+                self.insertion_edited(from);
             }
         } else {
             if matches!(transaction, Transaction::Begin | Transaction::Atomic) {
@@ -370,6 +377,9 @@ impl Editor {
             if let Some(pos) = pos {
                 if matches!(transaction, Transaction::Continue | Transaction::Begin) {
                     self.move_to_insert_text_position(pos);
+                    if let Some(from) = inserting {
+                        self.insertion_edited(from);
+                    }
                 } else {
                     self.move_to_text_position(pos);
                     self.window_mut().cx =
@@ -440,7 +450,10 @@ fn follow_line_endings(cursor: usize, start: usize, old: &str, new: &str) -> usi
 }
 
 // Native indentation and snippet hooks can replace a larger range than the requested key.
-fn actual_file_edit(before: &ropey::Rope, after: &ropey::Rope) -> Option<AppliedEdit> {
+pub(in crate::editor) fn actual_file_edit(
+    before: &ropey::Rope,
+    after: &ropey::Rope,
+) -> Option<AppliedEdit> {
     let prefix = before
         .chars()
         .zip(after.chars())

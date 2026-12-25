@@ -454,6 +454,11 @@ Tab = "InsertTab"
 "Alt-\\" = "RequestInlineCompletion"
 "Ctrl-k" = "SignatureHelp"
 "Ctrl-e" = [ { EnterMode = "Normal" }, { PluginCommand = "NeoTree" } ]
+"Ctrl-w" = "DeletePreviousWord"
+"Ctrl-u" = "DeleteToLineStart"
+# The next key names the register, such as " or a.
+"Ctrl-r" = "InsertRegister"
+"Ctrl-c" = { EnterMode = "Normal" }
 Esc = { EnterMode = "Normal" }
 
 [keys.normal]

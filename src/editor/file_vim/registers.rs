@@ -11,6 +11,7 @@ use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKin
 use vimlet::{Input, Key, Register, Registers, Shape};
 
 const BLACK_HOLE: char = '_';
+const REGISTER_NAMES: &str = "register must be a letter, a digit or one of \" - + * _";
 
 /// A `"` prefix, from the quote until the command that uses it ends.
 pub(super) struct SelectedRegister {
@@ -215,9 +216,7 @@ impl Editor {
                 }
                 _ => {
                     self.cancel_register_prefix();
-                    self.set_legacy_message(Some(
-                        "register must be a letter, a digit or one of \" - + * _".into(),
-                    ));
+                    self.set_legacy_message(Some(REGISTER_NAMES.into()));
                     return Some(KeyAction::None);
                 }
             };
@@ -363,6 +362,25 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// The register that `Ctrl-r` inserts, or a message that says why there is none.
+    pub(in crate::editor) async fn register_to_insert(
+        &mut self,
+        name: char,
+    ) -> Result<Register, String> {
+        if is_missing_register(name) {
+            return Err(format!("register {name} is not supported"));
+        }
+        if !is_register(name) {
+            return Err(REGISTER_NAMES.into());
+        }
+        if name == DEFAULT_REGISTER {
+            self.refresh_default_register_from_system_clipboard().await;
+        }
+        self.read_register(name)
+            .await?
+            .ok_or_else(|| format!("nothing in register {name}"))
     }
 
     async fn read_register(&mut self, name: char) -> Result<Option<Register>, String> {

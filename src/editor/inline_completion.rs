@@ -244,7 +244,7 @@ impl Editor {
             && self.inline_snapshot().as_ref() == Some(snapshot)
     }
 
-    fn inline_editor_focused(&self) -> bool {
+    pub(super) fn inline_editor_focused(&self) -> bool {
         self.is_insert()
             && !self.workspace_manager.is_active()
             && !self.panel_manager.has_focused_panel()
@@ -1233,7 +1233,16 @@ mod tests {
 
     #[tokio::test]
     async fn coordinated_preview_extends_selected_item_and_accepts_in_two_steps() {
-        for accept in [KeyCode::Tab, KeyCode::Enter] {
+        let tab = (KeyCode::Tab, KeyModifiers::NONE);
+        // Ctrl-i and Ctrl-m stand for Tab and Enter.
+        let ctrl_i = (KeyCode::Char('i'), KeyModifiers::CONTROL);
+        let ctrl_m = (KeyCode::Char('m'), KeyModifiers::CONTROL);
+        for (accept, accept_rest) in [
+            (tab, tab),
+            ((KeyCode::Enter, KeyModifiers::NONE), tab),
+            (ctrl_i, ctrl_i),
+            (ctrl_m, ctrl_i),
+        ] {
             let (mut editor, requests, mut controls, events) =
                 coordinated_editor("foo()", 3, vec![ordinary("foobar")]).await;
             let request = requests.borrow().clone().unwrap();
@@ -1260,7 +1269,7 @@ mod tests {
             assert_eq!(editor.current_buffer().contents(), "foo()");
             assert!(matches!(controls.try_recv(), Ok(Control::Shown(_))));
 
-            execute_key(&mut editor, accept, KeyModifiers::NONE).await;
+            execute_key(&mut editor, accept.0, accept.1).await;
             assert_eq!(editor.current_buffer().contents(), "foobar()");
             assert!(editor.current_dialog.is_none());
             assert_eq!(
@@ -1270,7 +1279,7 @@ mod tests {
             assert!(controls.try_recv().is_err());
             editor.service_inline_completion();
             assert!(controls.try_recv().is_err());
-            execute_key(&mut editor, KeyCode::Tab, KeyModifiers::NONE).await;
+            execute_key(&mut editor, accept_rest.0, accept_rest.1).await;
             assert_eq!(editor.current_buffer().contents(), "foobar_extra()");
             assert!(
                 matches!(controls.try_recv(), Ok(Control::Accepted(accepted)) if accepted == ai)
