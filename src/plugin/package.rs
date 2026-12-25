@@ -1480,7 +1480,7 @@ impl PluginPackageManager {
         results
     }
 
-    /// Removes an installation. Namespaced plugin data survives unless `purge` is true.
+    /// Removes an installation. Namespaced plugin data and RPC storage survive unless `purge` is true.
     pub fn remove(&self, id: &PluginId, purge: bool) -> Result<()> {
         self.mutate(|tx| {
             let install = self.packages_dir().join(id.as_str());
@@ -1493,6 +1493,10 @@ impl PluginPackageManager {
             tx.retire_directory(&install)?;
             if purge {
                 tx.retire_directory(&self.data_dir(id))?;
+                crate::preferences::PreferencesStore::purge_plugin_storage_at(
+                    &self.config_dir.join("preferences.json"),
+                    id.as_str(),
+                )?;
             }
             Ok(())
         })
@@ -3671,6 +3675,71 @@ root_markers = ["Acmefile", ".git"]
         fs::write(&data, "{}").unwrap();
         manager.remove(&plugin.id, false).unwrap();
         assert!(data.exists());
+    }
+
+    #[tokio::test]
+    async fn purge_removes_plugin_data_and_rpc_storage_without_affecting_other_plugins() {
+        let config = tempfile::tempdir().unwrap();
+        let alpha_pkg = tempfile::tempdir().unwrap();
+        let beta_pkg = tempfile::tempdir().unwrap();
+        write_package(alpha_pkg.path(), "alpha-status", "1.0.0");
+        write_package(beta_pkg.path(), "other-plugin", "1.0.0");
+        let manager = PluginPackageManager::new(config.path());
+        let alpha = manager.install_path(alpha_pkg.path()).await.unwrap();
+        let _beta = manager.install_path(beta_pkg.path()).await.unwrap();
+
+        let alpha_data = config.path().join("plugin-data/alpha-status/session.json");
+        let other_data = config.path().join("plugin-data/other-plugin/session.json");
+        fs::create_dir_all(alpha_data.parent().unwrap()).unwrap();
+        fs::create_dir_all(other_data.parent().unwrap()).unwrap();
+        fs::write(&alpha_data, "{\"count\":31}").unwrap();
+        fs::write(&other_data, "{\"count\":72}").unwrap();
+
+        let prefs_path = config.path().join("preferences.json");
+        let mut prefs = crate::preferences::PreferencesStore::load(&prefs_path);
+        prefs
+            .set_plugin_storage("alpha-status", "count", serde_json::json!(31))
+            .unwrap();
+        prefs
+            .set_plugin_storage("alpha-status", "workspace:count", serde_json::json!(31))
+            .unwrap();
+        prefs
+            .set_plugin_storage("alpha-status-extra", "count", serde_json::json!(99))
+            .unwrap();
+        prefs
+            .set_plugin_storage("other-plugin", "count", serde_json::json!(72))
+            .unwrap();
+
+        manager.remove(&alpha.id, false).unwrap();
+        assert!(alpha_data.exists());
+        let after_remove = crate::preferences::PreferencesStore::load(&prefs_path);
+        assert_eq!(
+            after_remove.plugin_storage("alpha-status", "count"),
+            Some(&serde_json::json!(31))
+        );
+        assert_eq!(
+            after_remove.plugin_storage("other-plugin", "count"),
+            Some(&serde_json::json!(72))
+        );
+
+        let alpha = manager.install_path(alpha_pkg.path()).await.unwrap();
+        manager.remove(&alpha.id, true).unwrap();
+        assert!(!alpha_data.exists());
+        assert!(other_data.exists());
+        let after_purge = crate::preferences::PreferencesStore::load(&prefs_path);
+        assert_eq!(after_purge.plugin_storage("alpha-status", "count"), None);
+        assert_eq!(
+            after_purge.plugin_storage("alpha-status", "workspace:count"),
+            None
+        );
+        assert_eq!(
+            after_purge.plugin_storage("alpha-status-extra", "count"),
+            Some(&serde_json::json!(99))
+        );
+        assert_eq!(
+            after_purge.plugin_storage("other-plugin", "count"),
+            Some(&serde_json::json!(72))
+        );
     }
 
     #[tokio::test]
