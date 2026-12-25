@@ -119,7 +119,7 @@ async fn a_model_that_is_gone_is_not_started_again_and_again() {
     h.speaker.heard.send(Heard::Lost(gone)).unwrap();
     h.settle().await;
     h.settle().await;
-    assert!(h.editor.guide.voice.is_none());
+    assert!(h.editor.guide.session.voice.is_none());
     assert!(h.shows("Codex was not found"), "{:#?}", h.rows());
 }
 

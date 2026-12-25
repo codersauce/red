@@ -16,10 +16,22 @@ use crate::{
 
 /// A place that the assistant points at.
 pub(super) struct Pointer {
-    pub(super) target: Target,
-    pub(super) label: String,
+    target: Target,
+    label: String,
     /// When the light sets out for it.
     pub(super) since: Instant,
+}
+
+impl Pointer {
+    pub(super) fn new(target: Target, label: String, last: Option<&Self>) -> Self {
+        let now = Instant::now();
+        let after_last = last.map(|last| last.since + FLY / 2);
+        Self {
+            target,
+            label,
+            since: after_last.map_or(now, |then| then.max(now)),
+        }
+    }
 }
 
 impl Editor {
@@ -102,7 +114,7 @@ impl Editor {
             ));
         }
         self.guide.layer.exchange.can_undo = self.guide_can_undo();
-        self.guide.layer.has_keyboard = self.guide.away.is_none();
+        self.guide.layer.has_keyboard = self.guide.keys.away.is_none();
         let light = &self.guide.motion.light;
         let before = (light.is_waking(now) || light.is_leaving(now)).then(|| buffer.clone());
         self.guide.layer.yields_to = match self.guide.consent.asking {

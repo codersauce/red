@@ -16,32 +16,23 @@ mod requests;
 mod sight;
 mod undo;
 
-use std::{
-    collections::VecDeque,
-    time::{Duration, Instant},
-};
-
 use consent::Consent;
 use drawing::Pointer;
-use keys::{Away, HeldKey, KEY_OR_WORD};
+use keys::Keys;
 use late::{Late, Search};
 use motion::Motion;
 use places::Places;
-use requests::Request;
+use requests::{Request, Session};
 use undo::Undo;
 
 use crate::{
     editor::{render_buffer::RenderBuffer, Editor},
-    guide::{sight::Catalog, voice::Voice},
+    guide::sight::Catalog,
     log,
     plugin::Runtime,
     ui::guide::{Fact, GuideKey, GuideLayer, Phase},
 };
 
-/// Streamed text can arrive faster than it is worth painting.
-const FRAME: Duration = Duration::from_millis(30);
-/// An unused session ends after this time with the layer closed.
-const KEEP_WARM: Duration = Duration::from_secs(600);
 const CLOSE: &str = "window.close";
 const CLOSE_OTHERS: &str = "window.only";
 
@@ -49,33 +40,19 @@ const CLOSE_OTHERS: &str = "window.only";
 pub(super) struct GuideState {
     layer: GuideLayer,
     open: bool,
-    away: Option<Away>,
-    wishes: VecDeque<GuideKey>,
-    held_key: Option<HeldKey>,
-    /// When the user last typed in the layer.
-    typed_at: Option<Instant>,
-    voice: Option<Voice>,
-    model: String,
-    session_turns: u32,
+    keys: Keys,
+    session: Session,
     catalog: Catalog,
     request: Request,
     consent: Consent,
     search: Option<Search>,
-    /// The model could not be reached. The next question or opening tries again.
-    lost: bool,
     places: Places,
     late: Option<Late>,
-    /// Until when a menu that a command asked for may still appear.
-    opening: Option<Instant>,
     quit: bool,
     arrows: Vec<Pointer>,
     motion: Motion,
     undo: Undo,
-    last_effect: Option<String>,
-    conversation: VecDeque<(String, String)>,
     dirty: bool,
-    drawn: Option<Instant>,
-    closed_at: Option<Instant>,
 }
 
 impl Editor {
@@ -86,7 +63,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         if !self.guide.open
-            && self.guide.voice.is_none()
+            && self.guide.session.voice.is_none()
             && !self.guide.dirty
             && !self.guide_is_moving()
         {
@@ -113,35 +90,9 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        let needs_voice = self.guide.voice.is_none() && !self.guide.lost;
-        if self.guide.open && needs_voice && !self.config.disable_ai {
-            // Started before the first question, so it is ready when that is typed.
-            self.start_guide_voice(runtime);
-        }
-        if self
-            .guide
-            .closed_at
-            .is_some_and(|closed| closed.elapsed() > KEEP_WARM)
-        {
-            self.guide.voice = None;
-            self.guide.closed_at = None;
-        }
-        if let Some(Away::Menu(mode)) = self.guide.away {
-            if !self.menu_is_open() {
-                // A menu entry may have started something that needs the keyboard.
-                let free = self.mode == mode && !self.has_term();
-                self.guide.away = (!free).then_some(Away::Editor);
-                self.guide.dirty = true;
-            }
-        }
-        self.watch_guide_menu();
-        if let Some(key) = self.guide.held_key.take_if(|key| key.due) {
-            self.guide.wishes.push_back(key.wish);
-        }
-        if let Some(key) = &mut self.guide.held_key {
-            key.due = key.pressed.elapsed() >= KEY_OR_WORD;
-        }
-        while let Some(wish) = self.guide.wishes.pop_front() {
+        self.keep_guide_voice(runtime);
+        self.watch_guide_keys();
+        while let Some(wish) = self.guide.keys.wishes.pop_front() {
             self.guide.dirty = true;
             match wish {
                 GuideKey::Submit(question) => self.ask_guide(question, runtime),
@@ -154,13 +105,7 @@ impl Editor {
         self.hear_guide(buffer, runtime).await?;
         self.continue_guide(buffer, runtime).await?;
         self.ask_for_guide(buffer)?;
-
-        if self.guide_frame_is_due() {
-            self.guide.dirty = false;
-            self.guide.drawn = Some(Instant::now());
-            self.render(buffer)?;
-        }
-        Ok(())
+        self.paint_guide_when_due(buffer)
     }
 }
 

@@ -3,7 +3,10 @@
 //! The answer arrives as steps. They wait in one queue, because each can depend on what
 //! the one before it did.
 
-use std::{collections::VecDeque, time::Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use super::{drawing::Pointer, keys::Away, places::Places, CLOSE, CLOSE_OTHERS};
 use crate::{
@@ -21,18 +24,43 @@ use crate::{
     },
     log,
     plugin::Runtime,
-    ui::{
-        guide::{Exchange, Fact, Phase},
-        guide_light::FLY,
-    },
+    ui::guide::{Exchange, Fact, Phase},
 };
 
 /// Longer sessions get slower. A fresh one starts between two requests.
 const TURNS_PER_SESSION: u32 = 12;
+/// An unused session ends after this time with the layer closed.
+const KEEP_WARM: Duration = Duration::from_secs(600);
 const REMEMBERED_EXCHANGES: usize = 6;
 /// A model that repeats itself must not fill the screen or start a shell each time.
 const MOST_STEPS: usize = 20;
 const MOST_TERMINALS: usize = 3;
+
+/// The model behind the layer, and what was said so far.
+#[derive(Default)]
+pub(super) struct Session {
+    pub(super) voice: Option<Voice>,
+    /// How many questions this voice was asked.
+    turns: u32,
+    /// The model could not be reached. The next question or opening tries again.
+    lost: bool,
+    closed_at: Option<Instant>,
+    /// Questions and answers, also those that an earlier voice heard.
+    conversation: VecDeque<(String, String)>,
+    /// What red did since the model last heard of it.
+    last_effect: Option<String>,
+}
+
+impl Session {
+    pub(super) fn layer_opened(&mut self) {
+        self.lost = false;
+        self.closed_at = None;
+    }
+
+    pub(super) fn layer_closed(&mut self) {
+        self.closed_at = Some(Instant::now());
+    }
+}
 
 /// The request that is being answered, or the last one.
 #[derive(Default)]
@@ -79,7 +107,7 @@ impl Editor {
         self.guide.search = None;
         self.guide.late = None;
         if self.guide.request.running.take().is_some() {
-            if let Some(voice) = &self.guide.voice {
+            if let Some(voice) = &self.guide.session.voice {
                 voice.say(Say::Stop);
             }
             self.guide.layer.exchange.phase = Phase::Stopped;
@@ -87,11 +115,26 @@ impl Editor {
         }
     }
 
-    pub(super) fn start_guide_voice(&mut self, runtime: &Runtime) {
-        self.guide.lost = false;
+    /// Has a voice ready before the first question is typed, and lets it go when the
+    /// layer was closed for long.
+    pub(super) fn keep_guide_voice(&mut self, runtime: &Runtime) {
+        let session = &mut self.guide.session;
+        let needs_voice = session.voice.is_none() && !session.lost;
+        if self.guide.open && needs_voice && !self.config.disable_ai {
+            self.start_guide_voice(runtime);
+        }
+        let session = &mut self.guide.session;
+        if session.closed_at.is_some_and(|at| at.elapsed() > KEEP_WARM) {
+            session.voice = None;
+            session.closed_at = None;
+        }
+    }
+
+    fn start_guide_voice(&mut self, runtime: &Runtime) {
+        self.guide.session.lost = false;
         self.refresh_guide_catalog(runtime);
-        self.guide.session_turns = 0;
-        self.guide.voice = Some(Voice::start(
+        self.guide.session.turns = 0;
+        self.guide.session.voice = Some(Voice::start(
             Choice::new(&self.config.agent),
             sight::briefing(&self.guide.catalog),
         ));
@@ -118,10 +161,10 @@ impl Editor {
                 Phase::Failed("AI is turned off in the settings (disable_ai).".into());
             return;
         }
-        let mut last = self.guide.last_effect.take();
-        if self.guide.session_turns == 0 {
+        let mut last = self.guide.session.last_effect.take();
+        if self.guide.session.turns == 0 {
             // A new session knows nothing of what was said before.
-            if let Some((asked, answered)) = self.guide.conversation.back() {
+            if let Some((asked, answered)) = self.guide.session.conversation.back() {
                 let effect = last.unwrap_or_default();
                 last = Some(format!(
                     "Before this, the user said {asked:?} and you answered {answered:?}. {effect}"
@@ -137,16 +180,17 @@ impl Editor {
         let turn = self.guide.request.turn;
         if !self
             .guide
+            .session
             .voice
             .as_ref()
             .is_some_and(|voice| voice.say(ask(turn)))
         {
             self.start_guide_voice(runtime);
-            if let Some(voice) = &self.guide.voice {
+            if let Some(voice) = &self.guide.session.voice {
                 voice.say(ask(turn));
             }
         }
-        self.guide.session_turns += 1;
+        self.guide.session.turns += 1;
         self.guide.request.running = Some(Running {
             script: Script::default(),
             ended: false,
@@ -160,7 +204,7 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         let fact = self.undo_guide(buffer, runtime).await?;
-        self.guide.last_effect = Some(self.without_secret_names(&fact.for_model()));
+        self.guide.session.last_effect = Some(self.without_secret_names(&fact.for_model()));
         let exchange = &mut self.guide.layer.exchange;
         exchange.answer.clear();
         exchange.offers.clear();
@@ -189,7 +233,7 @@ impl Editor {
         exchange.answer.clear();
         exchange.facts.clear();
         self.do_for_guide(command, buffer, runtime).await?;
-        self.guide.last_effect = self.guide_effects();
+        self.note_effects();
         Ok(())
     }
 
@@ -198,11 +242,10 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
-        while let Some(heard) = self.guide.voice.as_mut().and_then(Voice::poll) {
+        while let Some(heard) = self.guide.session.voice.as_mut().and_then(Voice::poll) {
             match heard {
                 Heard::Ready(model) => {
                     log!("guide: ready with {model}");
-                    self.guide.model = model;
                 }
                 Heard::Text { turn, text } if turn == self.guide.request.turn => {
                     let Some(running) = &mut self.guide.request.running else {
@@ -218,15 +261,15 @@ impl Editor {
                     let steps = running.script.finish();
                     running.ended = true;
                     self.follow_guide(steps, buffer, runtime).await?;
-                    if self.guide.session_turns >= TURNS_PER_SESSION {
+                    if self.guide.session.turns >= TURNS_PER_SESSION {
                         self.start_guide_voice(runtime);
                     }
                 }
                 Heard::Text { .. } | Heard::Done { .. } => {}
                 Heard::Lost(message) => {
                     log!("guide: session lost: {message}");
-                    self.guide.voice = None;
-                    self.guide.lost = true;
+                    self.guide.session.voice = None;
+                    self.guide.session.lost = true;
                     self.guide.dirty = true;
                     let answering = self.guide.request.running.take().is_some();
                     if answering {
@@ -286,7 +329,7 @@ impl Editor {
                 break Some("looking through the project…");
             }
             let left = !self.guide.request.queue.is_empty() || self.guide.consent.has_steps();
-            if left && self.guide.away == Some(Away::Editor) {
+            if left && self.guide.keys.away == Some(Away::Editor) {
                 // The user's next key must not go to another mode, line or window.
                 break Some("I'll go on when you are back.");
             }
@@ -304,7 +347,7 @@ impl Editor {
                     self.do_for_guide(command, buffer, runtime).await?;
                     if self.guide.request.running.is_none() {
                         // The rest of an offer that had to wait.
-                        self.guide.last_effect = self.guide_effects();
+                        self.note_effects();
                     }
                 }
                 Step::Undo => {
@@ -313,13 +356,9 @@ impl Editor {
                     self.note_guide_fact(fact);
                 }
                 Step::Point { target, label } => {
-                    let now = Instant::now();
-                    let after_last = self.guide.arrows.last().map(|last| last.since + FLY / 2);
-                    self.guide.arrows.push(Pointer {
-                        target,
-                        label,
-                        since: after_last.map_or(now, |then| then.max(now)),
-                    });
+                    self.guide
+                        .arrows
+                        .push(Pointer::new(target, label, self.guide.arrows.last()));
                 }
                 Step::Offer { command, .. } if self.guide.request.offers.contains(&command) => {}
                 Step::Offer { command, label } => self.offer_step(command, label),
@@ -445,7 +484,8 @@ impl Editor {
         self.guide.layer.exchange.offers.push(label);
     }
 
-    pub(super) fn guide_effects(&self) -> Option<String> {
+    /// What the model hears of this request when the next one comes.
+    pub(super) fn note_effects(&mut self) {
         let effects: Vec<_> = self
             .guide
             .layer
@@ -454,7 +494,8 @@ impl Editor {
             .iter()
             .map(Fact::for_model)
             .collect();
-        (!effects.is_empty()).then(|| self.without_secret_names(&effects.join("; ")))
+        self.guide.session.last_effect =
+            (!effects.is_empty()).then(|| self.without_secret_names(&effects.join("; ")));
     }
 
     pub(super) fn note_guide_fact(&mut self, fact: Fact) {
@@ -485,16 +526,16 @@ impl Editor {
             };
         }
         self.guide
+            .session
             .conversation
             .push_back((exchange.asked.clone(), exchange.shown_answer().to_string()));
-        if self.guide.conversation.len() > REMEMBERED_EXCHANGES {
-            self.guide.conversation.pop_front();
+        if self.guide.session.conversation.len() > REMEMBERED_EXCHANGES {
+            self.guide.session.conversation.pop_front();
         }
-        self.guide.last_effect = if self.guide.consent.is_wanted() {
-            Some("Red is asking the user for permission".into())
-        } else {
-            self.guide_effects()
-        };
+        self.note_effects();
+        if self.guide.consent.is_wanted() {
+            self.guide.session.last_effect = Some("Red is asking the user for permission".into());
+        }
     }
 
     /// Opens the agent window with this conversation as a draft. Sending it is up to
@@ -520,7 +561,7 @@ impl Editor {
         let mut prompt = format!("I started this in the editor's {NAME} layer:\n\n");
         let exchange = &self.guide.layer.exchange;
         let current = (exchange.asked.clone(), exchange.shown_answer().to_string());
-        let mut earlier: Vec<_> = self.guide.conversation.iter().collect();
+        let mut earlier: Vec<_> = self.guide.session.conversation.iter().collect();
         if earlier.last() == Some(&&current) {
             earlier.pop();
         }

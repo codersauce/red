@@ -73,7 +73,7 @@ impl Harness {
         editor.test_disable_terminal_output();
         let runtime = Runtime::new();
         let (voice, speaker) = Voice::pair();
-        editor.guide.voice = Some(voice);
+        editor.guide.session.voice = Some(voice);
         editor.refresh_guide_catalog(&runtime);
         Self {
             editor,

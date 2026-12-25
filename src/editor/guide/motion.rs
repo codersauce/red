@@ -10,7 +10,7 @@ use std::{
 
 use ropey::Rope;
 
-use super::{undo::latest_change, FRAME};
+use super::undo::latest_change;
 use crate::{
     buffer::BufferId,
     editor::{render_buffer::RenderBuffer, Editor, FocusTarget},
@@ -24,6 +24,8 @@ use crate::{
     window::WindowId,
 };
 
+/// Streamed text can arrive faster than it is worth painting.
+const FRAME: Duration = Duration::from_millis(30);
 /// Two things that change together light up one after the other.
 const APART: Duration = Duration::from_millis(130);
 /// How long the flash on a target takes to settle.
@@ -40,6 +42,7 @@ pub(super) struct Motion {
     pub light: Light,
     touches: Vec<Touch>,
     moving: bool,
+    drawn: Option<Instant>,
     surprised: bool,
     #[cfg(all(test, unix, feature = "terminal"))]
     lit: Vec<(Place, Tone)>,
@@ -319,8 +322,17 @@ impl Editor {
                     .any(|arrow| now.saturating_duration_since(arrow.since) <= FLY + SETTLE))
     }
 
+    pub(super) fn paint_guide_when_due(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        if self.guide_frame_is_due() {
+            self.guide.dirty = false;
+            self.guide.motion.drawn = Some(Instant::now());
+            self.render(buffer)?;
+        }
+        Ok(())
+    }
+
     /// Whether to paint now. Nothing is painted while nothing moves.
-    pub(super) fn guide_frame_is_due(&mut self) -> bool {
+    fn guide_frame_is_due(&mut self) -> bool {
         let now = Instant::now();
         let moving = self.guide_moves(now);
         // One more frame at the end, without any light left.
@@ -337,6 +349,7 @@ impl Editor {
             return false;
         };
         self.guide
+            .motion
             .drawn
             .is_none_or(|drawn| now.saturating_duration_since(drawn) >= wait)
     }
@@ -346,7 +359,7 @@ impl Editor {
     }
 
     fn guide_mood(&self) -> Mood {
-        if self.guide.consent.asking.is_some() || self.guide.away.is_some() {
+        if self.guide.consent.asking.is_some() || self.guide.keys.away.is_some() {
             Mood::Quiet
         } else if self.guide.layer.exchange.phase == Phase::Waiting {
             Mood::Thinking

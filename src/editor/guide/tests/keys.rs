@@ -182,7 +182,7 @@ async fn a_slow_editor_does_not_take_a_word_for_undo() {
     h.answer(">do window.split_vertical\nDone.").await;
     let split = h.geometry();
     h.chars("u").await;
-    h.editor.guide.held_key.as_mut().unwrap().pressed -= Duration::from_secs(5);
+    h.editor.guide.keys.held.as_mut().unwrap().pressed -= Duration::from_secs(5);
     h.settle().await;
     // The next letter was there all along.
     h.chars("se tabs").await;

@@ -9,10 +9,7 @@ use super::{commands::acts_on_text, keys::Away, requests::not_done, CLOSE, CLOSE
 use crate::{
     buffer::BufferId,
     command_palette::{CommandPaletteEntry, Effect},
-    editor::{
-        agent_edit_decision::TYPING_PAUSE, render_buffer::RenderBuffer, Action, Editor, KeyAction,
-        Mode,
-    },
+    editor::{render_buffer::RenderBuffer, Action, Editor, KeyAction, Mode},
     guide::{
         reach::{self, Command, Takes, FOCUS},
         NAME,
@@ -180,7 +177,7 @@ impl Editor {
     pub(super) fn ask_for_guide(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         let covered = self.current_dialog.is_some()
             || self.keyboard_shortcuts.is_some()
-            || matches!(self.guide.away, Some(Away::Menu(_)));
+            || matches!(self.guide.keys.away, Some(Away::Menu(_)));
         if self.guide.consent.asking.is_some() {
             if !covered {
                 // Closed without an answer, for example with the guide's own key.
@@ -188,18 +185,10 @@ impl Editor {
             }
             return Ok(());
         }
-        // Under the user's typing, the next letter could be taken for an answer.
-        let typing = self.guide.away == Some(Away::Editor)
-            || self.guide.layer.has_text()
-            || self.guide.held_key.is_some()
-            || self
-                .guide
-                .typed_at
-                .is_some_and(|at| at.elapsed() < TYPING_PAUSE);
         if self.guide.consent.held.is_empty()
             || self.guide.request.is_running()
             || covered
-            || typing
+            || self.is_being_typed()
         {
             return Ok(());
         }
@@ -246,7 +235,7 @@ impl Editor {
         }
         self.current_dialog = Some(Box::new(dialog));
         self.guide.consent.asking = Some(question);
-        self.guide.away = Some(Away::Menu(self.mode));
+        self.guide.keys.away = Some(Away::Menu(self.mode));
         self.render(buffer)
     }
 
@@ -385,7 +374,7 @@ impl Editor {
         self.guide.consent.asking = None;
         let held = std::mem::take(&mut self.guide.consent.held);
         self.note_skipped(held);
-        self.guide.last_effect = self.guide_effects();
+        self.note_effects();
         self.guide.dirty = true;
     }
 
@@ -424,7 +413,7 @@ impl Editor {
         }
         if self.question_is_outdated() {
             self.guide.consent.asking = None;
-            self.guide.away = None;
+            self.guide.keys.away = None;
             self.guide.consent.outdated = true;
             self.guide.dirty = true;
             return Ok(false);
@@ -432,7 +421,7 @@ impl Editor {
         self.guide.consent.asking = None;
         self.guide.quit = false;
         // The dialog is closed, and the layer has the keyboard again.
-        self.guide.away = None;
+        self.guide.keys.away = None;
         // What the assistant wrote was written before any of this happened.
         self.guide.layer.exchange.answer.clear();
         self.guide.layer.exchange.asks_first = false;
@@ -464,7 +453,7 @@ impl Editor {
             self.note_guide_fact(not_done(title, why));
             let rest = std::mem::take(&mut self.guide.consent.approved);
             self.note_skipped(rest);
-            self.guide.last_effect = self.guide_effects();
+            self.note_effects();
             return Ok(());
         }
         if !self.guide.request.so_far.broken && self.buffer_in(command.window) != *expected {
@@ -520,7 +509,7 @@ impl Editor {
                 self.guide.consent.approved.clear();
             }
         }
-        self.guide.last_effect = self.guide_effects();
+        self.note_effects();
         Ok(())
     }
 

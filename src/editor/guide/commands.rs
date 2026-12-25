@@ -245,7 +245,10 @@ impl Editor {
             return Ok(refused("That command is not available here"));
         };
         let focus = reach::focus_after(&command.id, entry.effect);
-        if focus == FocusAfter::Menu && foreign && !matches!(self.guide.away, Some(Away::Menu(_))) {
+        if focus == FocusAfter::Menu
+            && foreign
+            && !matches!(self.guide.keys.away, Some(Away::Menu(_)))
+        {
             // Another menu would replace it, with what the user typed there.
             return Ok(refused("Close what is open in the editor first"));
         }
@@ -338,7 +341,7 @@ impl Editor {
         self.note_guide_windows();
         if entry.effect.is_none() {
             // A plugin may open a picker a moment later.
-            self.guide.opening = Some(Instant::now() + LATE);
+            self.expect_guide_menu();
         }
 
         let changed = self.guide_fingerprint() != before;
@@ -498,9 +501,9 @@ impl Editor {
         let nothing_to_choose = !open && message.is_some() && reach::is_a_choice(&command.id);
         self.guide.request.so_far.chooses |= chooses && command.id != SHORTCUT_LIST;
         if open {
-            self.guide.away = Some(Away::Menu(mode));
+            self.guide.keys.away = Some(Away::Menu(mode));
         } else {
-            self.guide.opening = Some(Instant::now() + LATE);
+            self.expect_guide_menu();
         }
         self.render(buffer)?;
         self.note_guide_windows();
