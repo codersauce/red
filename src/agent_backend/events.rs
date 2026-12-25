@@ -2,7 +2,10 @@
 
 use super::{
     ids::{BackendKind, QueryId, SessionId, TurnId},
-    types::{Activity, ModelInfo, ModelResult, RestoredHistory, SessionPage, SessionPreview},
+    types::{
+        Activity, CommandEvent, ModelInfo, ModelResult, RestoredHistory, SessionPage,
+        SessionPreview,
+    },
 };
 use crate::inline_assist::InlineAssistResult;
 
@@ -86,6 +89,8 @@ pub enum TurnEventKind {
     /// The agent finished one message of the reply.
     MessageDone(String),
     Activity(Activity),
+    /// Live progress of a command the agent runs itself.
+    Command(CommandEvent),
     /// A stop was issued and the agent has not ended the turn yet. Never
     /// closing.
     StopRequested,

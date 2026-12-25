@@ -455,11 +455,22 @@ impl Editor {
             }
             _ => {}
         }
+        if matches!(event.kind, TurnEventKind::End(_)) {
+            self.end_agent_commands(session_id);
+        }
         if matches!(
             event.kind,
-            TurnEventKind::Delta(_) | TurnEventKind::MessageDone(_) | TurnEventKind::Activity(_)
+            TurnEventKind::Delta(_)
+                | TurnEventKind::MessageDone(_)
+                | TurnEventKind::Activity(_)
+                | TurnEventKind::Command(_)
         ) && !self.agent_manager.is_session_active(session_id)
         {
+            return Ok(());
+        }
+        // Raw output stays in the editor. Plugins get the bounded activity instead.
+        if let TurnEventKind::Command(command) = event.kind {
+            self.agent_command_event(event.session.as_str(), command);
             return Ok(());
         }
         let turn_elapsed_ms = match &event.kind {

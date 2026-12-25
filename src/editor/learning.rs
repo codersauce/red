@@ -279,7 +279,7 @@ impl Editor {
         let Some(session) = self.learn_session.as_ref() else {
             return Ok(false);
         };
-        if matches!(action, Action::Quit(_)) {
+        if matches!(action, Action::Quit(_) | Action::QuitAll(_)) {
             self.finish_learn_lesson(buffer, runtime).await?;
             return Ok(true);
         }

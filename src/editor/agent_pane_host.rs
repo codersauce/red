@@ -175,6 +175,16 @@ impl Editor {
     }
 
     pub(super) fn handle_agent_pane_request(&mut self, mut request: PluginRequest) {
+        match &request {
+            PluginRequest::AgentSubmit { text, .. } => {
+                let text = text.clone();
+                self.note_terminal_mentions(&text);
+            }
+            PluginRequest::AgentDiscardQueued | PluginRequest::AgentReset { .. } => {
+                self.forget_terminal_mentions();
+            }
+            _ => {}
+        }
         match self.agent_pane.apply(&mut request) {
             PaneIntentResult::Applied => {}
             PaneIntentResult::QueueFull => self.set_notification_message(

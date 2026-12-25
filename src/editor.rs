@@ -22,8 +22,11 @@ mod agent_continuity;
 mod agent_draft_images;
 mod agent_edit_decision;
 mod agent_follow;
+mod agent_terminals;
 mod agent_trust;
+mod agent_watch;
 mod conversation_images;
+mod shared_terminals;
 use agent_edit_decision::{AgentEditAnswer, AgentWrite};
 mod agent_lsp;
 mod save;
@@ -110,12 +113,15 @@ mod shell_command;
 mod signature_help;
 mod snippet;
 mod surfaces;
+mod terminal_control;
+mod terminal_windows;
 #[cfg(test)]
 mod test_agent;
 mod text_panel_copy;
 mod theme_browser;
 mod transcript_navigation;
 mod update;
+mod watch_effects;
 mod workspace_search;
 mod workspace_session;
 
@@ -1747,6 +1753,9 @@ pub struct Editor {
     /// Agent writes waiting for, and answers about, the user's unsaved changes.
     agent_edit_decisions: agent_edit_decision::AgentEditDecisions,
     agent_follow: agent_follow::Follow,
+    agent_watch: agent_watch::Watch,
+    agent_terminals: agent_terminals::AgentTerminals,
+    shared_terminals: shared_terminals::SharedTerminals,
     pending_native_start: Option<agent_trust::PendingStart>,
     /// Last key or paste, so unprompted questions wait for a pause in typing.
     last_user_input_at: Option<Instant>,
@@ -1841,6 +1850,7 @@ pub struct Editor {
     markdown_link_cache: RefCell<HashMap<BufferId, markdown_links::CachedLinks>>,
     markdown_link_destinations: HashMap<WindowId, markdown_links::LinkDestination>,
     readonly_previews: Vec<readonly_preview::PreviewPane>,
+    terminals: terminal_windows::TerminalManager,
 
     /// Window manager handling splits and layout
     window_manager: WindowManager,
@@ -3865,6 +3875,9 @@ impl Editor {
             agent_manager,
             agent_edit_decisions: Default::default(),
             agent_follow: Default::default(),
+            agent_watch: Default::default(),
+            agent_terminals: Default::default(),
+            shared_terminals: Default::default(),
             pending_native_start: None,
             last_user_input_at: None,
             edit_previews: Default::default(),
@@ -3924,6 +3937,7 @@ impl Editor {
             markdown_link_cache: RefCell::new(HashMap::new()),
             markdown_link_destinations: HashMap::new(),
             readonly_previews: Vec::new(),
+            terminals: terminal_windows::TerminalManager::default(),
             window_manager,
             stdout,
             keyboard_protocol: crate::keyboard::KeyboardProtocol::default(),
@@ -5344,12 +5358,14 @@ impl Editor {
 
         // A smaller viewport must scroll to the cursor, not move the cursor
         // to an earlier buffer line. Preserve inactive split positions too.
+        let tops: HashMap<_, _> = self
+            .window_manager
+            .windows()
+            .into_iter()
+            .map(|window| (window.id, self.window_content_top(window)))
+            .collect();
         for window in self.window_manager.windows_mut() {
-            let top = if self.buffer_manager[window.buffer_index].directory.is_some() {
-                crate::buffer::directory::Directory::header_height(window.inner_height())
-            } else {
-                self.window_bar_manager.reserved_top_height(window.id)
-            };
+            let top = tops.get(&window.id).copied().unwrap_or(0);
             let height = window.inner_height().saturating_sub(top);
             window.fit_height(height);
         }
@@ -5459,7 +5475,12 @@ impl Editor {
 
     fn break_indent_options_for_buffer_index(&self, buffer_index: usize) -> BreakIndentOptions {
         BreakIndentOptions {
-            enabled: self.config.breakindent.unwrap_or(true),
+            // Terminal output must keep the rows it had while it was live.
+            enabled: self.config.breakindent.unwrap_or(true)
+                && !self
+                    .buffer_manager
+                    .get(buffer_index)
+                    .is_some_and(|buffer| buffer.terminal),
             model: self.config.editing_model,
             tab_width: self.tab_stops_for_buffer_index(buffer_index).clone(),
         }
@@ -5537,6 +5558,8 @@ impl Editor {
     fn window_content_top(&self, window: &crate::window::Window) -> usize {
         if self.buffer_manager[window.buffer_index].directory.is_some() {
             crate::buffer::directory::Directory::header_height(window.inner_height())
+        } else if self.agent_title_height(window) > 0 {
+            self.agent_title_height(window)
         } else {
             self.window_bar_manager.reserved_top_height(window.id)
         }
@@ -5849,7 +5872,10 @@ impl Editor {
                         } else {
                             parts
                         }
-                    }).unwrap_or_default(),
+                    }).unwrap_or_else(|| {
+                        // A terminal is named by its program, not by a path.
+                        buffer.terminal.then(|| buffer.name().to_string()).into_iter().collect()
+                    }),
                     "file": buffer.file,
                     "name": buffer.name(),
                     "revision": buffer.revision(),
@@ -6080,7 +6106,7 @@ impl Editor {
         self.buffer_manager
             .get(buffer_index)
             .map(|buffer| {
-                if buffer.directory.is_some() {
+                if buffer.directory.is_some() || buffer.terminal {
                     0
                 } else {
                     GUTTER_SIGN_COLUMN_WIDTH + buffer.len().saturating_add(1).to_string().len()
@@ -6216,6 +6242,9 @@ impl Editor {
             return Ok(Vec::new());
         }
         let viewport_end = (vtop + height).min(line_count);
+        if buffer.terminal {
+            return Ok(self.frozen_terminal_spans(buffer_index, vtop, viewport_end));
+        }
 
         let cached = self.highlight_cache.get(&buffer_index);
         let same_document = cached.is_some_and(|entry| {
@@ -7605,6 +7634,7 @@ impl Editor {
                 | Action::Command(_)
                 | Action::PluginCommand(_)
                 | Action::Quit(_)
+                | Action::QuitAll(_)
                 | Action::Save
                 | Action::ForceSave
                 | Action::SaveAll
@@ -7662,6 +7692,14 @@ impl Editor {
                 | Action::BalanceWindows
                 | Action::MaximizeWindow
                 | Action::TogglePaneZoom
+                | Action::OpenTerminal
+                | Action::RunInTerminal(_)
+                | Action::ToggleTerminal
+                | Action::FreezeTerminal
+                | Action::ResumeTerminal
+                | Action::SendTerminalPrefix
+                | Action::ToggleTerminalControl
+                | Action::NextTerminal
                 | Action::ResizeWindowLeft(_)
                 | Action::ResizeWindowRight(_)
                 | Action::ResizeWindowUp(_)
@@ -8036,7 +8074,12 @@ impl Editor {
             .any(|segment| segment.line == buffer_line)
     }
 
+    /// What the user sends along with a prompt.
     fn agent_context_payload(&self) -> Value {
+        self.agent_context(/*sent_by_user*/ true)
+    }
+
+    fn agent_context(&self, sent_by_user: bool) -> Value {
         const CONTEXT_LINES: usize = 40;
         const MAX_CONTEXT_CHARS: usize = 40_000;
         const MAX_DIAGNOSTICS: usize = 20;
@@ -8097,6 +8140,10 @@ impl Editor {
                 None
             }
         });
+        // Terminals stay private until the user sends a part of one. A selection the
+        // agent happens to find may only be there to be copied.
+        let is_private = buffer.terminal && !(sent_by_user && selection.is_some());
+        let unsafe_reason = unsafe_reason.or(is_private.then_some("a terminal"));
         if let Some(reason) = unsafe_reason {
             return json!({
                 "uri": "red-buffer://omitted",
@@ -8300,9 +8347,13 @@ impl Editor {
         let last_line = target_last_line
             .saturating_add(CONTEXT_LINES)
             .min(self.current_buffer().len());
-        let surrounding_source = self
-            .current_buffer()
-            .line_range_contents(first_line, last_line.saturating_add(1));
+        let surrounding_source = if self.current_buffer().terminal {
+            // The user did not choose to send the rest, not even of the same line.
+            "(not shared: terminal output)\n".to_string()
+        } else {
+            self.current_buffer()
+                .line_range_contents(first_line, last_line.saturating_add(1))
+        };
         let surrounding = truncate_chars(&surrounding_source, MAX_CONTEXT_CHARS);
         let file = safe_context["file"].as_str().unwrap_or("[No Name]");
         let workspace = get_workspace_path();
@@ -8649,7 +8700,7 @@ impl Editor {
     }
 
     fn agent_editor_state(&self) -> Value {
-        let context = self.agent_context_payload();
+        let context = self.agent_context(/*sent_by_user*/ false);
         let included = context
             .get("included")
             .and_then(Value::as_bool)
@@ -9264,6 +9315,13 @@ impl Editor {
                 .await
             }
             EditorToolCall::ApproveNative { .. } => anyhow::bail!("approval requires a dialog"),
+            EditorToolCall::RunInTerminal { .. }
+            | EditorToolCall::ReadTerminal { .. }
+            | EditorToolCall::StopTerminal { .. }
+            | EditorToolCall::ListTerminals {}
+            | EditorToolCall::RequestTerminal { .. } => {
+                anyhow::bail!("terminal tools have their own dispatcher")
+            }
             EditorToolCall::GetEditorState {} => Ok(self.agent_editor_state()),
             EditorToolCall::OpenFile {
                 path,
@@ -9718,6 +9776,8 @@ impl Editor {
     async fn shutdown_services(&mut self, runtime: &mut Runtime) {
         let _shutdown = perf::PerfSpan::start("shutdown:services");
         self.shell_commands.cancel_all();
+        self.terminals.clear();
+        self.forget_agent_commands();
         // Closing the command channel starts agent shutdown immediately. Its
         // process can exit while we persist state and deactivate plugins.
         let agent_exit = self.agent_manager.agents_mut().detach_for_exit();
@@ -9772,11 +9832,14 @@ impl Editor {
         if let Some(exit) = agent_exit {
             exit.await;
         }
+        // The threads that insist on the end of closed terminals do not outlive Red.
+        crate::embedded_terminal::end_programs();
     }
 
     /// Forgets what the editor tracked about an agent that is not running.
     fn reset_agent_state(&mut self, reason: &str) {
         self.agent_follow.clear();
+        self.forget_agent_commands();
         self.stop_inline_agent_outcomes(reason);
         self.agent_manager.clear_active_sessions();
         self.agent_manager.clear_turns();
@@ -9860,7 +9923,7 @@ impl Editor {
                 | EditorToolCall::RunEditorAction { .. }
         );
         if navigation {
-            self.agent_follow.clear();
+            self.clear_agent_preview();
         }
         let restore_buffer = (!navigation).then(|| self.active_buffer_view());
         let deferring = self.defer_motion_render;
@@ -9915,6 +9978,8 @@ impl Editor {
         if self.poll_statusline_git_changes() {
             self.render(buffer)?;
         }
+        self.service_terminals(buffer).await?;
+        self.service_agent_terminals();
         self.plugin_registry.poll_rpc_lifecycle(runtime).await;
         for event in std::mem::take(&mut self.pending_panel_events) {
             let topic = format!("panel:event:{}", event.panel_id);
@@ -9938,6 +10003,8 @@ impl Editor {
             if let Some(pending) = self.agent_manager.try_recv_tool_request() {
                 if matches!(pending.request.call, EditorToolCall::ApproveNative { .. }) {
                     self.hold_native_approval(pending);
+                } else if pending.request.call.is_terminal() {
+                    self.dispatch_agent_terminal(pending);
                 } else if matches!(pending.request.call, EditorToolCall::InlineContext { .. }) {
                     self.dispatch_inline_context_request(pending);
                 } else if matches!(
@@ -10049,7 +10116,9 @@ impl Editor {
         let overlay_animation_changed = self.overlay_manager.poll_animation();
         let inline_activity_changed = self.poll_inline_activity_animation(Instant::now());
         let inline_notice_changed = self.poll_inline_completion_notice(Instant::now());
+        let agent_terminal_opened = self.reveal_agent_command();
         let full_animation_changed = self.poll_agent_preview()
+            || agent_terminal_opened
             || signature_help_changed
             || inline_notice_changed
             || completion_changed
@@ -10065,6 +10134,8 @@ impl Editor {
             if startup_release_changed {
                 self.mark_whats_new_presented();
             }
+        } else if self.poll_agent_watch() {
+            self.render_editor_windows_frame(buffer)?;
         }
 
         // if self.sync_state.should_notify() {
@@ -10266,7 +10337,8 @@ impl Editor {
                         .as_str()
                         .unwrap_or("red-buffer://active")
                         .to_string();
-                    let context = context["text"].as_str().unwrap_or_default().to_string();
+                    let mut context = context["text"].as_str().unwrap_or_default().to_string();
+                    context.push_str(&self.share_mentioned_terminals(&session_id));
                     needs_render |= self
                         .dispatch_agent_prompt(runtime, session_id, text, Some((uri, context)))
                         .await?;
@@ -12453,6 +12525,11 @@ impl Editor {
         if self.replaying_semantic_change || !Self::event_is_replayable_input(event) {
             return;
         }
+        if self.current_buffer().terminal {
+            // Its text changes by itself, not through keys that could be repeated.
+            self.pending_semantic_change = None;
+            return;
+        }
 
         if started_in_normal && action.is_some_and(KeyAction::repeats_last_change) {
             self.pending_semantic_change = None;
@@ -14496,6 +14573,9 @@ impl Editor {
                 self.pending_hover = None;
             }
         }
+        if let Some(handled) = self.terminal_key_event(ev) {
+            return Ok(handled);
+        }
         #[cfg(feature = "helix")]
         {
             self.cancel_unfocused_felix_input();
@@ -14521,6 +14601,13 @@ impl Editor {
                 ..
             })
         ) {
+            if let Event::Mouse(mouse) = ev {
+                if self.focused_terminal().is_some() {
+                    if let Some(handled) = self.terminal_mouse_event(mouse) {
+                        return Ok(handled);
+                    }
+                }
+            }
             return Ok(if self.waiting_key_action.is_some() {
                 None
             } else {
@@ -14656,6 +14743,9 @@ impl Editor {
             }
             if let Some(action) = self.handle_divider_mouse_event(mouse) {
                 return Ok(Some(action));
+            }
+            if let Some(handled) = self.terminal_mouse_event(mouse) {
+                return Ok(handled);
             }
         }
 
@@ -15519,6 +15609,9 @@ impl Editor {
             | Action::TogglePaneZoom
             | Action::TextPanelAnswerStart
             | Action::TextPanelLatestOutput
+            | Action::OpenTerminal
+            | Action::RunInTerminal(_)
+            | Action::ToggleTerminal
             | Action::OnlyWindow => true,
             Action::PluginCommand(command) => runtime.is_some_and(|runtime| {
                 self.plugin_registry
@@ -16222,9 +16315,11 @@ impl Editor {
                 actions.push(Action::MoveToBottom);
             }
 
-            // Red has one editor process, so quitting "all" is the same quit.
-            if cmd == "quit" || cmd == "qall" || cmd == "quitall" {
+            if cmd == "quit" {
                 actions.push(Action::Quit(parsed.is_forced()));
+            }
+            if cmd == "qall" || cmd == "quitall" {
+                actions.push(Action::QuitAll(parsed.is_forced()));
             }
 
             // `:x` writes only a modified buffer; the "all" forms write every
@@ -16249,7 +16344,7 @@ impl Editor {
                 } else {
                     Action::SaveAll
                 });
-                actions.push(Action::Quit(false));
+                actions.push(Action::QuitAll(false));
             }
 
             if cmd == "write" {
@@ -16400,6 +16495,13 @@ impl Editor {
 
             if cmd == "only" {
                 actions.push(Action::OnlyWindow);
+            }
+
+            if cmd == "terminal" {
+                actions.push(match parsed.file_argument() {
+                    Some(command) => Action::RunInTerminal(command),
+                    None => Action::OpenTerminal,
+                });
             }
 
             if cmd == "panel-layout-reset" {
@@ -18666,16 +18768,22 @@ impl Editor {
                 self.execute_mouse_drag(*column, *row, *finish, buffer, runtime)
                     .await?;
             }
-            Action::Quit(force) => {
+            Action::Quit(force) | Action::QuitAll(force) => {
+                let all = matches!(action, Action::QuitAll(_));
                 self.reconcile_readonly_previews();
-                if self.focus_preview_for_quit() {
+                // A preview can stand in for the user's workspace, so it closes first.
+                let mut previews = self.window_manager.window_count() + self.buffer_manager.len();
+                while previews > 0 && self.focus_preview_for_quit(all) {
+                    previews -= 1;
                     *add_to_history = false;
                     if !self.update_window_layout(WindowManager::close_window) {
                         self.delete_current_buffer(buffer, true).await?;
-                        self.reconcile_readonly_previews();
                     }
-                    self.render(buffer)?;
-                    return Ok(Some((true, false)));
+                    self.reconcile_readonly_previews();
+                    if !all {
+                        self.render(buffer)?;
+                        return Ok(Some((true, false)));
+                    }
                 }
                 let scratch_command = self
                     .scratch_buffers
@@ -18695,6 +18803,14 @@ impl Editor {
                             self.set_legacy_message(Some(format!(
                                 "The following buffers have unwritten changes: {}",
                                 modified_buffers.join(", ")
+                            )));
+                            return Ok(Some((true, false)));
+                        }
+                        let busy = self.busy_terminals();
+                        if !busy.is_empty() {
+                            self.set_legacy_message(Some(format!(
+                                "Still running in a terminal: {} (add ! to quit anyway)",
+                                busy.join(", ")
                             )));
                             return Ok(Some((true, false)));
                         }
@@ -19671,6 +19787,11 @@ impl Editor {
                 *add_to_history = false;
                 self.answer_native_approval(*id, *accept);
             }
+            Action::AgentTerminalAccess { id, access } => {
+                *add_to_history = false;
+                self.answer_terminal_request(*id, *access);
+                self.render(buffer)?;
+            }
             Action::AgentUnsavedEditChoice(choice) => {
                 *add_to_history = false;
                 Box::pin(self.resolve_agent_edit_decision(*choice, buffer, runtime)).await?;
@@ -20387,7 +20508,7 @@ impl Editor {
                     // after terminal restoration. Rejected/failed quits flush here.
                     let deferred_history = if actions
                         .iter()
-                        .any(|action| matches!(action, Action::Quit(_)))
+                        .any(|action| matches!(action, Action::Quit(_) | Action::QuitAll(_)))
                     {
                         self.preferences.record_command_deferred(cmd)
                     } else {
@@ -22565,13 +22686,13 @@ impl Editor {
                     if method == "panel:event:agent-conversation" {
                         match params["action"].as_str() {
                             Some("agent_follow") => self.toggle_agent_follow(),
-                            Some("new" | "clear" | "sessions") => self.agent_follow.clear(),
+                            Some("new" | "clear" | "sessions") => self.clear_agent_preview(),
                             Some("activate_block")
                                 if params["text"]
                                     .as_str()
                                     .is_some_and(|id| id.starts_with("change:")) =>
                             {
-                                self.agent_follow.clear()
+                                self.clear_agent_preview()
                             }
                             _ => {}
                         }
@@ -22793,6 +22914,33 @@ impl Editor {
                         self.toggle_pane_zoom();
                     }
                     self.invalidate_terminal_render_state(buffer);
+                    self.render(buffer)?;
+                }
+                Action::OpenTerminal => {
+                    self.open_terminal(None, buffer).await?;
+                }
+                Action::RunInTerminal(command) => {
+                    self.open_terminal(Some(command.clone()), buffer).await?;
+                }
+                Action::ToggleTerminal => {
+                    self.toggle_terminal(buffer, runtime).await?;
+                }
+                Action::FreezeTerminal => {
+                    self.freeze_terminal(buffer, runtime).await?;
+                }
+                Action::ResumeTerminal => {
+                    self.resume_terminal(buffer, runtime).await?;
+                }
+                Action::SendTerminalPrefix => self.send_terminal_prefix(),
+                Action::ToggleTerminalControl => {
+                    self.change_terminal_control(buffer, runtime).await?;
+                }
+                Action::NextTerminal => {
+                    self.next_terminal();
+                    self.render(buffer)?;
+                }
+                Action::TerminalChapter(forward) => {
+                    self.go_to_terminal_chapter(*forward);
                     self.render(buffer)?;
                 }
                 Action::OnlyWindow => {
@@ -24210,6 +24358,10 @@ impl Editor {
         }
 
         let removed_id = self.current_buffer().id();
+        if !force && self.terminal_is_busy(removed_id) {
+            self.set_legacy_message(Some("Still running (add ! to end it)".to_string()));
+            return self.render(render_buffer);
+        }
         self.resolve_external_file_notification(removed_id);
         self.resolve_buffer_issues(removed_id);
         self.detach_inline_history_buffer(removed_id);
@@ -27503,7 +27655,9 @@ impl Editor {
             DeferredQuit::Ready => {
                 self.deferred_quit = DeferredQuit::None;
                 // A buffer may have changed while the asynchronous save was pending.
-                self.modified_buffers().is_empty() && self.persist_workspace_on_quit()
+                self.modified_buffers().is_empty()
+                    && self.busy_terminals().is_empty()
+                    && self.persist_workspace_on_quit()
             }
             // A save that vanished without reporting back cancels the quit.
             DeferredQuit::AfterSaves(ref waiting)
@@ -28011,6 +28165,7 @@ impl Editor {
             .buffer_manager
             .iter()
             .enumerate()
+            .filter(|(_, buffer)| !buffer.terminal)
             .map(|(index, buffer)| {
                 let (cursor_x, cursor_y, viewport_top) =
                     session_buffer_position(buffer, index, &visible_buffer_positions);
@@ -28071,12 +28226,16 @@ impl Editor {
             .buffer_manager
             .iter()
             .enumerate()
+            .filter(|(_, buffer)| !buffer.terminal)
             .map(|(index, buffer)| (buffer.id(), index))
             .collect::<HashMap<_, _>>();
+        let is_saved = |buffer: &Buffer| !buffer.terminal;
+        let (current_buffer, window_layout) = self.saved_view(is_saved);
         let window_jumps = self
             .window_manager
             .windows()
             .into_iter()
+            .filter(|window| is_saved(&self.buffer_manager[window.buffer_index]))
             .enumerate()
             .map(|(window_index, window)| {
                 let jumps = window
@@ -28099,7 +28258,7 @@ impl Editor {
             .collect::<Vec<_>>();
         let active_window_jumps = window_jumps
             .iter()
-            .find(|saved| saved.window_index == self.window_manager.active_window_id());
+            .find(|saved| saved.window_index == window_layout.active_window_id);
         let jumps = active_window_jumps
             .map(|saved| saved.jumps.clone())
             .unwrap_or_default();
@@ -28178,8 +28337,8 @@ impl Editor {
                 ..SessionSnapshot::editor_view(
                     cwd,
                     buffers,
-                    self.buffer_manager.active_index(),
-                    self.window_manager.snapshot(),
+                    current_buffer,
+                    window_layout,
                     self.panel_manager.snapshot(usize::from(self.size.0)),
                 )
             },
@@ -28278,6 +28437,7 @@ impl Editor {
         let content_snapshots = self
             .buffer_manager
             .iter()
+            .filter(|buffer| !buffer.terminal)
             .map(|buffer| (buffer.contents_snapshot(), buffer.saved_contents_snapshot()))
             .collect::<Vec<_>>();
         let (mut snapshot, disk_fingerprints) =
@@ -28386,13 +28546,14 @@ impl Editor {
             })
             .collect();
 
+        let (current_buffer_index, window_layout) = self.saved_view(|buffer| !buffer.terminal);
         EditorStateSnapshot {
             version: 2,
             cwd,
             saved_at,
             buffers,
-            current_buffer_index: self.buffer_manager.active_index(),
-            window_layout: self.window_manager.snapshot(),
+            current_buffer_index,
+            window_layout,
             panels: self.panel_manager.snapshot(usize::from(self.size.0)),
         }
     }
@@ -28669,7 +28830,8 @@ impl Editor {
     ///
     /// Earlier logical lines may leave only one screen row for the final line.
     /// Scroll those rows away until its last segment appears or the cursor's
-    /// segment reaches the top of the viewport.
+    /// segment is the first one. Rows of a comment above it don't count, because
+    /// they leave together with the line's first segment.
     fn reveal_last_wrapped_line(&mut self, line_index: usize, display_col: usize, height: usize) {
         if line_index != self.last_navigable_line() {
             return;
@@ -28680,7 +28842,7 @@ impl Editor {
                 break;
             };
             let layout = self.layout_for_window(window);
-            let Some(cursor_segment) = layout.rows.iter().find(|segment| {
+            let Some(cursor_index) = layout.rows.iter().position(|segment| {
                 segment.line == line_index && segment.contains_cursor_col(display_col)
             }) else {
                 break;
@@ -28689,7 +28851,7 @@ impl Editor {
                 .rows
                 .iter()
                 .any(|segment| segment.line == line_index && segment.last_segment);
-            if last_segment_visible || cursor_segment.row == 0 {
+            if last_segment_visible || cursor_index == 0 {
                 break;
             }
             if !self.scroll_wrapped_viewport_down_one_screen_line() {
@@ -28760,28 +28922,32 @@ impl Editor {
                     .saturating_mul(width);
             }
         } else {
-            let mut visible = false;
-            if let Some(window) = self.window_manager.active_window() {
-                let layout = self.layout_for_window(window);
-                visible = layout
-                    .rows
-                    .iter()
-                    .any(|segment| segment.line == buffer_line);
-            }
-
-            if !visible {
-                self.ensure_wrapped_cursor_segment_visible(1);
-                if !self.visible_cursor_segment(buffer_line, display_col) {
-                    self.window_mut().vtop = buffer_line;
-                    let target_segment = display_col / width;
-                    self.window_mut().skipcol = target_segment
-                        .saturating_sub(height.saturating_sub(1))
-                        .saturating_mul(width);
-                }
+            self.ensure_wrapped_cursor_segment_visible(1);
+            if !self.visible_cursor_segment(buffer_line, display_col) {
+                self.window_mut().vtop = buffer_line;
+                let target_segment = display_col / width;
+                self.window_mut().skipcol = target_segment
+                    .saturating_sub(height.saturating_sub(1))
+                    .saturating_mul(width);
             }
         }
 
         self.window_mut().cy = buffer_line.saturating_sub(self.window().vtop);
+        // A comment above the line takes rows that the steps above don't count.
+        self.ensure_wrapped_cursor_segment_visible(1);
+        if !self.visible_cursor_segment(buffer_line, display_col) {
+            // It can leave a single row, which hides where the next one starts.
+            if let Some(segment) = self
+                .wrapped_line_segments_for_width(buffer_line, width)
+                .into_iter()
+                .find(|segment| segment.contains_cursor_col(display_col))
+            {
+                let focused = self.window_mut();
+                focused.vtop = buffer_line;
+                focused.skipcol = segment.start_col;
+                focused.cy = 0;
+            }
+        }
         self.reveal_last_wrapped_line(buffer_line, display_col, height);
     }
 
@@ -33217,6 +33383,58 @@ mod test {
         }
     }
 
+    #[test]
+    fn terminal_output_reaches_the_agent_only_when_the_user_sends_it() {
+        let mut editor = test_editor(/*width*/ 80, /*height*/ 24);
+        let mut buffer = Buffer::readonly_text("terminal: zsh".into(), "TOKEN=secret\nok\n".into());
+        buffer.terminal = true;
+        editor.buffer_manager.replace_buffers(vec![buffer]);
+
+        let context = editor.agent_context_payload();
+        assert_eq!(context["included"], false);
+        assert!(context["text"].as_str().unwrap().contains("a terminal"));
+        assert!(!context.to_string().contains("secret"));
+
+        editor.mode = Mode::VisualLine;
+        editor.selection = Some(Rect::new(0, 1, 1, 1));
+        let context = editor.agent_context_payload();
+        assert_eq!(context["included"], true);
+        assert!(context["text"].as_str().unwrap().contains("ok"));
+        assert!(!context.to_string().contains("secret"));
+
+        // Inline assist adds nothing from around it.
+        let line = TextRange {
+            start: TextPosition::new(1, 0),
+            end: TextPosition::new(1, 2),
+        };
+        let inline = editor.inline_assist_context(line).unwrap();
+        assert!(
+            inline.contains("ok") && !inline.contains("secret"),
+            "{inline}"
+        );
+
+        // Nor the rest of the line, when only a part of it is selected.
+        let part = TextRange {
+            start: TextPosition::new(0, 0),
+            end: TextPosition::new(0, 5),
+        };
+        let inline = editor.inline_assist_context(part).unwrap();
+        assert!(
+            inline.contains("TOKEN") && !inline.contains("secret"),
+            "{inline}"
+        );
+        editor.mode = Mode::Visual;
+        editor.selection = Some(Rect::new(0, 0, 4, 0));
+        let context = editor.agent_context_payload();
+        assert!(context["text"].as_str().unwrap().contains("TOKEN"));
+        assert!(!context.to_string().contains("secret"), "{context}");
+
+        // The agent asks by itself while the user copies a line.
+        editor.selection = Some(Rect::new(0, 0, 1, 0));
+        let state = editor.agent_editor_state();
+        assert!(!state.to_string().contains("secret"), "{state}");
+    }
+
     #[tokio::test]
     #[cfg(unix)]
     async fn agent_directory_tools_create_folders_without_switching_buffers() {
@@ -35628,28 +35846,28 @@ red.command { name = "CloseNAME", run = function(ctx) ctx.buffers.close_scratch(
         for command in ["qa", "qal", "qall", "quita", "quitall"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::Quit(false)],
+                vec![Action::QuitAll(false)],
                 "{command}"
             );
         }
         for command in ["qa!", "qall!", "quitall!"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::Quit(true)],
+                vec![Action::QuitAll(true)],
                 "{command}"
             );
         }
         for command in ["wqa", "wqall", "xa", "xall"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::SaveAll, Action::Quit(false)],
+                vec![Action::SaveAll, Action::QuitAll(false)],
                 "{command}"
             );
         }
         for command in ["wqa!", "wqall!", "xa!", "xall!"] {
             assert_eq!(
                 editor.handle_command(command, &runtime),
-                vec![Action::ForceSaveAll, Action::Quit(false)],
+                vec![Action::ForceSaveAll, Action::QuitAll(false)],
                 "{command}"
             );
         }

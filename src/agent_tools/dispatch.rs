@@ -44,17 +44,21 @@ pub(crate) async fn dispatch_turn_tool<H: ToolHost>(
     turn: Option<TurnId>,
     call: EditorToolCall,
 ) -> Result<Value> {
+    let request = EditorToolRequest {
+        session_id: crate::agent_backend::ids::SessionId::from_raw(session_id.to_string()),
+        turn,
+        call,
+    };
     let mut host = host.lock().await;
     anyhow::ensure!(!cancelled.load(Ordering::Relaxed), "inactive agent turn");
-    host.editor_tool_for_turn(
-        EditorToolRequest {
-            session_id: crate::agent_backend::ids::SessionId::from_raw(session_id.to_string()),
-            turn,
-            call,
-        },
-        Arc::clone(cancelled),
-    )
-    .await
+    if let Some(mut detached) = host.detached().filter(|_| request.call.is_terminal()) {
+        drop(host);
+        return detached
+            .editor_tool_for_turn(request, Arc::clone(cancelled))
+            .await;
+    }
+    host.editor_tool_for_turn(request, Arc::clone(cancelled))
+        .await
 }
 
 pub(crate) struct ToolContext<'a> {
@@ -325,6 +329,9 @@ pub(crate) fn tool_timeout(tool: &str) -> Duration {
     // A file write can wait for the user to decide about unsaved changes.
     if matches!(tool, "apply_edits" | "write_file") {
         crate::agent_tools::USER_DECISION_TOOL_TIMEOUT
+    } else if super::terminal::is_tool(tool) {
+        // First an approval, then the command.
+        crate::agent_tools::USER_DECISION_TOOL_TIMEOUT + 2 * super::terminal::MAX_WAIT
     } else {
         TOOL_TIMEOUT
     }

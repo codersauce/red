@@ -45,6 +45,15 @@ fn tool_title(tool: &str, arguments: &Value, path: &str) -> (ToolKind, String) {
                 label(arguments["action"].as_str().unwrap_or(""), 80)
             ),
         ),
+        "run_in_terminal" => (
+            ToolKind::Tool,
+            format!(
+                "$ {}",
+                label(arguments["command"].as_str().unwrap_or("command"), 1024)
+            ),
+        ),
+        "read_terminal" => (ToolKind::Tool, "Reading a terminal".to_string()),
+        "stop_terminal" => (ToolKind::Tool, "Stopping a command".to_string()),
         "lsp_status" => (
             ToolKind::Inspect,
             format!("Checking language-server status for {path}"),
@@ -161,6 +170,31 @@ pub(crate) fn edit_outcome(activity: &mut ToolActivity, result: &Value) {
             *title = format!("{verb} {path}{save}");
         }
     }
+}
+
+/// How the command behind a terminal tool is doing. Its output stays in the terminal.
+pub(crate) fn terminal_outcome(activity: &mut ToolActivity, result: &Value) {
+    if result["declined"] == true {
+        activity.status = ToolStatus::Cancelled;
+        activity.detail = "Declined".to_string();
+        return;
+    }
+    let Some(status) = result["status"].as_str() else {
+        return;
+    };
+    let outcome = match (status, result["exit_code"].as_i64()) {
+        ("exited", Some(code)) => {
+            if code != 0 && activity.full_title.starts_with("$ ") {
+                activity.status = ToolStatus::Failed;
+            }
+            format!("Exit {code}")
+        }
+        ("running", _) => "Still running".to_string(),
+        _ => "Stopped".to_string(),
+    };
+    activity.full_title = format!("{outcome} · {}", activity.full_title);
+    activity.title = label(&activity.full_title, 72);
+    activity.detail = outcome;
 }
 
 #[cfg(test)]

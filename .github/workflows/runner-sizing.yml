@@ -56,6 +56,13 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install Zig for the terminal engine
+        # macOS links a prebuilt library instead.
+        if: runner.os != 'macOS'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:

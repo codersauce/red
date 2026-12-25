@@ -417,7 +417,7 @@ git clone https://github.com/codersauce/red.git
 cd red
 cargo build
 cargo test --all-targets --all-features
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings  # Zig 0.17 on Linux and Windows
 ```
 
 Use narrower commands while iterating on a specific crate or test:

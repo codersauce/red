@@ -251,3 +251,44 @@ fn a_terminal_without_pictures_shows_the_words() {
     let row = |words| rows.iter().position(|row| row.contains(words)).unwrap();
     assert_eq!(row("after"), row("before the copy") + 2, "no blank rows");
 }
+
+#[test]
+fn the_question_before_a_command_covers_the_pictures_below_it() {
+    use crate::ui::{Confirmation, ConfirmationChoice};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = agent_images::save_pasted(dir.path(), 320, 400, &[9; 512_000]).unwrap();
+    let mut editor = editor(MarkdownImagesMode::Kitty);
+    let reply = link("tall", &file);
+    show(&mut editor, vec![block(TextPanelBlockKind::Agent, reply)]);
+    render(&mut editor);
+    let whole = places(&editor);
+    let area = |places: &[ScreenRect]| places.iter().map(|it| it.width * it.height).sum::<usize>();
+
+    let message = "Run this command?\n\n$ cargo test --workspace --all-features\n\nIn the project";
+    let choices = ["Decline", "Allow once"]
+        .map(|label| ConfirmationChoice::new(label, None, crate::editor::Action::Refresh));
+    let dialog = Confirmation::new_choices(&editor, "Agent", message, choices.into(), 0, 0);
+    editor.current_dialog = Some(Box::new(dialog));
+    let text = render(&mut editor);
+    let rows: Vec<Vec<char>> = text.lines().map(|row| row.chars().collect()).collect();
+    assert!(
+        text.contains("Allow once") && text.contains("--all-features"),
+        "{text}"
+    );
+    let pieces = places(&editor);
+    assert!(
+        area(&pieces) < area(&whole),
+        "the dialog lies on the picture:\n{text}"
+    );
+    for piece in &pieces {
+        for row in &rows[piece.y..piece.y + piece.height] {
+            let below = &row[piece.x..piece.x + piece.width];
+            assert!(below.iter().all(|cell| *cell == ' '), "{piece:?}\n{text}");
+        }
+    }
+
+    editor.current_dialog = None;
+    render(&mut editor);
+    assert_eq!(places(&editor), whole);
+}

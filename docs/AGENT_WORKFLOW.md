@@ -727,8 +727,9 @@ Codex must use `read_file` through Red instead.
 ### Watch and review
 
 Click **Follow** in the Agent header or press Alt-f in the pane to preview
-editor edits. Follow is off by default and never changes execution access.
-Set `follow_tool_calls = true` under `[agent]` to start with Follow on.
+editor edits and the commands the agent runs. Follow is off by default and
+never changes execution access. Set `follow_tool_calls = true` under `[agent]`
+to start with Follow on.
 The preview uses a separate viewport while the pane is focused. Detach or
 return to the editor to see your own file. Explicit navigation requests such
 as “open the definition” still move the real editor. Background reads stay
@@ -740,6 +741,118 @@ a draft with the path and line and keeps an existing draft intact. At completion
 the preview favors the first source file over tests, manifests and README
 files. A new buffer revision invalidates the old preview. Set
 `[agent] reduced_motion = true` to keep static markers without animation.
+
+#### Watch commands
+
+In builds with the `terminal` feature, a command that runs for more than a
+moment appears in the same preview, in a terminal drawn from its output. Codex
+output is live. Claude Code sends it when the command ends. Quick commands stay
+in Activity. An edit takes the preview back, and a command that is still running
+continues as a short note in the file's title.
+
+The agent's own sandbox and approvals still apply: Red only shows the output, so
+you cannot type into these commands or stop one from its terminal. Use Stop in
+the Agent pane. At the end of a turn the edited file returns, except after a
+failed command, which stays until the agent's next action.
+
+| Key in the Agent pane | Action |
+| --- | --- |
+| Alt-t | Open the command as a terminal window, or show the latest one |
+| Alt-q | Start a draft about the command |
+| Alt-j, Alt-k | Step through error lines after a failure |
+
+A click on the preview also opens the window, where you can move, search and
+yank. `i` follows the output again.
+
+The title mark pulses with output, new lines arrive tinted, and the diamond
+moves to the first error it recognizes. A command that failed and then passes
+gets a few sparks and its number of tries. The splits of agent terminals do the
+same, with the command below the title when there is room. `reduced_motion` keeps
+the facts without these effects. The preview can hold up to 1 MiB of a command's output
+before you look at it and never saves it to a session.
+
+#### Commands in Red's terminals
+
+Agents can also run builds, tests and servers in a terminal that Red owns.
+This needs the `terminal` feature and is not available on Windows.
+
+- **Codex** commands stay in Codex's sandbox. Red asks before a command that
+  Codex would ask about, and refuses one that your rules forbid. A command that
+  needs to leave the sandbox still uses Codex's own shell and approval. This
+  needs `native_codex = true`, and is off with managed Codex requirements.
+- **Claude Code** commands run without a sandbox. Red asks once for each exact
+  command and directory in a conversation. Your `Bash` permission rules do not
+  apply to them.
+
+When a command is too long for the question, a line says how much more there is.
+You can allow it once you have scrolled to the end, and decline it at any time.
+
+The agent names its terminals after their job, such as `tests` or `server`, and
+uses them again. Each command starts on a clean page, with the earlier ones
+above it when you scroll up, and a line below it says how it ended. It is a
+shell of its own, so variables and `cd` do not carry over. A conversation keeps
+up to four terminals and reuses the one idle longest.
+
+With Follow on and the Agent pane in use, each new terminal opens in a split of
+its own once its command has run for a moment. The first goes below your file and
+the next ones share that space, so your file keeps its size. The focus stays in
+the Agent pane. Closing a window keeps its terminal. It does not open by itself
+again: later commands show in the preview, over your file, until you press Alt-t.
+Without room for another split, a new terminal takes the window of one that has
+finished, and Ctrl-w Tab shows that one again. While all of them are busy, the
+command shows in the preview. Follow never covers a terminal that is running, that
+you froze or control, or that is your own.
+
+A long command keeps running while the agent works. Stopping the turn stops the
+command it waits for. Servers left running are listed when the turn ends, and
+Red asks before quitting over them.
+
+Go to the latest terminal with Alt-t. Its title says who has control:
+
+| Key in the terminal | Action |
+| --- | --- |
+| Ctrl-w Enter | Take control to type, or return it |
+| Ctrl-w Tab | Show the conversation's next terminal in this window, or your next one in yours |
+| Ctrl-w [ | Freeze the output to search and copy it |
+| `[[`, `]]` | Move between the ends of commands |
+
+The title has the same action as a button, lists the other terminals and links
+to a server's local address. Click one to open it. When nothing runs, taking
+control opens your own shell there, and returning control closes it. While you
+have control, the agent cannot stop the terminal, but it can see everything on
+it. Use a terminal of your own for anything it should not see.
+
+When a command asks a question, its title says **Needs you**. Alt-t then opens
+it with you in control, and Ctrl-w Enter takes you back to where you were.
+
+#### Share your own terminal
+
+Your terminals have names such as `@shell` and `@shell-2`, shown in the
+statusline. An agent can list their names, their folders and whether they are
+busy. It sees nothing else until you share one:
+
+- Mention it, as in "why did this fail in @shell?", and the agent can read that
+  terminal, earlier output included. `@terminal` means the one you used last.
+- Say it in words, as in "take over my shell". The agent then asks, and you
+  choose **Decline**, **Let it read** or **Hand over**. After you decline, it
+  cannot ask for that terminal again before your next message.
+
+After **Hand over** the agent runs commands in your shell: as you, with your
+folder and variables, and without a sandbox. It runs one line at a time, only
+while the shell waits at its prompt. It cannot type an answer to a program. Your
+Codex rules still apply, and Red still asks before a command such as `rm -f` or
+`sudo`. Text you left at the prompt is cancelled but stays in sight.
+
+Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
+back, and what runs in it goes on. The agent can still read it until you press
+Ctrl-w Enter again. Sharing also ends with the conversation. If you replace the
+shell, as `exec python3` does, the terminal counts as busy and the agent runs
+nothing in it.
+
+Fish and other shells that mark their commands tell the agent the exit code. With
+the rest it has to judge by the output, and Red waits for a prompt that looks like
+the last. Red trusts the marks only if they were there before the first command,
+because a program can print them too.
 
 **Changes** above a reply lists editor writes and their save status at the
 time of the edit. Select a file to open its first changed line or the heading

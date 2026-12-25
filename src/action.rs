@@ -138,6 +138,8 @@ pub enum Action {
         finish: bool,
     },
     Quit(bool),
+    /// Quits even from a terminal or a preview, which `Quit` only closes.
+    QuitAll(bool),
     Save,
     /// Overwrites the backing file after an explicit `:w!` or conflict confirmation.
     ForceSave,
@@ -272,6 +274,12 @@ pub enum Action {
     AgentNativeApproval {
         id: uuid::Uuid,
         accept: bool,
+    },
+    /// Only the live confirmation dialog can share a terminal of the user's.
+    #[serde(skip)]
+    AgentTerminalAccess {
+        id: uuid::Uuid,
+        access: Option<crate::agent_tools::terminal::TerminalAccess>,
     },
     RepeatLastChange,
     PlayMacro(char),
@@ -857,6 +865,24 @@ pub enum Action {
     MaximizeWindow,
     TogglePaneZoom,
     OnlyWindow,
+    /// Open a shell in a new window below this one.
+    OpenTerminal,
+    /// Run a command line in a new terminal window.
+    RunInTerminal(String),
+    /// Jump to the last terminal, opening one if needed, or back from it.
+    ToggleTerminal,
+    /// Stop following a terminal's output to move through, search and copy it.
+    FreezeTerminal,
+    /// Return frozen terminal output to its running program.
+    ResumeTerminal,
+    /// Send the terminal prefix key itself to the program.
+    SendTerminalPrefix,
+    /// Take control of a terminal the agent opened, or return it.
+    ToggleTerminalControl,
+    /// Show the next terminal of the same conversation, or of the user's own.
+    NextTerminal,
+    /// Move to the end of the next or previous command in frozen output.
+    TerminalChapter(bool),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

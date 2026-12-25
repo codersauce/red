@@ -6,7 +6,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::Stdio,
@@ -40,14 +40,15 @@ mod native;
 mod payload_goldens;
 mod sessions;
 use crate::agent_tools::tool_error;
+mod terminal;
 mod translate;
 
 pub use backend::CodexBackend;
 
 use crate::agent_backend::ids::TurnId;
 use crate::agent_backend::types::{
-    Activity, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory, SessionPage,
-    SessionPreview, SessionQuery,
+    Activity, CommandEvent, ModelInfo, ModelQuery, ModelResult, ModelSelection, RestoredHistory,
+    SessionPage, SessionPreview, SessionQuery, TerminalCommand,
 };
 pub use crate::agent_backend::types::{
     ModelInfo as AgentModelInfo, ModelQuery as ModelRequest, ModelSelection as AgentModelSelection,
@@ -63,6 +64,7 @@ use crate::agent_tools::{
     EditorToolCall,
 };
 use crate::config::AgentCodexFeature;
+use crate::embedded_terminal::{ProcessControl, ProcessOutput};
 use crate::inline_assist::InlineAssistResult;
 use crate::inline_context::InlineContextCall;
 
@@ -84,6 +86,8 @@ pub struct AgentRuntimePolicy {
     allow_sensitive_paths: bool,
     enabled_mcp_servers: HashSet<String>,
     enabled_codex_features: HashSet<AgentCodexFeature>,
+    /// Set by a worker that can run commands in Red's terminals.
+    terminals: Option<Arc<terminal::RuleChecker>>,
 }
 
 impl AgentRuntimePolicy {
@@ -98,6 +102,7 @@ impl AgentRuntimePolicy {
             allow_sensitive_paths,
             enabled_mcp_servers: enabled_mcp_servers.into_iter().collect(),
             enabled_codex_features: enabled_codex_features.into_iter().collect(),
+            terminals: None,
         }
     }
 
@@ -256,6 +261,19 @@ pub enum CodexCommand {
         /// Red session identifier.
         session_id: String,
     },
+    /// Starts an approved command under the session's sandbox.
+    RunTerminal {
+        session_id: String,
+        /// Chosen by Red, and unique for the worker.
+        process_id: String,
+        command: TerminalCommand,
+        process: ProcessOutput,
+    },
+    /// Types into, resizes or stops a running command.
+    ControlTerminal {
+        process_id: String,
+        control: ProcessControl,
+    },
     /// Closes the remote thread associated with a session.
     CloseSession {
         /// Red session identifier.
@@ -373,6 +391,13 @@ pub enum CodexEvent {
         /// Bounded, human-readable progress for one step of the turn.
         update: Activity,
     },
+    /// Live progress of a command Codex runs itself.
+    Command {
+        /// Codex thread identifier.
+        session_id: String,
+        /// What the command just did.
+        event: CommandEvent,
+    },
     /// Active turn reached a terminal state reported by the provider.
     Completed {
         /// Owning session.
@@ -475,6 +500,8 @@ impl CodexBridgeWorker {
 #[derive(Debug)]
 struct Session {
     native: Option<native::NativeTurn>,
+    /// `None` when the agent has only its own shell.
+    terminals: Option<terminal::Terminals>,
     model_info: Option<ModelInfo>,
     cwd: PathBuf,
     active_turn: Option<String>,
@@ -593,6 +620,12 @@ enum Pending {
     },
     Start {
         request: ThreadRequest,
+        /// Whether the thread may run commands in Red's terminals.
+        terminals: bool,
+    },
+    Terminal {
+        session_id: String,
+        process_id: String,
     },
     Turn {
         session_id: String,
@@ -636,7 +669,8 @@ async fn run<H: CodexToolHost>(
     mut commands: mpsc::UnboundedReceiver<CodexCommand>,
     events: mpsc::Sender<CodexEvent>,
 ) -> Result<()> {
-    let policy = spec.policy.clone();
+    let mut policy = spec.policy.clone();
+    policy.terminals = terminal::RuleChecker::new(&spec).map(Arc::new);
     let mut process = Command::new(&spec.command);
     process.arg("app-server").arg("--stdio").args(&spec.args);
     for feature in [
@@ -1093,6 +1127,23 @@ async fn handle_command(
             )
             .await?;
         }
+        CodexCommand::RunTerminal {
+            session_id,
+            process_id,
+            command,
+            process,
+        } => {
+            terminal::start(
+                session_id, process_id, command, process, input, pending, sessions, next_id,
+            )
+            .await?;
+        }
+        CodexCommand::ControlTerminal {
+            process_id,
+            control,
+        } => {
+            terminal::control(process_id, control, input, sessions, next_id).await?;
+        }
         CodexCommand::NewSession { cwd } => {
             start_thread_request(
                 ThreadRequest::Agent {
@@ -1336,6 +1387,7 @@ async fn stop_session(
             .ok();
     }
     if close {
+        terminal::stop_all(&session_id, input, sessions, next_id).await?;
         sessions.remove(&session_id);
     }
     Ok(())
@@ -1473,6 +1525,19 @@ async fn handle_message<H: CodexToolHost>(
                 && !session.cancelled.load(Ordering::Relaxed)
                 && matches!(session.kind, SessionKind::Agent)
         }) {
+            let command = session
+                .native
+                .as_ref()
+                .and_then(|_| native::command_event(method, params));
+            if let Some(event) = command {
+                events
+                    .send(CodexEvent::Command {
+                        session_id: session_id.to_string(),
+                        event,
+                    })
+                    .await
+                    .ok();
+            }
             let activity = session
                 .native
                 .as_mut()
@@ -1492,7 +1557,11 @@ async fn handle_message<H: CodexToolHost>(
         }
     }
     match method {
+        "command/exec/outputDelta" => {
+            terminal::output(&message["params"], sessions).await;
+        }
         "thread/settings/updated" => {
+            terminal::settings_updated(&message["params"], sessions);
             models::settings_updated(&message["params"], events, sessions).await;
         }
         "model/rerouted" => {
@@ -1699,6 +1768,14 @@ async fn handle_response(
     if let Pending::History(request) = request {
         return history::handle_response(request, message, input, events, pending, next_id).await;
     }
+    if let Pending::Terminal {
+        session_id,
+        process_id,
+    } = request
+    {
+        terminal::ended(&session_id, &process_id, &message, sessions).await;
+        return Ok(());
+    }
     if let Pending::SessionPreview {
         request_id,
         session_id,
@@ -1859,6 +1936,11 @@ async fn handle_response(
                 return Ok(());
             }
             config["features"]["hooks"] = json!(hooks_enabled);
+            // Hooks and managed rules apply to Codex's own shell only, so leave the
+            // commands to it where an organization requires either.
+            let terminals = session_policy.terminals.is_some()
+                && !hooks_enabled
+                && message["result"]["requirements"].is_null();
             let id = rpc_id(next_id);
             let cwd = request.cwd().to_path_buf();
             let mut rpc_request = match &request {
@@ -1963,10 +2045,18 @@ async fn handle_response(
                     rpc_request["params"]["config"]["model_reasoning_effort"] = json!(effort);
                 }
             }
-            pending.insert(id, Pending::Start { request });
+            // A resumed thread keeps the tools it started with, and indexing would add the field.
+            if let Some(tools) = rpc_request
+                .pointer_mut("/params/dynamicTools")
+                .filter(|_| terminals)
+                .and_then(Value::as_array_mut)
+            {
+                tools.extend(crate::agent_tools::terminal::definitions());
+            }
+            pending.insert(id, Pending::Start { request, terminals });
             write_message(input, &rpc_request).await?;
         }
-        Pending::Start { request } => {
+        Pending::Start { request, terminals } => {
             let session_id = message
                 .pointer("/result/thread/id")
                 .and_then(Value::as_str)
@@ -2043,6 +2133,11 @@ async fn handle_response(
                         allow_sensitive_paths: policy.allow_sensitive_paths,
                         native: (policy.native_execution && matches!(kind, SessionKind::Agent))
                             .then(native::NativeTurn::default),
+                        terminals: policy
+                            .terminals
+                            .as_ref()
+                            .filter(|_| terminals && matches!(kind, SessionKind::Agent))
+                            .map(|rules| terminal::Terminals::new(rules, &message["result"])),
                         kind,
                     },
                 );
@@ -2169,6 +2264,7 @@ async fn handle_response(
             }
         }
         Pending::Model(_) => unreachable!("model responses are handled separately"),
+        Pending::Terminal { .. } => unreachable!("terminal exits are handled separately"),
         Pending::Sessions(_) => unreachable!("session-list responses are handled separately"),
         Pending::History(_) => unreachable!("history pages are handled separately"),
         Pending::SessionPreview { .. } => {
@@ -2267,13 +2363,14 @@ async fn send_pending_failure(
     let early_request = match request {
         Pending::Config { request }
         | Pending::Requirements { request, .. }
-        | Pending::Start { request } => Some(request),
+        | Pending::Start { request, .. } => Some(request),
         Pending::Model(_)
         | Pending::Sessions(_)
         | Pending::History(_)
         | Pending::SessionPreview { .. }
         | Pending::ContinueRead { .. }
         | Pending::ContinueInject { .. }
+        | Pending::Terminal { .. }
         | Pending::Turn { .. }
         | Pending::Interrupt { .. } => None,
     };
@@ -2289,6 +2386,7 @@ async fn send_pending_failure(
         | Pending::SessionPreview { .. }
         | Pending::ContinueRead { .. }
         | Pending::ContinueInject { .. }
+        | Pending::Terminal { .. }
         | Pending::Config { .. }
         | Pending::Requirements { .. }
         | Pending::Start { .. } => {
@@ -2462,6 +2560,18 @@ async fn handle_tool_call<H: CodexToolHost>(
         }
         _ => None,
     });
+    let gate = session.terminals.as_ref().map(terminal::Terminals::gate);
+    let is_terminal = crate::agent_tools::terminal::is_tool(&tool);
+    if is_terminal && gate.is_none() {
+        return send_tool_error(
+            input,
+            id,
+            &tool,
+            &error_context,
+            "Red has no terminals for this conversation; use your own shell",
+        )
+        .await;
+    }
     let tool_timeout = crate::agent_tools::dispatch::tool_timeout(&tool);
     tokio::spawn(async move {
         let started_at = Instant::now();
@@ -2470,15 +2580,17 @@ async fn handle_tool_call<H: CodexToolHost>(
                 return dispatch_turn_tool(host.as_ref(), &cancelled, &session_id, turn, call)
                     .await;
             }
-            ToolContext {
+            let context = ToolContext {
                 session_id: &session_id,
                 turn,
                 cancelled: Arc::clone(&cancelled),
                 cwd,
                 allow_sensitive_paths,
+            };
+            match gate.filter(|_| is_terminal) {
+                Some(gate) => gate.call(context, host.as_ref(), &tool, arguments).await,
+                None => context.call(host.as_ref(), &tool, arguments).await,
             }
-            .call(host.as_ref(), &tool, arguments)
-            .await
         })
         .await
         .map_err(|_| anyhow::anyhow!("Codex dynamic tool timed out"))
@@ -2880,6 +2992,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -2932,6 +3045,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3069,6 +3183,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3158,6 +3273,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3197,6 +3313,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3321,6 +3438,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3421,6 +3539,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3487,6 +3606,7 @@ mod tests {
             red_turn,
             pending_interrupt_turn_id: None,
             cancelled: Arc::new(AtomicBool::new(false)),
+            terminals: None,
             native: None,
             allow_sensitive_paths: false,
             kind: SessionKind::Agent,
@@ -3548,6 +3668,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Inline {
@@ -3745,6 +3866,7 @@ mod tests {
                 red_turn: Some(turn),
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3791,6 +3913,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -3899,6 +4022,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::Agent,
@@ -4174,6 +4298,7 @@ mod tests {
                 red_turn: None,
                 pending_interrupt_turn_id: None,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                terminals: None,
                 native: None,
                 allow_sensitive_paths: false,
                 kind: SessionKind::CommitMessage {

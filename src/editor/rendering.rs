@@ -1576,6 +1576,7 @@ impl Editor {
             .unwrap_or(true);
 
         self.is_focused
+            && self.focused_terminal().is_none()
             && dialog_allows_editor_cursor
             && !self.has_term()
             && !self.panel_manager.has_focused_panel()
@@ -2321,6 +2322,9 @@ impl Editor {
     /// Draw a separate viewport from the actual edited buffer. Reuse Red's syntax
     /// and layout engine without activating this window or changing the user's view.
     fn paint_agent_preview(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
+        if self.paint_agent_watch(buffer) {
+            return Ok(());
+        }
         let Some((mut window, target)) = self.agent_preview() else {
             return Ok(());
         };
@@ -2408,6 +2412,7 @@ impl Editor {
                 buffer.set_text(x, at - 1, "·", &accent);
             }
             buffer.set_text(x, at, "◆", &accent);
+            self.agent_watch.set_marker(at - y);
         }
         let icon = if target.created && target.saved {
             match frame {
@@ -2427,7 +2432,10 @@ impl Editor {
         } else {
             "Saved"
         };
-        let summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        let chip = self.agent_watch.chip(Instant::now());
+        let mut summary = format!(" · {state} +{} −{}", target.added, target.removed);
+        summary.push_str(chip.as_deref().unwrap_or_default());
+        self.agent_watch.painted_chip(chip);
         let mut title = format!(
             " {icon} {}{}",
             truncate_display_width_from_end(
@@ -2451,7 +2459,15 @@ impl Editor {
             if !self.window_manager.is_presented(window.id) {
                 return Ok(());
             }
-            self.render_window_bar(buffer, &window);
+            // Who has control replaces what a plugin says about the window.
+            if self.agent_title_height(&window) > 0 {
+                self.render_agent_title(buffer, &window);
+            } else {
+                self.render_window_bar(buffer, &window);
+            }
+            if self.render_terminal_window(buffer, &window) {
+                return Ok(());
+            }
 
             // Render the gutter for this window
             self.render_gutter_in_window(buffer, &window, window_id)?;
@@ -4318,6 +4334,8 @@ impl Editor {
         let context = StatuslineContext {
             mode: if self.pane_resize_mode.is_some() {
                 "RESIZE".to_string()
+            } else if self.focused_terminal().is_some() {
+                "TERMINAL".to_string()
             } else if let Some(multi_cursor) = self.multi_cursor_status_label() {
                 multi_cursor
             } else {
@@ -4885,6 +4903,8 @@ impl Editor {
                 self.prompt_view().2,
                 (self.size.1 as usize).saturating_sub(1),
             ))
+        } else if let Some(cursor) = self.terminal_window_cursor() {
+            cursor
         } else {
             let window = self.window();
             #[cfg(feature = "helix")]
@@ -4962,6 +4982,9 @@ impl Editor {
 
         if self.is_waiting_for_key_sequence() {
             return self.config.cursor.waiting;
+        }
+        if let Some(shape) = self.terminal_window_cursor_shape() {
+            return shape.into();
         }
 
         let mode = if let Some(dialog) = self.current_dialog.as_ref() {

@@ -85,6 +85,11 @@ pub struct PickerView<'a> {
 /// Supplies a read-only surface view during construction.
 pub trait SurfaceSource {
     fn surface_view(&self) -> SurfaceView<'_>;
+
+    /// The whole editor, where a surface is not about the active split.
+    fn full_surface_view(&self) -> SurfaceView<'_> {
+        self.surface_view()
+    }
 }
 
 impl SurfaceSource for SurfaceView<'_> {
@@ -99,6 +104,10 @@ where
 {
     fn surface_view(&self) -> SurfaceView<'_> {
         (**self).surface_view()
+    }
+
+    fn full_surface_view(&self) -> SurfaceView<'_> {
+        (**self).full_surface_view()
     }
 }
 

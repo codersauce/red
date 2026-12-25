@@ -385,6 +385,7 @@ pub(crate) fn practice_action_allowed(lesson: Lesson, action: &Action) -> bool {
         | Action::RestartLearnLesson
         | Action::FinishLearnLesson
         | Action::Quit(_)
+        | Action::QuitAll(_)
         | Action::Command(_)
         | Action::Print(_)
         | Action::PrintWarning(_)

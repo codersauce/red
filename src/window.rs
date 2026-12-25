@@ -493,6 +493,72 @@ pub struct WindowManagerSnapshot {
     pub root: SplitSnapshot,
 }
 
+impl SplitSnapshot {
+    fn retain(self, keep: &impl Fn(usize) -> bool) -> Option<Self> {
+        match self {
+            Self::Window { buffer_index, .. } => keep(buffer_index).then_some(self),
+            Self::Horizontal { top, bottom, ratio } => {
+                match (top.retain(keep), bottom.retain(keep)) {
+                    (Some(top), Some(bottom)) => Some(Self::Horizontal {
+                        ratio,
+                        top: Box::new(top),
+                        bottom: Box::new(bottom),
+                    }),
+                    (top, bottom) => top.or(bottom),
+                }
+            }
+            Self::Vertical { left, right, ratio } => {
+                match (left.retain(keep), right.retain(keep)) {
+                    (Some(left), Some(right)) => Some(Self::Vertical {
+                        ratio,
+                        left: Box::new(left),
+                        right: Box::new(right),
+                    }),
+                    (left, right) => left.or(right),
+                }
+            }
+        }
+    }
+
+    /// Buffer indexes in tree order.
+    fn buffers(&self) -> Vec<usize> {
+        match self {
+            Self::Window { buffer_index, .. } => vec![*buffer_index],
+            Self::Horizontal {
+                top: one,
+                bottom: two,
+                ..
+            }
+            | Self::Vertical {
+                left: one,
+                right: two,
+                ..
+            } => [one.buffers(), two.buffers()].concat(),
+        }
+    }
+}
+
+impl WindowManagerSnapshot {
+    /// Leaves out the windows of buffers that are not saved, and gives their room to the
+    /// others. Without any other window, this stays as it is.
+    pub(crate) fn retain(self, keep: impl Fn(usize) -> bool) -> Self {
+        let before = self.root.buffers();
+        let before = before.iter().take(self.active_window_id);
+        let active = before.filter(|buffer| keep(**buffer)).count();
+        let Some(root) = self.root.clone().retain(&keep) else {
+            return self;
+        };
+        Self {
+            active_window_id: active.min(root.buffers().len() - 1),
+            root,
+        }
+    }
+
+    pub(crate) fn active_buffer(&self) -> Option<usize> {
+        self.root.buffers().get(self.active_window_id).copied()
+    }
+}
+
 impl Split {
     /// Creates a new window split
     pub fn new_window(buffer_index: usize, position: Point, size: (usize, usize)) -> Self {
@@ -1412,8 +1478,43 @@ impl WindowManager {
     }
 
     fn split_active(&mut self, new_buffer_index: usize, axis: DividerAxis) -> Option<()> {
+        let active = self.active_window_id;
+        self.split_leaf(active, new_buffer_index, axis)?;
+        self.set_active(active + 1);
+        crate::log!(
+            "Split {axis:?}, active window {} with buffer {new_buffer_index}",
+            self.active_window_id
+        );
+        Some(())
+    }
+
+    /// Splits the window at a tree-order index, side by side if `beside`, and leaves the
+    /// active window active. The new window follows it in tree order.
+    pub fn split_behind(
+        &mut self,
+        index: usize,
+        new_buffer_index: usize,
+        beside: bool,
+    ) -> Option<()> {
+        let axis = if beside {
+            DividerAxis::Vertical
+        } else {
+            DividerAxis::Horizontal
+        };
+        let active = self.active_window_id;
+        self.split_leaf(index, new_buffer_index, axis)?;
+        self.set_active(active + usize::from(index < active));
+        Some(())
+    }
+
+    fn split_leaf(
+        &mut self,
+        index: usize,
+        new_buffer_index: usize,
+        axis: DividerAxis,
+    ) -> Option<()> {
         let (origin, size) = self.layout_geometry()?;
-        let leaf = Self::leaf_mut(&mut self.root, &mut 0, self.active_window_id)?;
+        let leaf = Self::leaf_mut(&mut self.root, &mut 0, index)?;
         let Split::Window(window) = leaf else {
             return None;
         };
@@ -1442,11 +1543,6 @@ impl WindowManager {
             },
         };
         self.root.layout(origin, size);
-        self.set_active(self.active_window_id + 1);
-        crate::log!(
-            "Split {axis:?}, active window {} with buffer {new_buffer_index}",
-            self.active_window_id
-        );
         Some(())
     }
 

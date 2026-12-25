@@ -138,6 +138,13 @@ jobs:
         with:
           toolchain: stable
 
+      - name: Install Zig for the terminal engine
+        # macOS links a prebuilt library instead.
+        if: runner.os != 'macOS'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -184,6 +191,11 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+
+      - name: Install Zig for the terminal engine
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
@@ -345,6 +357,13 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Install Zig for the terminal engine
+        # macOS links a prebuilt library instead.
+        if: runner.os != 'macOS'
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
       - name: Cache Rust release build artifacts
         uses: Swatinem/rust-cache@v2
         with:
@@ -356,7 +375,7 @@ jobs:
           cache-directories: ${{ runner.os == 'Windows' && 'target' || '' }}
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --features terminal --target ${{ matrix.target }}
 
       - name: Verify Intel macOS binary
         if: matrix.target == 'x86_64-apple-darwin'
@@ -380,6 +399,11 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Zig for the terminal engine
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
