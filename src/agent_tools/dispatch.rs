@@ -232,14 +232,11 @@ fn list_file_paths(
     let mut entries = 0_usize;
     let started = Instant::now();
     let mut truncated = false;
-    for entry in WalkBuilder::new(root)
-        .follow_links(false)
-        .hidden(false)
-        .filter_entry(|entry| {
-            !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
-        })
-        .build()
-    {
+    let mut builder = WalkBuilder::new(root);
+    builder.follow_links(false).hidden(false);
+    for entry in crate::local_walk::walk(builder, root, true, |entry| {
+        !crate::workspace_access::is_vcs_metadata_path(Path::new(entry.file_name()))
+    }) {
         if cancelled.load(Ordering::Relaxed) {
             anyhow::bail!("agent turn was cancelled");
         }

@@ -12,6 +12,8 @@ use std::{
 
 use path_absolutize::Absolutize;
 
+use crate::local_paths::local_path;
+
 /// Returns the ASCII-lowercased extension for language and server selection.
 pub fn normalized_extension(file: &str) -> Option<String> {
     Path::new(file)
@@ -241,6 +243,60 @@ pub(crate) fn git_checkout_root(directory: &Path) -> Option<&Path> {
         .find(|ancestor| ancestor.join(".git").exists())
 }
 
+/// The Git directory of a checkout, if it is local.
+pub(crate) fn git_directory(checkout: &Path) -> Option<PathBuf> {
+    let marker = checkout.join(".git");
+    if marker.is_dir() {
+        return Some(marker);
+    }
+    let pointer = std::fs::read_to_string(&marker).ok()?;
+    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
+    local_path(Path::new(target), checkout)
+}
+
+/// What the worktrees of a repository share, if it is local.
+pub(crate) fn git_common_directory(git_directory: &Path) -> Option<PathBuf> {
+    match std::fs::read_to_string(git_directory.join("commondir")) {
+        Ok(target) => local_path(Path::new(target.trim()), git_directory),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(git_directory.to_owned()),
+        Err(_) => None,
+    }
+}
+
+/// Whether Git may run in `directory`, and its exclude lists count: every repository that
+/// Git can find from there is local. Also true without one.
+///
+/// Git goes on to the next folder up when a `.git` is not a repository, so all of them
+/// count. A folder without a `.git` can be a repository itself. In a checkout, that is
+/// only a part of the project.
+pub(crate) fn git_stays_local(directory: &Path) -> bool {
+    let Ok(directory) = std::path::absolute(directory) else {
+        return false;
+    };
+    let mut in_checkout = false;
+    directory.ancestors().all(|folder| {
+        if folder.join(".git").exists() {
+            in_checkout = true;
+            return has_local_repository(folder);
+        }
+        // A `HEAD` can be a link that names a branch without commits.
+        let has = |part: &str| folder.join(part).symlink_metadata().is_ok();
+        let is_repository = has("HEAD") && (has("commondir") || has("objects"));
+        !is_repository || (in_checkout && git_common_directory(folder).is_some())
+    })
+}
+
+/// Whether `folder` is a checkout with a local repository, or none at all.
+pub(crate) fn is_local_checkout(folder: &Path) -> bool {
+    !folder.join(".git").exists() || has_local_repository(folder)
+}
+
+fn has_local_repository(checkout: &Path) -> bool {
+    git_directory(checkout)
+        .and_then(|directory| git_common_directory(&directory))
+        .is_some()
+}
+
 /// Prefer the whole checkout over a nested language project. A language
 /// server can fall back to the editor cwd, even for a file outside it.
 pub(crate) fn file_workspace_root(
@@ -342,6 +398,73 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `//tmp/x` is the same place as `/tmp/x` here, written like a share.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_file_names_a_local_repository() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (checkout, git) = (folder.join("checkout"), folder.join("repo/worktrees/one"));
+        let source = checkout.join("src");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&git).unwrap();
+        assert!(git_stays_local(&source), "no repository");
+
+        let point_to = |target: &str| {
+            std::fs::write(checkout.join(".git"), format!("gitdir: {target}\n")).unwrap();
+        };
+        for own in ["../repo/worktrees/one", git.to_str().unwrap()] {
+            point_to(own);
+            assert!(git_directory(&checkout).unwrap().is_dir(), "{own}");
+            assert!(git_stays_local(&source), "{own}");
+        }
+        std::fs::write(git.join("commondir"), "../..\n").unwrap();
+        assert!(git_stays_local(&source));
+
+        std::fs::write(git.join("commondir"), format!("/{}\n", folder.display())).unwrap();
+        assert_eq!(git_common_directory(&git), None);
+        assert!(!git_stays_local(&source));
+
+        std::fs::remove_file(git.join("commondir")).unwrap();
+        point_to(&format!("/{}", git.display()));
+        assert_eq!(git_directory(&checkout), None);
+        assert!(!git_stays_local(&source));
+
+        // Git goes on to the checkout around a `.git` that is no repository.
+        std::fs::create_dir(source.join(".git")).unwrap();
+        assert!(!git_stays_local(&source));
+        point_to(git.to_str().unwrap());
+        assert!(git_stays_local(&source));
+    }
+
+    #[test]
+    fn a_folder_of_a_project_is_no_repository() {
+        let project = tempfile::tempdir().unwrap();
+        let folder = project.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::create_dir(project.path().join(".git")).unwrap();
+        std::fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert!(git_stays_local(&folder), "one file");
+        for part in ["objects", "commondir"] {
+            std::fs::write(folder.join(part), "../.git\n").unwrap();
+            assert!(!git_stays_local(&folder), "{part}");
+            assert!(git_stays_local(project.path()));
+            std::fs::remove_file(folder.join(part)).unwrap();
+        }
+        std::fs::write(folder.join("commondir"), b"\xff\n").unwrap();
+        assert_eq!(git_common_directory(&folder), None);
+        std::fs::remove_file(folder.join("commondir")).unwrap();
+
+        // Worktrees can be in the folder of the repository that they belong to.
+        std::fs::create_dir(folder.join("objects")).unwrap();
+        let worktree = folder.join("one");
+        std::fs::create_dir_all(folder.join("worktrees/one")).unwrap();
+        std::fs::create_dir(&worktree).unwrap();
+        std::fs::write(worktree.join(".git"), "gitdir: ../worktrees/one\n").unwrap();
+        std::fs::write(folder.join("worktrees/one/commondir"), "../..\n").unwrap();
+        assert!(git_stays_local(&worktree));
+    }
 
     #[test]
     fn file_workspace_prefers_the_nearest_checkout_including_worktrees() {

@@ -118,6 +118,24 @@ pub(crate) fn resolve_agent_tool_path_kind(
     is_dir: bool,
     allow_sensitive_paths: bool,
 ) -> anyhow::Result<PathBuf> {
+    resolve_agent_path(root, path, |_| is_dir, allow_sensitive_paths)
+}
+
+/// For a path in the workspace that can be a file or a directory.
+pub(crate) fn resolve_agent_file_or_directory(
+    root: &Path,
+    path: &str,
+    allow_sensitive_paths: bool,
+) -> anyhow::Result<PathBuf> {
+    resolve_agent_path(root, path, Path::is_dir, allow_sensitive_paths)
+}
+
+fn resolve_agent_path(
+    root: &Path,
+    path: &str,
+    is_dir: impl FnOnce(&Path) -> bool,
+    allow_sensitive_paths: bool,
+) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(!path.is_empty(), "editor tool path cannot be empty");
     let path = Path::new(path);
     let path = if path.is_absolute() {
@@ -167,7 +185,7 @@ pub(crate) fn resolve_agent_tool_path_kind(
         "editor tool path is a sensitive file; set [agent] allow_sensitive_paths = true to opt in"
     );
     anyhow::ensure!(
-        !agent_context_path_is_ignored(&normalized, root, is_dir),
+        !agent_context_path_is_ignored(&normalized, root, is_dir(&normalized)),
         "editor tool path is ignored by the workspace"
     );
     Ok(normalized)
@@ -335,4 +353,28 @@ fn read_file_at(directory: &File, relative: &str, limit: usize) -> Result<Option
         return Ok(None);
     };
     Ok(String::from_utf8(bytes).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_or_directory_has_to_be_in_the_workspace() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let looked = |_: &Path| -> bool { panic!("only for a path in the workspace") };
+        for path in ["//host.example/share/plugin", "../plugin", "/plugin"] {
+            assert!(
+                resolve_agent_path(&root, path, looked, false).is_err(),
+                "{path}"
+            );
+        }
+
+        fs::create_dir(root.join("plugin")).unwrap();
+        let inside = resolve_agent_file_or_directory(&root, "plugin", false).unwrap();
+        assert_eq!(inside, root.join("plugin"));
+        fs::write(root.join(".gitignore"), "plugin/\n").unwrap();
+        assert!(resolve_agent_file_or_directory(&root, "plugin", false).is_err());
+    }
 }

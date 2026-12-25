@@ -29,7 +29,7 @@ use std::{
     cmp::Reverse,
     collections::{HashMap, VecDeque},
     io::{self, BufRead as _, BufReader, Read as _, Seek as _, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Instant, SystemTime},
 };
@@ -41,6 +41,7 @@ use crate::{
     config::{PickerIconStyle, PickerIconsConfig, PickerInputPosition},
     highlighter::{style_info_to_highlight_spans, HighlightSpan, Highlighter, LanguageRegistry},
     keyboard::is_word_backspace,
+    local_paths::local_path,
     plugin_contract::dialogs::{PickerCallback, PickerHandle},
     theme::{SelectionForegroundPriority, Style, Theme, Tone},
     ui::RenderBuffer,
@@ -48,6 +49,7 @@ use crate::{
         byte_to_char, char_slice, delete_last_word, display_width, fit_display_width,
         is_printable_ascii, truncate_display_width,
     },
+    utils::get_workspace_path,
 };
 
 use super::{
@@ -2780,7 +2782,7 @@ impl Picker {
         let override_contents = self.location_preview_overrides.get(path);
         let metadata = override_contents
             .is_none()
-            .then(|| std::fs::metadata(path).ok())
+            .then(|| std::fs::metadata(preview_file(path)?).ok())
             .flatten();
         let modified = metadata
             .as_ref()
@@ -3700,7 +3702,15 @@ fn read_location_window(
     Ok((text, None, source_offset))
 }
 
+/// Files on this computer and on the project's own share have a preview. Others show when
+/// the user opens them.
+fn preview_file(path: &str) -> Option<PathBuf> {
+    local_path(Path::new(path), &get_workspace_path())
+}
+
 fn open_location_preview(path: &str) -> io::Result<std::fs::File> {
+    let file = preview_file(path)
+        .ok_or_else(|| io::Error::other("it is on another computer. Open it to see it"))?;
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -3709,7 +3719,7 @@ fn open_location_preview(path: &str) -> io::Result<std::fs::File> {
 
         options.custom_flags(nix::libc::O_NONBLOCK);
     }
-    let file = options.open(path)?;
+    let file = options.open(file)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -7202,6 +7212,27 @@ mod tests {
             .any(|line| line.starts_with("line 5119 ")));
         assert!(!preview.text.contains("location preview scan exceeds"));
         assert!(preview.text.len() <= super::MAX_UNFOCUSED_PREVIEW_BYTES as usize);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_locations_have_a_preview() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "contents\n").unwrap();
+        let path = file.path().to_str().unwrap();
+        let editor = test_editor();
+        let picker = Picker::new(/*title*/ None, &editor, &[], /*id*/ None);
+        assert_eq!(
+            &*picker.location_preview(path, None, 0, 8).text,
+            "contents\n"
+        );
+        // The same file here, written like a share.
+        let preview = picker.location_preview(&format!("/{path}"), None, 0, 8);
+        assert!(
+            preview.text.contains("on another computer"),
+            "{}",
+            preview.text
+        );
     }
 
     #[test]

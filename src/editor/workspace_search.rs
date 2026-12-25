@@ -15,10 +15,18 @@ use tokio::sync::Mutex;
 use super::{PluginRequest, RequestId, Runtime};
 use red_workspace_search::{Outcome, SearchMatch, WorkspaceSearch};
 
-#[derive(Default)]
 pub(super) struct Service {
     engine: Arc<Mutex<WorkspaceSearch>>,
     pending: HashMap<RequestId, Pending>,
+}
+
+impl Default for Service {
+    fn default() -> Self {
+        Self {
+            engine: Arc::new(Mutex::new(crate::local_walk::content_search())),
+            pending: HashMap::new(),
+        }
+    }
 }
 
 struct Pending {

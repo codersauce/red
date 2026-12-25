@@ -476,9 +476,11 @@ fn parse_document(contents: &str, base: &Path) -> BTreeMap<usize, ImageRef> {
                 break;
             };
             if let ImageSource::File(path) = &image.source {
-                if !path.is_absolute() {
-                    image.source = ImageSource::File(base.join(path));
-                }
+                // Any other than a local file stays as it is written.
+                let Some(path) = crate::local_paths::local_path(path, base) else {
+                    continue;
+                };
+                image.source = ImageSource::File(path);
             }
             images.insert(index, image);
         }
@@ -767,6 +769,47 @@ mod tests {
         assert!(parse_image_line("![alt](pic.png) trailing").is_none());
         assert!(parse_image_line("![alt][ref]").is_none());
         assert!(parse_image_line("```").is_none());
+    }
+
+    #[test]
+    fn a_document_shows_local_pictures() {
+        let base = Path::new("docs");
+        for line in [
+            r"![x](//host.example/share/a.png)",
+            r"![x](\\host.example\share\a.png)",
+            r"![x](/\host.example/share/a.png)",
+            r"![x](\/host.example/share/a.png)",
+            r"![x](</%5Chost.example/share/a.png>)",
+            r"![x](\\?\UNC\host.example\share\a.png)",
+            r"![x](\??\UNC\host.example\share\a.png)",
+            r"![x](file:////host.example/share/a.png)",
+            r"![x](file:///%5Chost.example/share/a.png)",
+            r#"<img src="//host.example/share/a.png">"#,
+            r"<img src=\\host.example\share\a.png>",
+            r#"<p><img src="/\host.example/share/a.png"></p>"#,
+        ] {
+            assert!(parse_document(line, base).is_empty(), "{line}");
+        }
+        let own = parse_document("![x](a.png)\n\n![x](../b.png)", base);
+        let own: Vec<_> = own.into_values().map(|image| image.source).collect();
+        assert_eq!(
+            own,
+            ["docs/a.png", "docs/../b.png"].map(|file| ImageSource::File(file.into()))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_document_on_a_share_shows_the_pictures_of_that_share() {
+        let base = Path::new(r"\\host.example\share\docs");
+        let document = "![x](a.png)\n\n![x](//HOST.example/share/b.png)\n\n\
+                        ![x](//host.example/other/c.png)\n\n![x](//other.example/share/d.png)";
+        let own = parse_document(document, base);
+        let own: Vec<_> = own.into_values().map(|image| image.source).collect();
+        assert_eq!(
+            own,
+            [base.join("a.png"), "//HOST.example/share/b.png".into()].map(ImageSource::File)
+        );
     }
 
     #[test]

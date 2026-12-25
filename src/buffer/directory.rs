@@ -44,22 +44,18 @@ pub(crate) fn scan(
 
     let mut builder = ignore::WalkBuilder::new(scan_path);
     builder
-        .max_depth(Some(1))
         .hidden(false)
         .ignore(filtered)
         .git_ignore(filtered)
         .git_global(filtered)
-        .git_exclude(filtered)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            !filtered
-                || entry.depth() == 0
-                || !matches!(entry.file_name().to_str(), Some(".git" | ".bare"))
-        });
+        .follow_links(false);
+    let listed = crate::local_walk::list(builder, scan_path, filtered, move |entry| {
+        !filtered || !matches!(entry.file_name().to_str(), Some(".git" | ".bare"))
+    });
 
     let mut entries = Vec::new();
     let mut scan_error = None;
-    for result in builder.build() {
+    for result in listed {
         let entry = match result {
             Ok(entry) if entry.depth() > 0 => entry,
             Ok(_) => continue,
@@ -126,5 +122,25 @@ mod tests {
                 "kind": "file"
             }])
         );
+    }
+
+    #[test]
+    fn a_listing_uses_the_excludes_of_a_local_repository() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (checkout, git) = (folder.join("checkout"), folder.join("git"));
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir_all(git.join("info")).unwrap();
+        std::fs::write(git.join("commondir"), ".\n").unwrap();
+        std::fs::write(git.join("info/exclude"), "excluded\n").unwrap();
+        std::fs::write(checkout.join("excluded"), "").unwrap();
+        // `//tmp/x` is the same place here, written like a share.
+        for (slash, listed) in [("", 0), ("/", 1)] {
+            let pointer = format!("gitdir: {slash}{}\n", git.display());
+            std::fs::write(checkout.join(".git"), pointer).unwrap();
+            let (entries, error) = scan(&checkout, &checkout, true);
+            assert!(error.is_none(), "{error:?}");
+            assert_eq!(entries.len(), listed, "{entries:?}");
+        }
     }
 }

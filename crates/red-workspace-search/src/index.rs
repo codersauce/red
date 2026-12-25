@@ -11,7 +11,7 @@ use crate::stamp::Stamp;
 use anyhow::Result;
 use fff_search::bigram_filter::{BigramFilter, BigramIndexBuilder};
 
-use crate::{Query, Visibility};
+use crate::{Checkouts, Query, Visibility, is_no_repository, walk::walk};
 
 const INDEX_FILES: usize = 8192;
 const INDEX_BYTES: usize = 64 * 1024 * 1024;
@@ -39,7 +39,12 @@ impl Drop for Build {
 }
 
 impl Cache {
-    pub(super) fn get(&mut self, root: &Path, visibility: Visibility) -> Result<Option<&Index>> {
+    pub(super) fn get(
+        &mut self,
+        root: &Path,
+        visibility: Visibility,
+        checkouts: Checkouts,
+    ) -> Result<Option<&Index>> {
         if let Some(build) = &self.building {
             if build.root != root || build.visibility != visibility {
                 build.cancel.store(true, Ordering::Release);
@@ -71,7 +76,7 @@ impl Cache {
             std::thread::Builder::new()
                 .name("workspace-content-index".into())
                 .spawn(move || {
-                    let _ = sender.send(Index::build(&scan_root, visibility, &signal));
+                    let _ = sender.send(Index::build(&scan_root, visibility, checkouts, &signal));
                 })?;
             self.building = Some(Build {
                 root,
@@ -100,13 +105,21 @@ impl Index {
                 && self.built.elapsed() >= Duration::from_secs(2))
     }
 
-    fn build(root: &Path, visibility: Visibility, cancel: &AtomicBool) -> Option<Self> {
+    fn build(
+        root: &Path,
+        visibility: Visibility,
+        checkouts: Checkouts,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
         let builder = BigramIndexBuilder::new(INDEX_FILES);
         let skip = BigramIndexBuilder::new(INDEX_FILES);
         let mut files = HashMap::new();
         let mut bytes_read = 0;
         let mut bytes = Vec::new();
-        for entry in visibility.walker(root).build().take(INDEX_FILES).flatten() {
+        let excludes = !visibility.ignored && (checkouts.around)(root);
+        let walker = visibility.walker(root, excludes);
+        let entries = walk(walker, checkouts.folders(excludes), is_no_repository);
+        for entry in entries.take(INDEX_FILES).flatten() {
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }

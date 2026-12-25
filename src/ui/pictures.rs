@@ -6,7 +6,7 @@
 
 use std::{
     collections::HashMap,
-    path::{Component, Path, PathBuf, Prefix},
+    path::{Path, PathBuf},
 };
 
 use pulldown_cmark::{Event, Parser, Tag};
@@ -18,6 +18,7 @@ use super::markdown::{
 use crate::{
     agent_images::AttachedImages,
     images::{raster, CellPixels, ImageSource, PixelSize},
+    local_paths::local_path,
     unicode_utils::display_width,
 };
 
@@ -164,33 +165,9 @@ fn local_file(destination: &str, base: &Path) -> Option<ImageSource> {
     } else {
         crate::utils::expand_user_path(&crate::utils::percent_decode(destination)).ok()?
     };
-    local_path(&path, base).map(ImageSource::File)
-}
-
-/// `path` as an absolute path, unless it leads to another computer. Windows
-/// connects to one as soon as Red looks at such a file.
-fn local_path(path: &Path, base: &Path) -> Option<PathBuf> {
-    // `//server/share`, where Windows takes both slashes in any mix.
-    let text = path.to_string_lossy();
-    let mut start = text.chars();
-    let mut slash = || matches!(start.next(), Some('/' | '\\'));
-    if slash() && slash() {
-        return None;
-    }
-    let path = base.join(path);
-    // Of anything but a drive, only the one that the workspace itself is on.
-    let local = other_than_drive(&path).is_none_or(|prefix| Some(prefix) == other_than_drive(base));
-    (local && path.is_absolute()).then_some(path)
-}
-
-/// The share or device that a Windows path starts with.
-fn other_than_drive(path: &Path) -> Option<Prefix<'_>> {
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) => {
-            Some(prefix.kind()).filter(|kind| !matches!(kind, Prefix::Disk(_)))
-        }
-        _ => None,
-    }
+    local_path(&path, base)
+        .filter(|path| path.is_absolute())
+        .map(ImageSource::File)
 }
 
 /// What stands for a picture that has no description.

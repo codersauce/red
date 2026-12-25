@@ -294,6 +294,9 @@ async fn felix_git_hunks(file: &str, rope: ropey::Rope) -> Option<Vec<crate::edi
         .ok()?;
     let parent = path.parent()?;
     let name = path.file_name()?.to_str()?;
+    if !crate::utils::git_stays_local(parent) {
+        return None;
+    }
     let mut cmd = tokio::process::Command::new("git");
     cmd.current_dir(parent)
         .args(["cat-file", "--filters", &format!("HEAD:./{name}")]);

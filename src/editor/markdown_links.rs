@@ -11,7 +11,8 @@ use super::{render_buffer::RenderBuffer, Action, Editor, Mode, Runtime};
 use crate::{
     buffer::{Buffer, BufferId},
     config::MarkdownLinkSplitFocus,
-    utils::normalized_file_path,
+    local_paths::local_path,
+    utils::{expand_user_path, get_workspace_path, normalized_file_path},
     window::{JumpList, WindowId},
 };
 
@@ -288,13 +289,24 @@ impl Editor {
         }
     }
 
-    /// Whether the link under the cursor opens another program, such as the browser.
-    pub(super) fn link_leaves_editor(&self) -> bool {
-        self.prepare_markdown_link()
-            .is_ok_and(|link| matches!(link.destination, PreparedDestination::External(_)))
+    /// Where the link under the cursor leads, if that is out of the editor or to another
+    /// computer. The text of the link is enough to tell.
+    pub(super) fn link_leads_away(&self) -> Option<&'static str> {
+        let path = match self.markdown_link_target().ok()? {
+            Target::External(_) => return Some("This link opens outside of red."),
+            Target::Local { path, .. } => expand_user_path(&path).ok()?,
+        };
+        let document = self.current_buffer().file.as_deref();
+        let document = document.and_then(|file| normalized_file_path(file).ok());
+        let base = document.as_deref().and_then(Path::parent);
+        let base = base.map_or_else(get_workspace_path, Path::to_path_buf);
+        local_path(&path, &base)
+            .is_none()
+            .then_some("This link leads to another computer.")
     }
 
-    fn prepare_markdown_link(&self) -> anyhow::Result<PreparedLink> {
+    /// What the link under the cursor names.
+    fn markdown_link_target(&self) -> anyhow::Result<Target> {
         if self.mode != Mode::Normal {
             bail!("Follow link is available in Normal mode");
         }
@@ -308,7 +320,12 @@ impl Editor {
         let document = self.current_buffer();
         let byte = document.position_to_byte_idx(self.cursor_text_position());
         let index = self.markdown_link_index(document)?;
-        let (path, position) = match Target::parse(index.destination_at(byte)?)? {
+        Target::parse(index.destination_at(byte)?)
+    }
+
+    fn prepare_markdown_link(&self) -> anyhow::Result<PreparedLink> {
+        let document = self.current_buffer();
+        let (path, position) = match self.markdown_link_target()? {
             Target::Local { path, position } => (path, position),
             Target::External(url) => {
                 return Ok(PreparedLink {
