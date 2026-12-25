@@ -28672,7 +28672,8 @@ impl Editor {
     ///
     /// Earlier logical lines may leave only one screen row for the final line.
     /// Scroll those rows away until its last segment appears or the cursor's
-    /// segment reaches the top of the viewport.
+    /// segment is the first one. Rows of a comment above it don't count, because
+    /// they leave together with the line's first segment.
     fn reveal_last_wrapped_line(&mut self, line_index: usize, display_col: usize, height: usize) {
         if line_index != self.last_navigable_line() {
             return;
@@ -28683,7 +28684,7 @@ impl Editor {
                 break;
             };
             let layout = self.layout_for_window(window);
-            let Some(cursor_segment) = layout.rows.iter().find(|segment| {
+            let Some(cursor_index) = layout.rows.iter().position(|segment| {
                 segment.line == line_index && segment.contains_cursor_col(display_col)
             }) else {
                 break;
@@ -28692,7 +28693,7 @@ impl Editor {
                 .rows
                 .iter()
                 .any(|segment| segment.line == line_index && segment.last_segment);
-            if last_segment_visible || cursor_segment.row == 0 {
+            if last_segment_visible || cursor_index == 0 {
                 break;
             }
             if !self.scroll_wrapped_viewport_down_one_screen_line() {
@@ -28763,28 +28764,19 @@ impl Editor {
                     .saturating_mul(width);
             }
         } else {
-            let mut visible = false;
-            if let Some(window) = self.window_manager.active_window() {
-                let layout = self.layout_for_window(window);
-                visible = layout
-                    .rows
-                    .iter()
-                    .any(|segment| segment.line == buffer_line);
-            }
-
-            if !visible {
-                self.ensure_wrapped_cursor_segment_visible(1);
-                if !self.visible_cursor_segment(buffer_line, display_col) {
-                    self.window_mut().vtop = buffer_line;
-                    let target_segment = display_col / width;
-                    self.window_mut().skipcol = target_segment
-                        .saturating_sub(height.saturating_sub(1))
-                        .saturating_mul(width);
-                }
+            self.ensure_wrapped_cursor_segment_visible(1);
+            if !self.visible_cursor_segment(buffer_line, display_col) {
+                self.window_mut().vtop = buffer_line;
+                let target_segment = display_col / width;
+                self.window_mut().skipcol = target_segment
+                    .saturating_sub(height.saturating_sub(1))
+                    .saturating_mul(width);
             }
         }
 
         self.window_mut().cy = buffer_line.saturating_sub(self.window().vtop);
+        // A comment above the line takes rows that the steps above don't count.
+        self.ensure_wrapped_cursor_segment_visible(1);
         self.reveal_last_wrapped_line(buffer_line, display_col, height);
     }
 

@@ -30,6 +30,8 @@ pub(super) struct InlineCompletionState {
     prompts: VecDeque<CopilotEvent>,
     pub(super) sign_in: Option<Arc<Mutex<CopilotSignInModel>>>,
     setup_hint_checked: bool,
+    /// When Copilot's program was last looked for, for the hint, and its name.
+    program_checked: Option<(Instant, String)>,
 }
 
 pub(super) struct Suggestion {
@@ -415,6 +417,23 @@ impl Editor {
         crate::utils::find_executable(&self.config.copilot.command).is_some()
     }
 
+    /// Looks for the program at most once a second, or at once when its name has changed.
+    /// This runs after every key, and the search visits every folder of `PATH`.
+    fn copilot_program_appeared(&mut self) -> bool {
+        const INTERVAL: Duration = Duration::from_secs(1);
+        let command = &self.config.copilot.command;
+        if self
+            .inline_completion
+            .program_checked
+            .as_ref()
+            .is_some_and(|(time, name)| name == command && time.elapsed() < INTERVAL)
+        {
+            return false;
+        }
+        self.inline_completion.program_checked = Some((Instant::now(), command.clone()));
+        self.copilot_executable_available()
+    }
+
     fn mark_copilot_setup_hint_seen(&mut self) {
         self.inline_completion.setup_hint_checked = true;
         if let Err(error) = self.preferences.mark_copilot_setup_hint_seen() {
@@ -715,7 +734,7 @@ impl Editor {
             && self.current_dialog.is_none()
             && self.last_error.is_none()
             && self.copilot_file_allowed()
-            && self.copilot_executable_available()
+            && self.copilot_program_appeared()
         {
             self.mark_copilot_setup_hint_seen();
             self.set_legacy_message(Some(
