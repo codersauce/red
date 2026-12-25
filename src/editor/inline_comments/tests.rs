@@ -705,6 +705,31 @@ fn inline_comments_reveal_the_actual_wrapped_cursor_segment() {
 }
 
 #[test]
+fn a_comment_above_a_long_line_keeps_the_cursor_in_view() {
+    let mut lost = Vec::new();
+    for (length, after) in [(90, ""), (90, "three\nfour\n"), (600, ""), (600, "three\n")] {
+        let text = format!("one\ntwo\n{}\n{after}", "x".repeat(length));
+        for height in [6, 12] {
+            let mut editor = editor(&text, 30, height, true);
+            editor.window_mut().cy = 2;
+            editor.set_inline_comment("A comment that takes several rows of the screen.");
+            for top in 0..=2 {
+                for column in [0, 1, 40, length / 2, length - 1] {
+                    editor.test_set_viewport_cursor(top, column, 2 - top);
+                    editor.window_mut().skipcol = 0;
+                    editor.ensure_cursor_visible();
+                    assert_eq!(editor.buffer_line(), 2);
+                    if !editor.visible_cursor_segment(2, column) {
+                        lost.push((length, after, height, top, column));
+                    }
+                }
+            }
+        }
+    }
+    assert!(lost.is_empty(), "{lost:#?}");
+}
+
+#[test]
 fn clearing_inline_comments_preserves_cursor_near_eof() {
     let mut editor = editor("alpha\nbeta\ngamma\ndelta\nepsilon\n", 40, 6, false);
     let focused = editor.window_mut();
