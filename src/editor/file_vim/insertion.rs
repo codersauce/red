@@ -49,6 +49,8 @@ pub(super) struct TypedText {
     /// The text that Vimlet would repeat.
     recorded: String,
     left: String,
+    /// Whether the command opened a line for the text. Each copy of a count gets its own.
+    opens_line: bool,
     /// Whether every further round of a count deletes what the round before it typed.
     restarts_line: bool,
     /// Whether older text was deleted, which happens only once.
@@ -118,10 +120,48 @@ impl TypedText {
             if matches!(transaction, Transaction::Begin | Transaction::BreakInsert) {
                 *self = Self::default();
             }
+            if !inserting && *transaction == Transaction::Begin {
+                self.opens_line = replacements.iter().any(|edit| edit.text.contains('\n'));
+            }
             if inserting && matches!(transaction, Transaction::Begin | Transaction::Continue) {
                 self.note_key(replacements, edits, cursor);
             }
         }
+    }
+
+    /// What the copies of a count should be. None if they don't look as expected.
+    fn correct_count(&self, copies: &str) -> Option<String> {
+        let line_break = if self.opens_line { "\n" } else { "" };
+        let recorded = format!("{line_break}{}", self.recorded);
+        let count = copies.len() / recorded.len();
+        if copies != recorded.repeat(count) {
+            return None;
+        }
+        if self.deleted_older || self.restarts_line && !self.opens_line {
+            return Some(String::new());
+        }
+        Some(format!("{line_break}{}", self.left).repeat(count))
+    }
+
+    /// What a further row of a block should get. None if it doesn't look as expected.
+    fn correct_row(&self, row: &str) -> Option<String> {
+        let blanks = |text: &str| text.len() - text.trim_start_matches(' ').len();
+        // Spaces before the text align the row, and the ones after it are the rest of a tab.
+        // If the text itself is only spaces, it doesn't matter where they are split.
+        let padding = if blanks(&self.recorded) == self.recorded.len() {
+            0
+        } else {
+            blanks(row).checked_sub(blanks(&self.recorded))?
+        };
+        let (padding, text) = row.split_at(padding);
+        let tail = text.strip_prefix(&self.recorded)?;
+        if !tail.bytes().all(|byte| byte == b' ') {
+            return None;
+        }
+        if self.left.is_empty() {
+            return Some(String::new());
+        }
+        Some(format!("{padding}{}{tail}", self.left))
     }
 
     /// Corrects the copies that Vimlet adds when an insertion with a count or in a block ends.
@@ -139,20 +179,23 @@ impl TypedText {
         if unchanged || self.recorded.is_empty() || replacements.is_empty() {
             return;
         }
-        let own_line = format!("\n{}", self.recorded);
+        let mut corrected = false;
         replacements.retain_mut(|copies| {
             let counted = copies.range.start.0 == at;
-            let own_lines = counted && copies.text.starts_with(&own_line);
-            if counted && (self.deleted_older || self.restarts_line && !own_lines)
-                || self.left.is_empty() && !own_lines
-            {
-                return false;
-            }
-            copies.text = copies.text.replace(&self.recorded, &self.left);
-            true
+            let text = if counted {
+                self.correct_count(&copies.text)
+            } else {
+                self.correct_row(&copies.text)
+            };
+            let Some(text) = text else {
+                return true;
+            };
+            corrected |= counted;
+            copies.text = text;
+            !copies.text.is_empty()
         });
         // For a count, the cursor ends on the last character of the last copy.
-        if cursor.0 > at || replacements.is_empty() {
+        if corrected || replacements.is_empty() {
             let copies = replacements
                 .iter()
                 .find(|copies| copies.range.start.0 == at);

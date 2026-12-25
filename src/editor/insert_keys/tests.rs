@@ -575,6 +575,236 @@ async fn a_long_pasted_line_is_deleted_at_once() {
 }
 
 #[tokio::test]
+async fn corrected_copies_keep_what_surrounds_them_as_in_neovim() {
+    // Rows of different lengths, with tabs and with characters of several bytes.
+    const BLOCK: &str = "foo bar baz qux\nab\nx\ty\naé日 bar baz\nfoo\tbar\tq\n";
+    const LINES: &str = "foo bar\nbelow\n";
+    for (text, cursor, keys, expected, at) in [
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA   x<C-w><BS><Esc>",
+            "foo bar   baz qux|ab       |x\ty    |aé日 ba  r baz|foo\tbar  \tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA   x<C-w><BS>Z<Esc>",
+            "foo bar  Z baz qux|ab       Z|x\ty    Z|aé日 ba  Zr baz|foo\tbar  Z\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA    xy<C-w><BS><BS><Esc>",
+            "foo bar   baz qux|ab       |x\ty    |aé日 ba  r baz|foo\tbar  \tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA ab<C-w><C-w><Esc>",
+            "foo bar baz qux|ab|x\ty|aé日 bar baz|foo\tbar\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jAaa a<C-w><BS><Esc>",
+            "foo baraa baz qux|ab     aa|x\ty  aa|aé日 baaar baz|foo\tbaraa\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jAabab x<C-w><BS><BS><Esc>",
+            "foo baraba baz qux|ab     aba|x\ty  aba|aé日 baabar baz|foo\tbaraba\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jAaaaa.b<C-w><BS><Esc>",
+            "foo baraaaa baz qux|ab     aaaa|x\ty  aaaa|aé日 baaaaar baz|foo\tbaraaaa\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jAé日é x<C-w><BS><BS><Esc>",
+            "foo baré日 baz qux|ab     é日|x\ty  é日|aé日 baé日r baz|foo\tbaré日\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA  é x<C-w><BS><Esc>",
+            "foo bar  é baz qux|ab       é|x\ty    é|aé日 ba  ér baz|foo\tbar  é\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA<C-r>t y<C-w><Esc>",
+            "foo barx\ty  baz qux|ab     x\ty |x\ty  x\ty |aé日 bax\ty r baz|foo\tbarx\ty \tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 6),
+            "<C-v>4jA<C-r>t y<C-w><BS><BS><Esc>",
+            "foo barx\t baz qux|ab     x\t|x\ty  x\t|aé日 bax\tr baz|foo\tbarx\t\tq",
+            (0, 6),
+        ),
+        (
+            BLOCK,
+            (0, 4),
+            "<C-v>4jI   x<C-w><BS><Esc>",
+            "foo   bar baz qux|ab|x\t  y|aé日   bar baz|foo\t  bar\tq",
+            (0, 4),
+        ),
+        (
+            BLOCK,
+            (0, 1),
+            "<C-v>4jA   x<C-w><BS><Esc>",
+            "fo  o bar baz qux|ab  |x     y|aé  日 bar baz|fo  o\tbar\tq",
+            (0, 1),
+        ),
+        (
+            BLOCK,
+            (0, 1),
+            "<C-v>4jA  <C-u>  x<C-w><Esc>",
+            "fo  o bar baz qux|ab  |x     y|aé  日 bar baz|fo  o\tbar\tq",
+            (0, 1),
+        ),
+        (
+            BLOCK,
+            (0, 1),
+            "<C-v>jAaa a<C-w><BS><Esc>jj02.",
+            "foaao bar baz qux|abaa|xaa\ty|aaaé日 bar baz|foo\tbar\tq",
+            (2, 0),
+        ),
+        (
+            BLOCK,
+            (0, 1),
+            "<C-v>jA   x<C-w><BS><Esc>jj03.",
+            "fo  o bar baz qux|ab  |x  \ty|a  é日 bar baz|foo\tbar\tq",
+            (2, 0),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3i   x<C-w><BS><Esc>",
+            "foo       bar|below",
+            (0, 8),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3A   x<C-w><BS><Esc>",
+            "foo bar      |below",
+            (0, 12),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3Aaa a<C-w><BS><Esc>",
+            "foo baraaaaaa|below",
+            (0, 12),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3Aabab x<C-w><BS><BS><Esc>",
+            "foo barabaabaaba|below",
+            (0, 15),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3Aé日é x<C-w><BS><BS><Esc>",
+            "foo baré日é日é日|below",
+            (0, 12),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3o<CR>x<C-w><Esc>",
+            "foo bar|||||||below",
+            (6, 0),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "2o<CR>x<C-w>y<Esc>",
+            "foo bar||y||y|below",
+            (4, 0),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "2o<CR>x<C-w>y<Esc>.",
+            "foo bar||y||y||y||y|below",
+            (8, 0),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3o<CR>xy<C-w><BS><Esc>",
+            "foo bar||||below",
+            (3, 0),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "2Aaa a<C-w><BS><Esc>j3.",
+            "foo baraaaa|belowaaaaaa",
+            (1, 10),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "2oé日 x<C-w><BS><Esc>3.",
+            "foo bar|é日|é日|é日|é日|é日|below",
+            (5, 1),
+        ),
+        (
+            LINES,
+            (0, 3),
+            "3i<C-r>t y<C-w><BS><Esc>",
+            "foox\tyx\tyx\ty bar|below",
+            (0, 11),
+        ),
+        (
+            LINES,
+            (0, 5),
+            "3ia<CR><CR>x<C-w><BS>b<Esc>",
+            "foo ba|ba|ba|bar|below",
+            (3, 0),
+        ),
+        (
+            LINES,
+            (0, 5),
+            "4i<CR><CR>x<C-w><BS><Esc>",
+            "foo b||||ar|below",
+            (4, 0),
+        ),
+        (
+            LINES,
+            (0, 5),
+            "4i<CR><CR>x<C-w><Esc>",
+            "foo b||||||||ar|below",
+            (8, 0),
+        ),
+    ] {
+        let mut editor = editor(text, cursor);
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor), (expected.to_string(), at), "{keys}");
+    }
+}
+
+#[tokio::test]
 async fn counts_and_dot_repeat_what_is_left_as_in_neovim() {
     // `<Long>` is a paste of 101 characters.
     let cases = [
