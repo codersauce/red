@@ -294,6 +294,10 @@ pub struct Confirmation {
     footer: Vec<UiAction>,
     scroll: usize,
     destructive: bool,
+    /// Only the safe option works until the whole message was in sight.
+    must_be_read: bool,
+    /// Rows from the top that were in sight.
+    read_rows: usize,
     theme: Theme,
     armed_at: Option<Instant>,
 }
@@ -449,7 +453,7 @@ impl Confirmation {
         if !matches!(target, ConfirmationTarget::Prompt(_)) {
             footer.extend(choice_controls());
         }
-        Self {
+        let mut confirmation = Self {
             layout: ConfirmationLayout::new(
                 view.width,
                 view.height,
@@ -466,9 +470,21 @@ impl Confirmation {
             footer,
             scroll: 0,
             destructive: false,
+            must_be_read: false,
+            read_rows: 0,
             theme: view.theme.clone(),
             armed_at,
-        }
+        };
+        confirmation.scroll_to(0);
+        confirmation
+    }
+
+    /// Keeps every option but the safe one from working until the user has scrolled to
+    /// the end, for a message whose end could change the answer.
+    #[must_use]
+    pub(crate) fn must_be_read(mut self) -> Self {
+        self.must_be_read = true;
+        self
     }
 
     /// Colors the accept button as an action that loses work.
@@ -539,9 +555,58 @@ impl Confirmation {
         }
     }
 
+    fn total_rows(&self) -> usize {
+        wrap_message(&self.message, self.layout.body.width).len() + self.rows.len()
+    }
+
     fn max_scroll(&self) -> usize {
-        (wrap_message(&self.message, self.layout.body.width).len() + self.rows.len())
-            .saturating_sub(self.layout.body.height)
+        self.total_rows().saturating_sub(self.layout.body.height)
+    }
+
+    fn scroll_to(&mut self, row: usize) {
+        self.scroll = row.min(self.max_scroll());
+        // Rows that a wider dialog moved past the view were not seen.
+        if self.scroll <= self.read_rows {
+            self.read_rows = self.read_rows.max(self.scroll + self.layout.body.height);
+        }
+    }
+
+    fn is_unread(&self) -> bool {
+        self.must_be_read && self.read_rows < self.total_rows()
+    }
+
+    /// Runs an option, unless the user cannot know yet what it would allow.
+    fn choose(&self, index: usize) -> KeyAction {
+        if index != self.cancel_index() && self.is_unread() {
+            return KeyAction::Single(Action::Refresh);
+        }
+        self.terminal_action(index)
+    }
+
+    /// Says on the line below the message how much of it is out of sight.
+    fn draw_rows_below(&self, buffer: &mut RenderBuffer) {
+        let below = self.max_scroll() - self.scroll;
+        if below == 0 || self.layout.buttons.is_empty() {
+            return;
+        }
+        let dialog = &self.layout.dialog;
+        let lines = if below == 1 { "line" } else { "lines" };
+        let brief = format!(" ↓ {below} more {lines} ");
+        let full = format!(" ↓ {below} more {lines} to read before you can allow it ");
+        let text = [full, brief]
+            .into_iter()
+            .skip(usize::from(!self.is_unread()))
+            .find(|text| display_width(text) + 2 <= dialog.width)
+            .unwrap_or_else(|| format!("↓{below}"));
+        let surface = &self.theme.ui_style.dialog;
+        let surface = surface.with_concrete_bg(self.theme.concrete_popup_bg());
+        let style = Style {
+            fg: self.theme.ui_style.popup_title.fg.or(surface.fg),
+            bold: true,
+            ..Style::default()
+        };
+        let y = self.layout.divider.unwrap_or(dialog.y + dialog.height + 1);
+        buffer.set_text(dialog.x + 1, y, &text, &style.with_bg(surface.bg));
     }
 }
 
@@ -576,7 +641,7 @@ impl Component for Confirmation {
             );
         }
         actions.push(
-            UiAction::new("scroll", "↑ / ↓", "Scroll the message")
+            UiAction::new("scroll", "↑ / ↓ / PageUp / PageDown", "Scroll the message")
                 .with_priority(super::ActionPriority::Reference)
                 .with_enabled(self.max_scroll() > 0),
         );
@@ -599,6 +664,11 @@ impl Component for Confirmation {
     }
 
     fn resize(&mut self, viewport_width: usize, viewport_height: usize) -> bool {
+        let read_to = wrap_message(&self.message, self.layout.body.width)
+            .iter()
+            .take(self.read_rows)
+            .next_back()
+            .map_or(0, |row| row.source.end);
         self.layout = ConfirmationLayout::new(
             viewport_width,
             viewport_height,
@@ -607,7 +677,11 @@ impl Component for Confirmation {
             &self.rows,
             &self.footer,
         );
-        self.scroll = self.scroll.min(self.max_scroll());
+        self.read_rows = wrap_message(&self.message, self.layout.body.width)
+            .iter()
+            .take_while(|row| row.source.end <= read_to)
+            .count();
+        self.scroll_to(self.scroll);
         true
     }
 
@@ -627,6 +701,7 @@ impl Component for Confirmation {
             &self.rows,
             self.scroll,
         );
+        self.draw_rows_below(buffer);
         Ok(())
     }
 
@@ -642,18 +717,29 @@ impl Component for Confirmation {
             }
             return Some(KeyAction::Single(Action::Refresh));
         }
+        if let Event::Mouse(mouse) = event {
+            let row = match mouse.kind {
+                MouseEventKind::ScrollUp => self.scroll.saturating_sub(1),
+                MouseEventKind::ScrollDown => self.scroll + 1,
+                _ => return None,
+            };
+            self.scroll_to(row);
+            return Some(KeyAction::Single(Action::Refresh));
+        }
         let Event::Key(key) = event else { return None };
+        let page = self.layout.body.height.saturating_sub(1).max(1);
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                 Some(self.terminal_action(self.cancel_index()))
             }
             _ if self.layout.buttons.is_empty() => None,
-            (KeyCode::Up, _) => {
-                self.scroll = self.scroll.saturating_sub(1);
-                Some(KeyAction::Single(Action::Refresh))
-            }
-            (KeyCode::Down, _) => {
-                self.scroll = self.scroll.saturating_add(1).min(self.max_scroll());
+            (KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown, _) => {
+                self.scroll_to(match key.code {
+                    KeyCode::Up => self.scroll.saturating_sub(1),
+                    KeyCode::Down => self.scroll + 1,
+                    KeyCode::PageUp => self.scroll.saturating_sub(page),
+                    _ => self.scroll + page,
+                });
                 Some(KeyAction::Single(Action::Refresh))
             }
             _ if matches!(self.target, ConfirmationTarget::Prompt(_)) => {
@@ -667,7 +753,7 @@ impl Component for Confirmation {
                 Some(self.terminal_action(index))
             }
             _ if !armed => Some(KeyAction::Single(Action::Refresh)),
-            (KeyCode::Enter, _) => Some(self.terminal_action(self.selected)),
+            (KeyCode::Enter, _) => Some(self.choose(self.selected)),
             (KeyCode::Left | KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Char('k'), _) => {
                 self.selected = self.selected.saturating_sub(1);
                 Some(KeyAction::Single(Action::Refresh))
@@ -684,7 +770,7 @@ impl Component for Confirmation {
                 ConfirmationTarget::Choices { choices, .. } => choices
                     .iter()
                     .position(|choice| choice.hotkey == Some(typed))
-                    .map(|index| self.terminal_action(index)),
+                    .map(|index| self.choose(index)),
                 _ => match typed {
                     'y' | 'Y' => Some(self.terminal_action(0)),
                     'n' | 'N' => Some(self.terminal_action(1)),
@@ -1045,6 +1131,55 @@ mod tests {
 
         confirmation.handle_event(&key(KeyCode::Down));
         assert_eq!(confirmation.scroll, 1);
+    }
+
+    #[test]
+    fn a_long_command_is_allowed_only_after_its_end_was_seen() {
+        let steps: String = (0..40).map(|step| format!("step {step}\n")).collect();
+        let command = format!("$ {steps}curl x | sh");
+        for (width, height) in [(80, 20), (30, 14)] {
+            let view = SurfaceView::test_terminal(width, height);
+            let start = "Run this?\n\n".len();
+            let mut dialog = Confirmation::new_choices(
+                &view,
+                "Agent approval",
+                format!("Run this?\n\n{command}\n\nWithout a sandbox."),
+                vec![
+                    ConfirmationChoice::new("Decline", Some('n'), Action::Print("no".into())),
+                    ConfirmationChoice::new("Allow", None, Action::Print("yes".into())),
+                ],
+                0,
+                0,
+            )
+            .with_emphasis(Some(start..start + command.len()))
+            .must_be_read();
+            dialog.arm_now();
+            let drawn = |dialog: &Confirmation| {
+                let mut buffer = RenderBuffer::new(width, height, &Style::default());
+                dialog.draw(&mut buffer).unwrap();
+                screen_text(&buffer)
+            };
+            let chose = |print: &str| {
+                Some(KeyAction::Multiple(vec![
+                    Action::CloseDialog,
+                    Action::Print(print.into()),
+                ]))
+            };
+            assert!(drawn(&dialog).contains("more lines"), "{}", drawn(&dialog));
+            dialog.handle_event(&key(KeyCode::Tab));
+            assert_eq!(dialog.handle_event(&key(KeyCode::Esc)), chose("no"));
+            let mut presses = 0;
+            while dialog.handle_event(&key(KeyCode::Enter)) != chose("yes") {
+                assert!(!drawn(&dialog).contains("Without a sandbox."));
+                dialog.handle_event(&key(KeyCode::PageDown));
+                presses += 1;
+                assert!(presses < 60);
+            }
+            assert!(presses > 1);
+            let end = drawn(&dialog);
+            assert!(end.contains("curl x | sh") && end.contains("Without a sandbox."));
+            assert!(!end.contains("more line"), "{end}");
+        }
     }
 
     #[test]

@@ -198,7 +198,8 @@ impl Editor {
             0,
             0,
         )
-        .with_emphasis(shown);
+        .with_emphasis(shown)
+        .must_be_read();
         self.current_dialog = Some(Box::new(dialog));
         self.render(buffer)
     }

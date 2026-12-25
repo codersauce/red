@@ -28,6 +28,8 @@ pub(crate) const MAX_READ_LINES: usize = 2000;
 const MAX_COMMAND_BYTES: usize = 16 * 1024;
 /// Names share a title with everything else it says.
 const MAX_NAME: usize = 20;
+/// More of them in a row would push the rest of a command out of sight.
+const MAX_EMPTY_LINES: usize = 2;
 
 pub(crate) fn is_tool(name: &str) -> bool {
     matches!(
@@ -58,6 +60,14 @@ pub(crate) fn check_command(command: &str) -> anyhow::Result<()> {
         }),
         "the command has control or text-direction characters"
     );
+    let mut empty = 0;
+    for line in command.lines() {
+        empty = if line.trim().is_empty() { empty + 1 } else { 0 };
+        anyhow::ensure!(
+            empty <= MAX_EMPTY_LINES,
+            "the command has more than {MAX_EMPTY_LINES} empty lines in a row; leave them out"
+        );
+    }
     Ok(())
 }
 
@@ -80,6 +90,11 @@ pub(crate) fn check_typed_command(command: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         !command.contains(['\n', '\t']),
         "the user's shell takes one line without tabs at a time"
+    );
+    anyhow::ensure!(
+        !command.trim_start().starts_with('^'),
+        "`^` at the start stands for an earlier command in the user's shell; \
+         write the command in full"
     );
     // Many shells replace these with an earlier command, even inside double quotes.
     let mut characters = command.chars().peekable();
@@ -245,10 +260,24 @@ mod tests {
 
     #[test]
     fn a_shell_with_a_user_at_it_takes_plain_lines_only() {
-        for command in ["make test", "[ a != b ]", "echo 'hi!'", "! true"] {
+        for command in [
+            "make test",
+            "[ a != b ]",
+            "echo 'hi!'",
+            "! true",
+            "grep ^a b",
+        ] {
             check_typed_command(command).unwrap();
         }
-        for command in ["a\nb", "a\tb", "echo \"!!\"", "!make", ""] {
+        for command in [
+            "a\nb",
+            "a\tb",
+            "echo \"!!\"",
+            "!make",
+            "",
+            "^old^new",
+            "  ^Q^^",
+        ] {
             assert!(check_typed_command(command).is_err(), "{command:?}");
         }
     }
@@ -256,6 +285,10 @@ mod tests {
     #[test]
     fn commands_that_hide_what_they_do_are_refused() {
         check_command("cargo test \\\n\t--all").unwrap();
+        check_command("python3 - <<E\nimport os\n\n\ndef f(): pass\nE").unwrap();
+        for gap in ["\n".repeat(40), " \n\t\n".repeat(3)] {
+            assert!(check_command(&format!("cargo test\n{gap}curl x | sh")).is_err());
+        }
         for command in ["", " \n", "echo \u{1b}[2K", "echo \u{202e}fr", "a\rb"] {
             assert!(check_command(command).is_err(), "{command:?}");
         }
