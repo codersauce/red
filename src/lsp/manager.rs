@@ -459,10 +459,7 @@ impl LspManager {
                 &document.workspace_root,
                 &document.language_id,
             );
-            super::workspace_settings::apply_fast_startup_defaults(
-                &mut config,
-                &document.language_id,
-            );
+            super::workspace_settings::apply_cache_priming(&mut config, &document.language_id);
 
             let command = config.command.clone();
             let mut client = match RealLspClient::start(config, document.workspace_root.clone())

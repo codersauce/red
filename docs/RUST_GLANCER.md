@@ -70,8 +70,8 @@ startup diagnostics disabled. Glancer itself defaults both to disabled. Set
 server restarts. See upstream's
 [configuration guide](https://rust-glancer.github.io/docs/usage/CONFIGURE.html).
 
-Red's automatic rust-analyzer cache-priming and `.vscode/settings.json` rustfmt
-settings apply only to recognized rust-analyzer launches, including
+Red's handling of the rust-analyzer `cachePriming` option and of `.vscode/settings.json`
+rustfmt settings applies only to recognized rust-analyzer launches, including
 `rustup run <toolchain> rust-analyzer`. They are not added to Glancer or arbitrary
 wrapper commands. Explicit server options are preserved.
 
