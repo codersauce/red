@@ -414,14 +414,14 @@ go on typing in your file, Flare waits with its remaining steps until you are ba
 Flare uses the agent you [configured](#agent-workflow), with a small model. With your
 question it sends:
 
-- the layout of your windows and panels, the mode, the cursor's line, and whether a menu is open
+- the layout of your windows and panels, the mode, and whether a menu is open
 - names of files and terminals, and the name of your shell, such as `fish`
 - the commands and their shortcuts
 - these settings: `theme`, `editing_model`, `wrap`, `relative_line_numbers`,
   `mouse_scroll_lines`, `scrolloff`, `wrap_window_navigation`, `show_diagnostics`, and
   `prefix` and `scrollback_lines` under `[terminal]`
-- what the last request did, and after a restart of its process the question and answer
-  before this one
+- what the last request did, with the line and the file it went to
+- after a restart of its process, the question and answer before this one
 
 It never sends what is in your files or terminals. It leaves out names such as `.env` and
 `id_rsa`, unless `allow_sensitive_paths = true` under `[agent]`.

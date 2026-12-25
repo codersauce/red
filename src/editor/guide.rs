@@ -1608,7 +1608,7 @@ impl Editor {
             self.note_guide_fact(waits_for_choice(title));
             // Said already.
             let rest = std::mem::take(&mut self.guide.approved);
-            self.note_skipped(rest.into_iter());
+            self.note_skipped(rest);
             self.guide.last_effect = self.guide_effects();
             return Ok(());
         }
