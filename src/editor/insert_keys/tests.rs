@@ -329,6 +329,20 @@ async fn the_keys_work_at_every_cursor() {
 }
 
 #[tokio::test]
+async fn each_cursor_stops_where_its_own_register_row_starts() {
+    let mut editor = editor("one two\none two\n", (0, 0));
+    editor
+        .registers
+        .insert('b', Content::blockwise("X\nYZ\n".into()));
+    type_keys(&mut editor, "<C-n><C-n>a<C-r>b").await;
+    assert_eq!(outcome(&editor).0, "oneX two|oneYZ two");
+    type_keys(&mut editor, "<C-w>").await;
+    assert_eq!(outcome(&editor).0, "one two|one two");
+    type_keys(&mut editor, "<C-w>").await;
+    assert_eq!(outcome(&editor).0, " two| two");
+}
+
+#[tokio::test]
 async fn the_keys_work_when_something_else_changed_the_text() {
     let mut editor = editor(TEXT, (1, 8));
     type_keys(&mut editor, "iab").await;
@@ -435,6 +449,49 @@ async fn a_long_pasted_line_is_deleted_at_once() {
     assert_eq!(editor.current_buffer().contents(), TEXT);
     type_keys(&mut editor, "ab<Esc>").await;
     assert_eq!(outcome(&editor).0.split('|').nth(1), Some("foo bar abbaz"));
+    // Dot repeats only what is left, also at the start of a line.
+    type_keys(&mut editor, "j0.").await;
+    assert_eq!(
+        outcome(&editor).0,
+        "above word|foo bar abbaz|abbelow text qq"
+    );
+}
+
+#[tokio::test]
+async fn dot_repeats_a_change_whose_long_text_was_deleted() {
+    let mut editor = editor(TEXT, (1, 4));
+    type_keys(&mut editor, "cwone ").await;
+    editor
+        .test_execute_event(Event::Paste("x".repeat(5_000)))
+        .await
+        .unwrap();
+    type_keys(&mut editor, "<C-w>two<Esc>j0.").await;
+    assert_eq!(
+        outcome(&editor).0,
+        "above word|foo one two baz|one two text qq"
+    );
+}
+
+#[tokio::test]
+async fn a_picker_keeps_its_own_keys_in_insert_mode() {
+    let mut editor = editor(TEXT, (1, 8));
+    type_keys(&mut editor, "i").await;
+    editor
+        .test_execute_production_action(Action::CommandPalette)
+        .await
+        .unwrap();
+    assert!(editor.current_dialog.is_some());
+    // Ctrl-j moves down. Enter would run the selected command and close the picker.
+    for keys in ["<C-j>", "<C-h>", "<C-m>", "<C-i>"] {
+        let key = Event::Key(KeyEvent::new(
+            KeyCode::Char(keys.chars().nth(3).unwrap()),
+            KeyModifiers::CONTROL,
+        ));
+        assert!(editor.insert_key_alias(&key).is_none(), "{keys}");
+    }
+    type_keys(&mut editor, "<C-j>").await;
+    assert!(editor.current_dialog.is_some());
+    assert_eq!(editor.current_buffer().contents(), TEXT);
 }
 
 #[tokio::test]

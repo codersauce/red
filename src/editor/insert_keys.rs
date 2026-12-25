@@ -1,7 +1,7 @@
 //! Vim's Insert-mode keys that delete backwards or insert a register.
 //!
-//! Text that the running insertion typed is taken back one character at a time, so dot, counts
-//! and the rows of a block insertion repeat what is left. Older text and registers with whole
+//! Text that the running insertion typed is taken back as with Backspace, so dot, counts and
+//! the rows of a block insertion repeat what is left. Older text and registers with whole
 //! lines or blocks are edits of their own, which dot makes again at the new place.
 
 use super::{
@@ -30,6 +30,8 @@ pub(super) enum Backwards {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum InsertEdit {
     Delete(Backwards),
+    /// Takes back this many typed characters at once.
+    TakeBack(usize),
     /// Whole lines, which go above the line of the cursor.
     Lines(String),
     /// The rows of a block, which go to the column of the cursor.
@@ -52,10 +54,14 @@ impl Editor {
     /// The key that `Ctrl-h`, `Ctrl-j`, `Ctrl-m` or `Ctrl-i` stands for, unless it is mapped.
     pub(super) fn insert_key_alias(&self, event: &Event) -> Option<Event> {
         let Event::Key(key) = event else { return None };
-        // Helix has its own meanings for these keys.
+        // Helix and dialogs such as pickers have their own meanings for these keys.
         if !self.inline_editor_focused()
             || key.modifiers != KeyModifiers::CONTROL
             || self.config.editing_model != EditingModel::Vim
+            || self
+                .current_dialog
+                .as_ref()
+                .is_some_and(|dialog| !dialog.allows_event_passthrough())
         {
             return None;
         }
@@ -186,9 +192,8 @@ impl Editor {
             return Ok(());
         };
         if self.file_insertion_is_running() {
-            let typed = start.is_some_and(|start| target >= start);
-            if typed && self.take_back_typed_text(target, buffer, runtime).await? {
-                return Ok(());
+            if start.is_some_and(|start| target >= start) {
+                return self.take_back_typed_text(target, buffer, runtime).await;
             }
             return self
                 .run_insert_edit(InsertEdit::Delete(kind), buffer, runtime)
@@ -318,6 +323,14 @@ impl Editor {
                 if start.is_some_and(|start| start.line == target.line && target < start) {
                     self.insert_entry_cursor = Some(self.cursor_snapshot());
                 }
+            }
+            InsertEdit::TakeBack(characters) => {
+                let cursor = self.cursor_text_position();
+                let end = self.current_buffer().position_to_char_idx(cursor);
+                let start = end.saturating_sub(*characters);
+                let target = self.current_buffer().char_idx_to_position(start);
+                self.replace_range(TextRange::new(target, cursor), "");
+                self.move_to_insert_text_position(target);
             }
             InsertEdit::Lines(text) => {
                 let line = self.buffer_line();

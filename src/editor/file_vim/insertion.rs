@@ -8,7 +8,7 @@ use vimlet::{Binding, Command, HostCommand, Input, Key, Lifecycle, Mode};
 const FIRST_EDIT: u64 = 16;
 
 /// The longest typed text that is taken back one character at a time.
-const LONGEST_TYPED_TEXT: usize = 1000;
+const LONGEST_TYPED_TEXT: usize = 100;
 
 /// The edits that recorded insertions refer to.
 #[derive(Default)]
@@ -71,27 +71,31 @@ impl Editor {
     }
 
     /// Deletes back to `target`, which lies in text that the insertion typed.
-    /// Returns false if that text is too long, such as a pasted file.
     pub(in crate::editor) async fn take_back_typed_text(
         &mut self,
         target: TextPosition,
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<()> {
         let cursor = self.cursor_text_position();
-        if cursor.line == target.line && cursor.character - target.character > LONGEST_TYPED_TEXT {
-            self.file_vim.restart_insertion();
-            return Ok(false);
+        let file = self.current_buffer();
+        let characters = file.position_to_char_idx(cursor) - file.position_to_char_idx(target);
+        // Counts and the rows of a block repeat only text and Backspace.
+        let once = self.file_vim.insertion_count <= 1 && self.file_vim.block_insertion().is_none();
+        if once && characters > LONGEST_TYPED_TEXT {
+            return self
+                .run_insert_edit(InsertEdit::TakeBack(characters), buffer, runtime)
+                .await;
         }
         loop {
             let cursor = self.cursor_text_position();
             if cursor <= target {
-                return Ok(true);
+                return Ok(());
             }
             self.drive_file_vim(Input::key(Key::Backspace), None, buffer, runtime)
                 .await?;
             if self.cursor_text_position() >= cursor {
-                return Ok(true);
+                return Ok(());
             }
         }
     }
@@ -128,7 +132,7 @@ impl Editor {
     ) -> anyhow::Result<()> {
         let copies = match edit {
             InsertEdit::Lines(_) => self.file_vim.insertion_count,
-            InsertEdit::Delete(_) | InsertEdit::Block(_) => 1,
+            InsertEdit::Delete(_) | InsertEdit::TakeBack(_) | InsertEdit::Block(_) => 1,
         };
         // Such an edit belongs to one place. It can't be repeated for a count or in the
         // other rows of a block.

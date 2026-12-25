@@ -124,8 +124,9 @@ pub(super) struct MultiCursorSession {
     selections: SelectionSet,
     extend_selections: Option<Vec<MultiCursorSelection>>,
     occurrence_navigation: bool,
-    /// How many characters each cursor has typed in this insertion.
-    typed: usize,
+    /// How many characters each cursor has typed in this insertion, in the order of
+    /// `selections`. A missing entry is zero.
+    typed: Vec<usize>,
 }
 
 impl MultiCursorSession {
@@ -393,7 +394,7 @@ impl Editor {
             phase: MultiCursorPhase::Selecting,
             extend_selections: Some(extend_selections),
             occurrence_navigation: true,
-            typed: 0,
+            typed: Vec::new(),
             selections,
         });
         true
@@ -494,7 +495,7 @@ impl Editor {
                 selections,
                 extend_selections: None,
                 occurrence_navigation: false,
-                typed: 0,
+                typed: Vec::new(),
             });
         }
 
@@ -812,7 +813,7 @@ impl Editor {
         }
         if let Some(session) = self.multi_cursor.as_mut() {
             session.phase = MultiCursorPhase::Inserting;
-            session.typed = 0;
+            session.typed.clear();
         }
         self.mode = super::Mode::Insert;
         self.insert_entry_cursor = None;
@@ -849,9 +850,6 @@ impl Editor {
         }
         let targets = self.cursor_selections().selected_ranges();
         self.replace_multi_cursor_targets(targets, text);
-        if let Some(session) = self.multi_cursor.as_mut() {
-            session.typed += text.chars().count();
-        }
         self.move_to_active_multi_cursor(true);
         true
     }
@@ -860,13 +858,7 @@ impl Editor {
     pub(super) fn insert_register_at_multi_cursors(&mut self, content: &Content) {
         let targets = self.cursor_selections().selected_ranges();
         let pieces = content_pieces(content, targets.len());
-        let length = pieces.first().map_or(0, |piece| piece.chars);
-        let equal = pieces.len() == targets.len() && pieces.iter().all(|p| p.chars == length);
         self.apply_multi_cursor_replacements(targets, pieces, Placement::Insert);
-        if let Some(session) = self.multi_cursor.as_mut() {
-            // Without a common length, a deletion has no common place to stop.
-            session.typed = if equal { session.typed + length } else { 0 };
-        }
         self.move_to_active_multi_cursor(true);
     }
 
@@ -874,13 +866,15 @@ impl Editor {
     pub(super) fn delete_backwards_at_multi_cursors(&mut self, kind: Backwards) {
         let typed = self
             .current_multi_cursor()
-            .map_or(0, |session| session.typed);
+            .map_or(&[][..], |session| &session.typed);
         let buffer = self.current_buffer();
         let targets = self
             .cursor_selections()
             .ranges()
-            .map(|cursor| {
+            .enumerate()
+            .map(|(index, cursor)| {
                 let end = cursor.start;
+                let typed = typed.get(index).copied().unwrap_or_default();
                 let start = buffer.char_idx_to_position(end.saturating_sub(typed));
                 let target = self
                     .backwards_target(kind, buffer.char_idx_to_position(end), Some(start))
@@ -888,19 +882,7 @@ impl Editor {
                 CharRange::new(target, end)
             })
             .collect();
-        self.delete_multi_cursor_targets(targets);
-    }
-
-    fn delete_multi_cursor_targets(&mut self, targets: Vec<CharRange>) {
-        let removed = targets
-            .iter()
-            .map(|range| range.end - range.start)
-            .max()
-            .unwrap_or_default();
         self.replace_multi_cursor_targets(targets, "");
-        if let Some(session) = self.multi_cursor.as_mut() {
-            session.typed = session.typed.saturating_sub(removed);
-        }
         self.move_to_active_multi_cursor(true);
     }
 
@@ -913,7 +895,8 @@ impl Editor {
             .ranges()
             .map(|cursor| CharRange::new(self.before_multi_cursor(cursor.start), cursor.start))
             .collect();
-        self.delete_multi_cursor_targets(targets);
+        self.replace_multi_cursor_targets(targets, "");
+        self.move_to_active_multi_cursor(true);
         true
     }
 
@@ -1149,6 +1132,21 @@ impl Editor {
             .map(|(index, range)| (index, range, pieces.next()))
             .collect::<Vec<_>>();
         order.sort_by_key(|(_, range, _)| range.start);
+        // A target that starts before its cursor deletes what that cursor has typed.
+        let mut typed: Vec<usize> = self
+            .current_multi_cursor()
+            .map_or_else(Vec::new, |session| {
+                session
+                    .selections
+                    .ranges()
+                    .zip(&targets)
+                    .enumerate()
+                    .map(|(index, (cursor, target))| {
+                        let typed = session.typed.get(index).copied().unwrap_or_default();
+                        typed.saturating_sub(cursor.start.saturating_sub(target.start))
+                    })
+                    .collect()
+            });
         let mut updated = targets;
         let mut edits = Vec::with_capacity(order.len());
         let mut shift = 0isize;
@@ -1162,6 +1160,9 @@ impl Editor {
                 covered = target.end;
                 edits.push((target.text_range(self.current_buffer()), piece.text));
                 updated[index] = placement.range(start, piece);
+                if let Some(typed) = typed.get_mut(index) {
+                    *typed += piece.chars;
+                }
                 shift += piece.chars as isize - (target.end - target.start) as isize;
             } else {
                 // A short block register leaves the unmatched source intact.
@@ -1188,7 +1189,16 @@ impl Editor {
                 .windows(2)
                 .filter(|p| p[0] != p[1])
                 .count();
-            updated.dedup();
+            let mut cursors: Vec<_> = updated.into_iter().zip(typed).collect();
+            // Cursors that meet go on as one, which has typed what the last one did.
+            cursors.dedup_by(|next, kept| {
+                let meet = next.0 == kept.0;
+                if meet {
+                    kept.1 = next.1;
+                }
+                meet
+            });
+            (updated, typed) = cursors.into_iter().unzip();
         }
         let revision = self.current_buffer().revision();
         let session = self
@@ -1196,6 +1206,7 @@ impl Editor {
             .as_mut()
             .expect("current multi-cursor session");
         session.revision = revision;
+        session.typed = typed;
         session.selections.replace_ranges(updated, active);
         session.extend_selections = None;
         session.occurrence_navigation = false;
