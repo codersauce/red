@@ -26,7 +26,12 @@ blanket access to editor tools nor synthesizes a settings file.
 
 Print mode skips workspace trust. Before starting a conversation Red checks
 Claude's local trust record for the canonical directory up to the repository
-root. For a new workspace, Red returns the terminal to interactive Claude
+root. Claude records the trust of a worktree under its main checkout, so Red
+accepts that record if the main checkout's repository lists a worktree in
+exactly this directory. The project's own `.git` file is not enough. A submodule
+or a worktree of a bare repository needs a record of its own.
+
+For a new workspace, Red returns the terminal to interactive Claude
 Code with `/exit` to run setup without a model turn. The backend checks
 the record again before starting a worker. Catalog discovery remains
 restricted so opening the model picker cannot run repository hooks.

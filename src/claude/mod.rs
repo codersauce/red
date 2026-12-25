@@ -9,6 +9,7 @@ mod session;
 mod terminal;
 #[cfg(all(test, unix))]
 mod tests;
+mod trust;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},

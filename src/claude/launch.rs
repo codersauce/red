@@ -14,7 +14,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::terminal;
+use super::{terminal, trust};
 use crate::{
     agent_backend::types::{EffortOption, ModelInfo, ModelOption, ModelSelection},
     agent_tools::{dispatch::tool_definitions, presentation::label},
@@ -94,16 +94,7 @@ impl Launch {
         let state =
             private_storage::read_json::<Value>(&path, "Claude workspace trust", 16 * 1024 * 1024)?
                 .unwrap_or_default();
-        for root in cwd.ancestors() {
-            if state["projects"][root.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true
-            {
-                return Ok(true);
-            }
-            if root.join(".git").exists() {
-                break;
-            }
-        }
-        Ok(false)
+        Ok(trust::covers(&state["projects"], cwd))
     }
 
     pub async fn start(

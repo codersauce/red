@@ -414,6 +414,39 @@ async fn model_discovery_cannot_authorize_a_native_claude_start_or_resume() {
 }
 
 #[tokio::test]
+async fn claude_starts_in_a_worktree_of_a_trusted_repository() {
+    let mut rig = Rig::configured(false);
+    let root = rig.dir.path().canonicalize().unwrap();
+    let (main, worktree) = (root.join("main"), root.join("worktree"));
+    fs::create_dir(&main).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["commit", "-q", "--allow-empty", "-m", "a"],
+        &["worktree", "add", "-q", "../worktree"],
+    ] {
+        let git = std::process::Command::new("git")
+            .args(["-c", "user.name=a", "-c", "user.email=a@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&main)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "{args:?}");
+    }
+    assert!(rig.backend.new_session(&worktree, None).is_err());
+
+    let trust =
+        json!({ "projects": { main.to_str().unwrap(): { "hasTrustDialogAccepted": true } } });
+    fs::write(root.join("settings/.claude.json"), trust.to_string()).unwrap();
+    rig.backend.new_session(&worktree, None).unwrap();
+    let event = rig.next().await;
+    assert!(
+        matches!(event, Event::Session(SessionEvent::Created { .. })),
+        "{event:?}"
+    );
+}
+
+#[tokio::test]
 async fn claude_retires_reused_approval_ids_and_accepts_claude_bypass_mode() {
     let mut rig = Rig::new();
     let session = rig.open().await;
