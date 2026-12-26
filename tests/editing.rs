@@ -8357,6 +8357,30 @@ async fn dot_joins_as_many_lines_as_the_selection_had() {
     }
 }
 
+#[tokio::test]
+async fn an_operator_in_a_folder_listing_is_refused_and_does_not_wait() {
+    let folder = tempfile::tempdir().unwrap();
+    fs::write(folder.path().join("a.txt"), "one\n").unwrap();
+    let mut h = EditorHarness::with_config(Buffer::new(None, String::new()), default_key_config());
+    let open = Action::OpenFile(folder.path().to_str().unwrap().into());
+    h.execute_action(open).await.unwrap();
+    let listing = h.buffer_contents();
+    assert!(listing.contains("a.txt"), "{listing}");
+    // `x` stands for any key: the first one after an operator belongs to it.
+    for keys in [
+        "dx", "yx", "cx", ">x", "<x", "gqx", "gux", "2dx", "\"adx", "dd", "yiw", "Vdx",
+    ] {
+        type_normal_keys(&mut h, keys).await;
+        type_normal_keys(&mut h, ":").await;
+        h.assert_mode(Mode::Command);
+        h.execute_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+            .await
+            .unwrap();
+        h.assert_mode(Mode::Normal);
+        h.assert_buffer_contents(&listing);
+    }
+}
+
 /// Every key of Visual mode, also one that is added later. The keys after Space open
 /// something, and do not change the text.
 #[tokio::test]
