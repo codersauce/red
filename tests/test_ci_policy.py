@@ -95,7 +95,7 @@ def event(
     }
 
 
-FAST = {"fast_intel": True, "fast_windows": True}
+FAST = {"fast_intel": True, "fast_windows": True, "use_warpbuild": True}
 # Runs that never use WarpBuild.
 OUTSIDERS = {
     "unlisted author": event(author="someone", labels=("ci-fast",)),
@@ -117,6 +117,12 @@ PEOPLE = {
     "someone else pushes to a listed author's PR": event(actor="someone"),
     "manual run": event("workflow_dispatch"),
 }
+FAST_PEOPLE = {
+    "listed author with label": event(labels=("ci-fast",)),
+    "listed author in other case with label": event(author="Also-Listed", labels=("ci-fast",)),
+    "someone else pushes to labeled PR": event(actor="someone", labels=("ci-fast",)),
+    "manual paid opt-in": event("workflow_dispatch", inputs={"use_warpbuild": True}),
+}
 PUSH = {"push": event("push"), "push by someone else": event("push", actor="someone")}
 SCHEDULE = {"schedule": event("schedule", actor="someone")}
 
@@ -133,8 +139,8 @@ def runner(workflow: str, job: str, context: dict[str, object], **matrix: str) -
 
 
 class CiMatrixTest(unittest.TestCase):
-    def test_internal_pull_requests_keep_the_cross_platform_matrix(self) -> None:
-        self.assertEqual(select_mode("pull_request", ["src/main.rs"], "full"), "full")
+    def test_release_pull_requests_keep_the_cross_platform_matrix(self) -> None:
+        self.assertEqual(select_mode("pull_request", ["README.md"], "full", head_ref="release/v1.0.0"), "full")
         for warpbuild, runners in [(set(), list(RUNNERS)), (set(RUNNERS), list(RUNNERS.values()))]:
             matrix = matrix_for("full", warpbuild)["include"]
             self.assertEqual(
@@ -171,14 +177,30 @@ class CiMatrixTest(unittest.TestCase):
             changed = paths_between(base, git("write-tree"), cwd=root)
 
         self.assertCountEqual(changed, ["old.rs", "deleted.rs", "reference.md"])
-        self.assertEqual(select_mode("pull_request", changed, "full"), "full")
+        self.assertEqual(select_mode("pull_request", changed, "full"), "standard")
 
     def test_empty_or_mixed_pull_request_diff_fails_safe(self) -> None:
-        self.assertEqual(select_mode("pull_request", [], "full"), "full")
+        self.assertEqual(select_mode("pull_request", [], "full"), "standard")
         self.assertEqual(
             select_mode("pull_request", ["docs/ci.md", ".github/workflows/ci.yml"], "full"),
-            "full",
+            "standard",
         )
+
+    def test_lean_only_for_felipe_and_small_ordinary_changes(self) -> None:
+        paths = ["src/ui/statusline.rs", "tests/statusline.rs"]
+        owner = {"person": "fcoury", "in_repository": True}
+        self.assertEqual(select_mode("pull_request", paths, "full", **owner), "lean")
+        self.assertEqual(select_mode("pull_request", paths, "full", person="fcoury", in_repository=False), "standard")
+        self.assertEqual(select_mode("pull_request", paths, "full", person="other", in_repository=True), "standard")
+        self.assertEqual(select_mode("pull_request", paths, "full", force_standard=True, **owner), "standard")
+        for risky in ("Cargo.lock", ".github/workflows/ci.yml", "src/clipboard.rs", "src/editor/agent_terminals.rs", "src/buffer.rs", "crates/felix-core/src/lib.rs", "tests/fixtures/example.md"):
+            with self.subTest(risky=risky):
+                self.assertEqual(select_mode("pull_request", paths + [risky], "full", **owner), "standard")
+        self.assertEqual(select_mode("pull_request", [f"src/ui/test{i}.rs" for i in range(9)], "full", **owner), "standard")
+        self.assertEqual(select_mode("pull_request", [], "full", **owner), "standard")
+        self.assertEqual(select_mode("pull_request", paths, "full", head_ref="release/v1.0", **owner), "full")
+        self.assertEqual(matrix_for("lean", set(RUNNERS))["include"], [{"name": "ubuntu-latest", "runner": RUNNERS["ubuntu-latest"]}])
+        self.assertEqual([entry["name"] for entry in matrix_for("standard", set(RUNNERS))["include"]], ["ubuntu-latest", "macos-latest"])
 
     def test_pushes_use_one_linux_smoke_runner(self) -> None:
         self.assertEqual(select_mode("push", [], "full"), "smoke")
@@ -194,27 +216,27 @@ class CiMatrixTest(unittest.TestCase):
 
 class RunnerPolicyTest(unittest.TestCase):
     LINUX = "warp-ubuntu-latest-x64-8x"
-    # Workflow, job, matrix key, GitHub's runner, WarpBuild's runner, and whether pushes
-    # and scheduled runs use it too.
+    # Workflow, job, matrix key, GitHub's runner and opt-in WarpBuild runner.
     JOBS = [
-        ("plugin-check.yml", "rpc-json-workbench", "os", "macos-latest", None, True),
-        ("plugin-check.yml", "lua-author-tools", "os", "macos-latest", None, True),
-        ("plugin-check.yml", "bundled-plugins", "os", "ubuntu-latest", LINUX, False),
-        ("installers.yml", "unix-fixture", "os", "macos-latest", None, True),
-        ("installers.yml", "release-smoke", "os", "macos-15", None, True),
-        ("performance.yml", "navigation", "os", "macos-latest", None, True),
-        ("performance.yml", "navigation", "os", "ubuntu-latest", LINUX, False),
-        ("nix-package.yml", "build", "runner", "macos-15", None, True),
-        ("felix-conformance.yml", "compare", "os", "ubuntu-24.04", LINUX, True),
-        ("felix-conformance.yml", "cm6-cases", "os", "ubuntu-24.04", LINUX, True),
+        ("plugin-check.yml", "rpc-json-workbench", "os", "macos-latest", None),
+        ("plugin-check.yml", "lua-author-tools", "os", "macos-latest", None),
+        ("plugin-check.yml", "bundled-plugins", "os", "ubuntu-latest", LINUX),
+        ("installers.yml", "unix-fixture", "os", "macos-latest", None),
+        ("installers.yml", "release-smoke", "os", "macos-15", None),
+        ("performance.yml", "navigation", "os", "macos-latest", None),
+        ("performance.yml", "navigation", "os", "ubuntu-latest", LINUX),
+        ("nix-package.yml", "build", "runner", "macos-15", None),
+        ("felix-conformance.yml", "compare", "os", "ubuntu-24.04", LINUX),
+        ("felix-conformance.yml", "cm6-cases", "os", "ubuntu-24.04", LINUX),
     ]
 
     def test_test_suite_runners_depend_on_event_and_person(self) -> None:
         everything = set(RUNNERS)
         for contexts, expected in [
-            (PEOPLE, everything),
-            (PUSH, {"ubuntu-latest", "macos-latest"}),
-            (SCHEDULE, {"macos-latest"}),
+            (FAST_PEOPLE, everything),
+            (PEOPLE, set()),
+            (PUSH, set()),
+            (SCHEDULE, set()),
             (OUTSIDERS, set()),
         ]:
             for name, context in contexts.items():
@@ -228,6 +250,7 @@ class RunnerPolicyTest(unittest.TestCase):
                             users=json.loads(context["vars"].get("WARP_USERS") or "[]"),
                             person=pull.get("user", {}).get("login") or github["actor"],
                             in_repository=head == REPOSITORY,
+                            fast_requested=bool(context["inputs"].get("use_warpbuild") or any(label["name"] == "ci-fast" for label in pull.get("labels", []))),
                         ),
                         expected,
                     )
@@ -237,18 +260,21 @@ class RunnerPolicyTest(unittest.TestCase):
         suite = workflow.split("\n  test:\n", 1)[1].split("\n  clippy:\n", 1)[0]
         self.assertIn("runs-on: ${{ matrix.runner }}\n", suite)
         with tempfile.TemporaryDirectory() as directory:
-            for name, context, windows in [
-                ("listed author", event(), RUNNERS["windows-latest"]),
-                ("fork", event(repository="listed/red"), "windows-latest"),
-                ("no list", event(users=None), "windows-latest"),
-                ("manual run", event("workflow_dispatch"), RUNNERS["windows-latest"]),
-                ("schedule", event("schedule"), "windows-latest"),
+            for name, context, expected_runners in [
+                ("listed author default free", event(), ["ubuntu-latest", "macos-latest"]),
+                ("listed author paid opt-in", event(labels=("ci-fast",)), [RUNNERS["ubuntu-latest"], RUNNERS["macos-latest"]]),
+                ("fork with label", event(repository="listed/red", labels=("ci-fast",)), ["ubuntu-latest", "macos-latest"]),
+                ("no list with label", event(users=None, labels=("ci-fast",)), ["ubuntu-latest", "macos-latest"]),
+                ("manual default run", event("workflow_dispatch"), list(RUNNERS)),
+                ("manual paid run", event("workflow_dispatch", inputs={"use_warpbuild": True}), list(RUNNERS.values())),
+                ("schedule", event("schedule"), ["ubuntu-latest", "macos-latest"]),
             ]:
                 with self.subTest(name):
                     settings = {}
-                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY"):
+                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY", "FAST_REQUESTED"):
                         value = re.search(rf" {key}: \$\{{\{{(.*?)\}}\}}", workflow)[1]
-                        settings[key] = evaluate(value, context) or ""
+                        evaluated = evaluate(value, context)
+                        settings[key] = str(evaluated).lower() if isinstance(evaluated, bool) else evaluated or ""
                     output = Path(directory) / "output"
                     output.write_text("")
                     subprocess.run(
@@ -265,15 +291,14 @@ class RunnerPolicyTest(unittest.TestCase):
                         check=True,
                     )
                     matrix = json.loads(output.read_text().split("matrix=", 1)[1])
-                    self.assertEqual(matrix["include"][2]["runner"], windows)
+                    self.assertEqual([entry["runner"] for entry in matrix["include"]], expected_runners)
 
     def test_other_jobs_follow_the_same_rule(self) -> None:
-        for workflow, job, key, system, warp, always in self.JOBS:
+        for workflow, job, key, system, warp in self.JOBS:
             warp = warp or f"warp-{system}-arm64-6x"
             for contexts, expected in [
-                (PEOPLE, warp),
-                ({**PUSH, **SCHEDULE}, warp if always else system),
-                (OUTSIDERS, system),
+                (FAST_PEOPLE, warp),
+                ({**PEOPLE, **PUSH, **SCHEDULE, **OUTSIDERS}, system),
             ]:
                 for name, context in contexts.items():
                     if (workflow, name.split()[0]) == ("performance.yml", "push"):
@@ -291,25 +316,49 @@ class RunnerPolicyTest(unittest.TestCase):
             for system in ("ubuntu-24.04-arm", "macos-15-intel", "windows-latest"):
                 with self.subTest(workflow=workflow, job=job, system=system):
                     self.assertEqual(
-                        runner(workflow, job, event(), **{key: system}), system
+                        runner(workflow, job, event(labels=("ci-fast",)), **{key: system}), system
                     )
 
     def test_normal_pull_requests_do_not_wait_for_an_intel_mac(self) -> None:
         text = (WORKFLOWS / "plugin-check.yml").read_text(encoding="utf-8")
         job = text.split("\n  lua-author-tools:\n", 1)[1]
         systems = re.search(r" os: >-\s*\$\{\{(.*?)\}\}", job, re.DOTALL)[1]
-        for name, branch, intel in [
-            ("pull_request", "feat/anything", False),
-            ("pull_request", "release/v1.0.0", True),
-            ("schedule", None, True),
-            ("workflow_dispatch", None, True),
+        for name, branch, mode, intel, windows, count in [
+            ("pull_request", "feat/anything", "standard", False, False, 2),
+            ("pull_request", "release/v1.0.0", "full", True, True, 4),
+            ("schedule", None, "standard", True, False, 3),
+            ("workflow_dispatch", None, "full", True, True, 4),
         ]:
             with self.subTest(event=name, branch=branch):
                 context = event(name)
                 context["github"]["head_ref"] = branch
+                context["needs"] = {"scope": {"outputs": {"mode": mode}}}
                 found = evaluate(systems, context)
                 self.assertEqual("macos-15-intel" in found, intel)
-                self.assertEqual(len(found), 4 if intel else 3)
+                self.assertEqual("windows-latest" in found, windows)
+                self.assertEqual(len(found), count)
+
+    def test_windows_matrix_only_for_release_or_manual_full(self) -> None:
+        for workflow, job, axis, windows in [
+            ("ci.yml", "build", "target", "x86_64-pc-windows-msvc"),
+            ("plugin-check.yml", "rpc-json-workbench", "os", "windows-latest"),
+            ("performance.yml", "navigation", "os", "windows-latest"),
+            ("installers.yml", "release-smoke", "os", "windows-latest"),
+        ]:
+            text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
+            block = re.split(r"\n  (?=\S)", text.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+            expression = re.search(rf" {axis}: >-\s*\$\{{\{{(.*?)\}}\}}", block, re.DOTALL)[1]
+            for kind, branch, mode, expected in [
+                ("pull_request", "fix/editor", "standard", False),
+                ("schedule", "", "standard", False),
+                ("pull_request", "release/v1.0.0", "full", True),
+                ("workflow_dispatch", "", "full", True),
+            ]:
+                with self.subTest(workflow=workflow, event=kind, mode=mode):
+                    context = event(kind)
+                    context["github"]["head_ref"] = branch
+                    context["needs"] = {key: {"outputs": {"mode": mode}} for key in ("scope", "plan")}
+                    self.assertEqual(windows in evaluate(expression, context), expected)
 
     def test_performance_never_runs_on_pushes(self) -> None:
         # Its navigation replay has no rule for them.
@@ -342,7 +391,7 @@ class RunnerPolicyTest(unittest.TestCase):
                 if "'warp-" not in expression:
                     continue
                 found += 1
-                for name, context in OUTSIDERS.items():
+                for name, context in {**OUTSIDERS, **PEOPLE, **PUSH, **SCHEDULE}.items():
                     for matrix in matrices:
                         with self.subTest(workflow=path.name, event=name):
                             label = evaluate(expression, {**context, "matrix": matrix})
@@ -390,10 +439,12 @@ class PluginApiManifestTest(unittest.TestCase):
 class CiGateTest(unittest.TestCase):
     @staticmethod
     def successful_needs(
-        *, clippy: str = "success", test: str, build: str
+        *, clippy: str = "success", test: str, build: str, self_check: str = "success", docs: str = "success"
     ) -> dict[str, dict[str, str]]:
         needs = {job: {"result": "success"} for job in ALWAYS_REQUIRED}
         needs["clippy"] = {"result": clippy}
+        needs["self-check"] = {"result": self_check}
+        needs["docs"] = {"result": docs}
         needs["test"] = {"result": test}
         needs["build"] = {"result": build}
         return needs
@@ -420,6 +471,12 @@ class CiGateTest(unittest.TestCase):
             [],
         )
 
+    def test_lean_gate_requires_linux_tests_and_clippy(self) -> None:
+        needs = self.successful_needs(test="success", build="skipped", self_check="skipped", docs="skipped")
+        self.assertEqual(gate_errors(event="pull_request", mode="lean", needs=needs), [])
+        needs["test"] = {"result": "skipped"}
+        self.assertEqual(gate_errors(event="pull_request", mode="lean", needs=needs), ["test: expected success, got skipped"])
+
     def test_push_gate_requires_tests_and_skips_clippy_and_builds(self) -> None:
         self.assertEqual(
             gate_errors(
@@ -433,7 +490,7 @@ class CiGateTest(unittest.TestCase):
         )
 
     def test_nightly_and_release_pr_require_release_binaries(self) -> None:
-        self.assertEqual(select_mode("schedule", [], "smoke"), "full")
+        self.assertEqual(select_mode("schedule", [], "smoke"), "standard")
         for event, branch in [("schedule", ""), ("pull_request", "release/v1.0.0")]:
             with self.subTest(event=event):
                 needs = self.successful_needs(test="success", build="skipped")
@@ -441,6 +498,13 @@ class CiGateTest(unittest.TestCase):
                     gate_errors(event=event, head_ref=branch, mode="full", needs=needs),
                     ["build: expected success, got skipped"],
                 )
+
+    def test_release_gate_rejects_reduced_scope(self) -> None:
+        needs = self.successful_needs(test="success", build="success")
+        self.assertEqual(
+            gate_errors(event="pull_request", mode="standard", head_ref="release/v1.0.0", needs=needs),
+            ["release PR: expected full validation, got standard"],
+        )
 
     def test_release_packages_hold_every_notice(self) -> None:
         licenses = REPOSITORY_ROOT / "licenses"

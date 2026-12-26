@@ -11,13 +11,17 @@ on:
   workflow_dispatch:
     inputs:
       validation_scope:
-        description: Paid test coverage to run
+        description: Test coverage to run
         required: true
         default: full
         type: choice
         options:
           - full
           - smoke
+      use_warpbuild:
+        description: Use paid WarpBuild test runners (allowlisted users only)
+        type: boolean
+        default: false
       fast_intel:
         description: Cross-compile the Intel binary on a paid WarpBuild Mac (12x)
         type: boolean
@@ -82,6 +86,8 @@ jobs:
           WARP_USERS: ${{ vars.WARP_USERS || '[]' }}
           PERSON: ${{ github.event.pull_request.user.login || github.actor }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          FORCE_STANDARD: ${{ contains(github.event.pull_request.labels.*.name, 'ci-wide') }}
+          FAST_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci-fast') || inputs.use_warpbuild }}
         run: >-
           python3 scripts/ci_matrix.py
           --event "$GITHUB_EVENT_NAME"
@@ -224,7 +230,8 @@ jobs:
 
   self-check:
     name: Bundled Runtime Self-Check
-    if: *validate
+    needs: plan
+    if: needs.plan.outputs.mode != 'lean'
     runs-on: *heavy
     steps:
       - name: Checkout repository
@@ -327,29 +334,27 @@ jobs:
     name: Build
     needs: plan
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release/v')
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'ubuntu-latest' ||
+          matrix.target == 'aarch64-apple-darwin' && 'macos-15' ||
+          matrix.target == 'x86_64-apple-darwin' &&
+            ((inputs.fast_intel && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
+              github.event.pull_request.head.repo.full_name == github.repository &&
+              contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+              contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
+              'warp-macos-15-arm64-12x' || 'macos-15-intel') ||
+          ((inputs.fast_windows && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+            contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
+            'warp-windows-latest-x64-32x' || 'windows-latest') }}
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-          - os: >-
-              ${{ (inputs.fast_intel && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
-                   github.event.pull_request.head.repo.full_name == github.repository &&
-                   contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
-                   contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
-                  'warp-macos-15-arm64-12x' || 'macos-15-intel' }}
-            target: x86_64-apple-darwin
-          - os: >-
-              ${{ (inputs.fast_windows && contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) ||
-                   github.event.pull_request.head.repo.full_name == github.repository &&
-                   contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
-                   contains(github.event.pull_request.labels.*.name, 'ci-fast')) &&
-                  'warp-windows-latest-x64-32x' || 'windows-latest' }}
-            target: x86_64-pc-windows-msvc
-          - os: macos-15
-            target: aarch64-apple-darwin
+        target: >-
+          ${{ fromJSON(needs.plan.outputs.mode == 'full' &&
+              '["x86_64-unknown-linux-gnu","x86_64-apple-darwin","aarch64-apple-darwin","x86_64-pc-windows-msvc"]' ||
+              '["x86_64-unknown-linux-gnu","x86_64-apple-darwin","aarch64-apple-darwin"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -432,7 +437,8 @@ jobs:
 
   docs:
     name: Documentation
-    if: *validate
+    needs: plan
+    if: needs.plan.outputs.mode != 'lean'
     runs-on: *heavy
     steps:
       - name: Checkout repository

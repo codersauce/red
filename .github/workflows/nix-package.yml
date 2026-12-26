@@ -12,6 +12,11 @@ on:
   schedule:
     - cron: '23 5 * * *'
   workflow_dispatch:
+    inputs:
+      use_warpbuild:
+        description: Use paid WarpBuild runners (allowlisted users only)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -31,10 +36,11 @@ jobs:
             || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]') }}
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           contains(fromJSON(vars.WARP_USERS || '[]'),
-             github.event_name == 'workflow_dispatch' && github.actor ||
-             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+      ${{ ((github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor)) ||
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+           contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
           matrix.runner == 'macos-15' && 'warp-macos-15-arm64-6x' || matrix.runner }}
     steps:
       - uses: actions/checkout@v4
