@@ -25,12 +25,17 @@ def gate_errors(
     expected["clippy"] = (
         "skipped" if event == "push" or mode == "docs" else "success"
     )
+    if mode == "lean":
+        expected["self-check"] = "skipped"
+        expected["docs"] = "skipped"
     expected["test"] = "skipped" if mode == "docs" else "success"
     release_pr = event == "pull_request" and head_ref.lower().startswith("release/v")
     build = event in ("workflow_dispatch", "schedule") or release_pr
     expected["build"] = "success" if build else "skipped"
 
     errors = []
+    if release_pr and mode != "full":
+        errors.append(f"release PR: expected full validation, got {mode}")
     for job, expected_result in expected.items():
         actual = needs.get(job, {}).get("result", "missing")
         if actual != expected_result:
@@ -41,7 +46,7 @@ def gate_errors(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", required=True)
-    parser.add_argument("--mode", choices=("docs", "full", "smoke"), required=True)
+    parser.add_argument("--mode", choices=("docs", "lean", "standard", "full", "smoke"), required=True)
     parser.add_argument("--head-ref", default="")
     parser.add_argument("--needs-json", required=True)
     args = parser.parse_args()

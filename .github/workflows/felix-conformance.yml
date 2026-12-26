@@ -56,13 +56,17 @@ env:
   ARCHIVE: helix-25.07.1-x86_64-linux.tar.xz
 
 jobs:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+
   compare:
+    needs: scope
+    if: needs.scope.outputs.mode != 'lean'
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: &runner >-
-      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           contains(fromJSON(vars.WARP_USERS || '[]'),
+      ${{ contains(fromJSON(vars.WARP_USERS || '[]'),
              github.event_name == 'workflow_dispatch' && github.actor ||
-             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login) &&
           'warp-ubuntu-latest-x64-8x' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     steps:
@@ -191,6 +195,8 @@ jobs:
           path: evidence/
 
   cm6-cases:
+    needs: scope
+    if: needs.scope.outputs.mode != 'lean'
     # Replays helix-cm6's generated key sequences against Helix 25.07.1 and Red.
     # Pull requests run the hand suite and one fuzz seed; pushes and nightly runs
     # add the other seeds and the markdown and code suites, for the languages Red

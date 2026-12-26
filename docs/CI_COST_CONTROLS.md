@@ -1,22 +1,34 @@
 # CI Cost Controls
 
-Red keeps cross-platform pull request coverage while avoiding a second paid
-three-platform test matrix after every merge.
+The default is fast, inexpensive validation of everyday work, with the full
+cross-platform matrix reserved for release candidates and explicit full manual runs.
+Windows is not tested or built automatically before release preparation.
 
 ## Validation modes
 
-- Pull requests run Ubuntu, macOS, and Windows tests. Documentation-only pull
-  requests skip the paid test matrix. Path collection includes deleted files and both
-  sides of renamed files. Each selected runner tests Red and its workspace search crate.
-- Pushes to `main` or `develop` run one Ubuntu smoke suite and skip release
-  builds. Nightly CI runs all three test platforms. Nightly runs, manual runs
-  and `release/v*` pull requests must build all three release binaries.
-- Manual CI runs can select either the full matrix or the smoke suite.
-- Clippy runs once on Ubuntu for code pull requests, nightly runs
-  and manual runs. It is skipped for documentation-only pull requests and post-merge pushes.
-- Newer CI runs cancel older runs of the same event on the same branch or PR.
-- `CI Gate` is the stable terminal check for branch rules. It fails unless all
-  jobs required by the selected mode reach their expected conclusions.
+| Mode | When | Required test matrix |
+| --- | --- | --- |
+| `lean` | Same-repository PR by `fcoury`, at most eight changed paths, ordinary Rust source/tests/docs only, no known platform/agent/editor-engine/plugin/persistence boundary | Ubuntu |
+| `standard` | Other code PRs, risky or unknown diffs, `ci-wide` label, nightly | Ubuntu + macOS |
+| `docs` | Documentation-only PR (not a release PR) | No test matrix |
+| `smoke` | Push to main/develop or explicit manual smoke | Ubuntu |
+| `full` | `release/v*` PR or explicit full manual run | Ubuntu + macOS + Windows |
+
+- Lean runs the full Linux workspace suite, Clippy, format, workflow tooling,
+  changelog and CI Gate, not separate bundled-runtime/doc builds. Felix,
+  Performance and Plugin Check use the same scope and defer on lean PRs.
+  Documentation-only PRs retain their existing path-filtered checks.
+- The scoped path classifier includes removed and renamed files, defaults unknown
+  or broad changes to standard, and never uses PR author identity alone to skip
+  core coverage. Set `ci-wide` before a push to request standard coverage regardless
+  of diff, or explicitly dispatch the relevant workflow for complete checks.
+- The nightly schedule runs the secondary checks plus Linux and both Mac release
+  builds; Windows checks/builds are deferred to release PRs and explicit manual
+  runs. Tagged publishing is unchanged. Push smoke uses GitHub-hosted Ubuntu.
+- CI Gate remains the stable required check and rejects failed, canceled or
+  missing required jobs and an incorrect skip. No branch protection is removed.
+- Newer runs cancel older runs of the same event/reference. Security Audit remains
+  enabled on dependency changes and its existing schedule.
 
 The workspace integration tests build both `red` and `red-fff-parity`.
 The keyboard and search checks reuse those binaries. Keep the integration
@@ -31,8 +43,8 @@ The repository variable `WARP_USERS` is a JSON list of GitHub logins, for exampl
 | --- | --- |
 | Pull request from this repository by an author in the list | All jobs below |
 | Manual run by a person in the list | The same as for their pull requests |
-| Push | Apple Silicon Macs, Linux test suite, Felix conformance |
-| Schedule | Apple Silicon Macs, Felix conformance |
+| Push | Apple Silicon Macs in relevant secondary workflows |
+| Schedule | Apple Silicon Macs |
 | All other pull requests, including forks and bots | None |
 
 For a pull request, only the author counts, not who pushes to the branch or adds a
@@ -41,7 +53,7 @@ Macs, because GitHub often has none.
 
 These jobs can use WarpBuild:
 
-- CI: test suite on all three systems, and the jobs that `ci-fast` selects
+- CI: selected test suite platforms, and the jobs that `ci-fast` selects
 - Felix conformance: both jobs
 - Performance: navigation replay on Linux and Apple Silicon
 - Plugin Check: plugin runtimes on Linux, and JSON-RPC workbench and packaged Lua SDK
@@ -70,7 +82,7 @@ Adding the label late repeats completed CI jobs, so apply it early when possible
 
 Planning, workflow lint, formatting, changelog and the gate use WarpBuild
 Linux 2x. Clippy, runtime self-check and documentation use Linux 8x.
-The test matrix, required checks and secondary workflows stay the same.
+The selected scope, required checks and secondary workflows stay the same.
 For other PRs the label does nothing. Other labels leave the active run alone
 and must never report a skipped check named `CI Gate`.
 
@@ -97,10 +109,12 @@ Plugin Check tests the packaged Lua SDK on an Intel Mac nightly, on manual runs 
 on `release/v*` PRs. On other PRs it would be the last job to finish, so a problem
 that only happens on Intel Macs shows up the next morning. Performance and Plugin
 Check skip the duplicate push run. All four workflows cancel superseded PR
-runs and run their full matrices nightly and on manual dispatch.
+runs. The secondary checks run on their existing schedules; the Windows leg
+is reserved for release preparation and deliberate manual dispatch.
 
 Only `main` writes Rust caches in these workflows and CI. Nightly CI seeds
-Windows and macOS test dependencies, and push smoke tests refresh Linux.
+macOS test dependencies, and push smoke tests refresh Linux. Release or explicit
+manual full CI validates Windows; use manual full on main to seed its cache.
 The Windows test suite and release builds use a relative `target` cache path because
 GitHub and WarpBuild use different checkout drives. When investigating a miss,
 compare the logged cache paths as well as the key. GitHub uses the paths
@@ -111,10 +125,10 @@ compile time. Track time to CI Gate separately from total runner-minutes.
 
 ## Test runners
 
-The normal test runners are `warp-ubuntu-latest-x64-8x` and
-`warp-macos-latest-arm64-6x`. Windows remains on 32x until a paired benchmark
-demonstrates that its smaller candidate reduces billed cost without hurting
-reliability or memory headroom.
+The normal paid test runner is `warp-ubuntu-latest-x64-8x`; standard PRs
+may also use `warp-macos-latest-arm64-6x`. Windows is release-only (or
+explicit full manual validation), using the existing 32x runner for eligible
+reviewers. A paired benchmark remains required before downsizing it.
 
 ## Runner sizing benchmark
 

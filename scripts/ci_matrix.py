@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Select the paid test matrix for a GitHub Actions CI event."""
+"""Select the validation scope and paid test matrix for a GitHub Actions event."""
 
 from __future__ import annotations
 
@@ -29,22 +29,65 @@ def paths_between(base: str, head: str, *, cwd: Path | None = None) -> list[str]
 def is_documentation_path(path: str) -> bool:
     normalized = path.removeprefix("./")
     return bool(normalized) and (
-        normalized.endswith(".md")
-        or normalized == "LICENSE"
-        or normalized.startswith("almanac/")
-        or normalized.startswith("docs/")
+        normalized == "LICENSE"
+        or normalized.endswith(".md") and (
+            "/" not in normalized or normalized.startswith(("almanac/", "docs/"))
+        )
     )
 
 
-def select_mode(event: str, changed_paths: list[str], manual_scope: str) -> str:
+# The lean path is deliberately limited to Felipe's own same-repository PRs.
+# Anything outside ordinary Rust sources/tests/docs, or touching a known
+# platform, agent, editing-engine, plugin, or persistence boundary, stays standard.
+OWNER = "fcoury"
+RISK_PREFIXES = (
+    "src/action", "src/agent", "src/assets", "src/buffer", "src/clipboard",
+    "src/config", "src/editing", "src/embedded_terminal", "src/file_io",
+    "src/glibc", "src/grammar", "src/keyboard", "src/language", "src/lib.rs",
+    "src/local_paths", "src/local_walk", "src/lsp", "src/main.rs", "src/plugin",
+    "src/private_storage", "src/publication", "src/self_check", "src/session",
+    "src/startup", "src/sync", "src/terminal", "src/termination", "src/update",
+    "src/workspace_access", "src/workspace_paths", "src/editor/agent_",
+    "src/editor/buffer_", "src/editor/felix", "src/editor/file_watch",
+    "src/editor/native", "src/editor/plugin", "src/editor/workspace_session",
+    "src/editor/lsp_", "src/editor/keyboard", "src/editor/terminal",
+    "src/ui/text_link", "src/theme/layout",
+)
+
+
+def simple_owner_path(path: str) -> bool:
+    if is_documentation_path(path):
+        return True
+    return (
+        path.endswith(".rs")
+        and path.startswith(("src/", "tests/"))
+        and not path.startswith(RISK_PREFIXES)
+    )
+
+
+def select_mode(
+    event: str, changed_paths: list[str], manual_scope: str, *,
+    person: str = "", in_repository: bool = False, head_ref: str = "",
+    force_standard: bool = False,
+) -> str:
     if event == "schedule":
-        return "full"
+        return "standard"
     if event == "workflow_dispatch":
         return manual_scope
     if event == "pull_request":
+        # Release candidates must exercise Windows even when only version/docs changed.
+        if head_ref.lower().startswith("release/v"):
+            return "full"
+        if force_standard:
+            return "standard"
         if changed_paths and all(is_documentation_path(path) for path in changed_paths):
             return "docs"
-        return "full"
+        if (
+            person.lower() == OWNER and in_repository and 0 < len(changed_paths) <= 8
+            and all(simple_owner_path(path) for path in changed_paths)
+        ):
+            return "lean"
+        return "standard"
     if event == "push":
         return "smoke"
     raise ValueError(f"unsupported event: {event}")
@@ -65,7 +108,7 @@ def warpbuild_platforms(
         return set(RUNNERS)
     # Nobody waits for these runs, but GitHub often has no Mac.
     if event == "push" and users:
-        return {"ubuntu-latest", "macos-latest"}
+        return set()
     if event == "schedule" and users:
         return {"macos-latest"}
     return set()
@@ -74,7 +117,9 @@ def warpbuild_platforms(
 def matrix_for(mode: str, warpbuild: set[str]) -> dict[str, list[dict[str, str]]]:
     if mode == "full":
         platforms = list(RUNNERS)
-    elif mode in ("smoke", "docs"):
+    elif mode == "standard":
+        platforms = ["ubuntu-latest", "macos-latest"]
+    elif mode in ("lean", "smoke", "docs"):
         # The test job is skipped for `docs`, but a valid matrix keeps the
         # workflow expression well-formed before the job-level condition runs.
         platforms = ["ubuntu-latest"]
@@ -114,12 +159,19 @@ def main() -> int:
     elif args.changed_paths is not None and args.changed_paths.exists():
         changed_paths = args.changed_paths.read_text(encoding="utf-8").splitlines()
 
-    mode = select_mode(args.event, changed_paths, args.manual_scope)
+    person = os.environ.get("PERSON", "")
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    in_repository = bool(repo) and os.environ.get("HEAD_REPOSITORY") == repo
+    mode = select_mode(
+        args.event, changed_paths, args.manual_scope, person=person,
+        in_repository=in_repository, head_ref=os.environ.get("GITHUB_HEAD_REF", ""),
+        force_standard=os.environ.get("FORCE_STANDARD") == "true",
+    )
     warpbuild = warpbuild_platforms(
         args.event,
         users=json.loads(os.environ.get("WARP_USERS") or "[]"),
-        person=os.environ.get("PERSON", ""),
-        in_repository=os.environ.get("HEAD_REPOSITORY") == os.environ.get("GITHUB_REPOSITORY"),
+        person=person,
+        in_repository=in_repository,
     )
     matrix = matrix_for(mode, warpbuild)
     if args.github_output is not None:

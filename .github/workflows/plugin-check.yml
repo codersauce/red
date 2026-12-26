@@ -53,7 +53,12 @@ env:
   RUST_BACKTRACE: 1
 
 jobs:
+  scope:
+    uses: ./.github/workflows/ci-scope.yml
+
   rpc-json-workbench:
+    needs: scope
+    if: needs.scope.outputs.mode != 'lean'
     name: Test JSON-RPC workbench (${{ matrix.os }})
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: &runner >-
@@ -65,7 +70,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: >-
+          ${{ fromJSON(needs.scope.outputs.mode == 'full'
+            && '["ubuntu-24.04","macos-latest","windows-latest"]'
+            || '["ubuntu-24.04","macos-latest"]') }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -79,6 +87,8 @@ jobs:
         run: python -m unittest tests.test_json_workbench
 
   bundled-plugins:
+    needs: scope
+    if: needs.scope.outputs.mode != 'lean'
     name: Validate plugin runtimes
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
@@ -121,15 +131,18 @@ jobs:
         run: cargo run --all-features -- --self-check
 
   lua-author-tools:
+    needs: scope
+    if: needs.scope.outputs.mode != 'lean'
     name: Exercise packaged Lua SDK (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         # Intel Macs take the longest, so only release PRs wait for them.
         os: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/v')
-            && '["ubuntu-24.04","macos-latest","windows-latest"]'
-            || '["ubuntu-24.04","macos-latest","macos-15-intel","windows-latest"]') }}
+          ${{ fromJSON(needs.scope.outputs.mode == 'full'
+            && '["ubuntu-24.04","macos-latest","macos-15-intel","windows-latest"]'
+            || github.event_name == 'pull_request' && '["ubuntu-24.04","macos-latest"]'
+            || '["ubuntu-24.04","macos-latest","macos-15-intel"]') }}
     runs-on: *runner
     steps:
       - uses: actions/checkout@v4
