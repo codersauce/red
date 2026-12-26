@@ -1,36 +1,108 @@
 schema_version = 1
-version = "0.17.0"
-headline = "Blood is Red"
-summary = "Open a .blood file and start editing. Red and Revide now include highlighting and indentation for Blood, the new language from Anomaly, and use its language server when Blood is installed."
+version = "0.18.0"
+headline = "Talk to your editor. Watch your agent."
+summary = "Red now has terminal windows. Open your shell beside your file, and watch Codex or Claude Code run builds and tests right there. And with Flare, you tell the editor what you want in your own words, and Red does it."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Red and Revide now support Blood, with nothing to configure. Set up language servers from the file that needs them, and use the mouse in every picker.
+x_post = """{launch}. Terminals live next to your code, and you can watch your agent run commands in them. Or press Alt-g and tell the editor what you want in your own words.
 
 {url}"""
-bluesky_post = """{launch}. Red and Revide now support Blood, with nothing to configure. Set up language servers from the file that needs them, and use the mouse in every picker.
+bluesky_post = """{launch}. Terminals live next to your code, and you can watch your agent run commands in them. Or press Alt-g and tell the editor what you want in your own words.
 
 {url}"""
+
+[[stories]]
+id = "terminals"
+title = "Work with terminals, and share them with your agent"
+summary = "Ctrl-w t opens your shell beside your file, and Ctrl-w [ lets you search and copy its output. On macOS and Linux, Codex and Claude Code run builds, tests and servers in terminals that you can watch. Ctrl-w Enter lets you take over. An agent reads your own shell only when you mention it, and runs commands there only after you hand it over. Your Codex rules apply in these terminals, but your Claude Code rules for Bash don't. Terminals need macOS 13 or later."
+status = "new"
+pull_requests = [587, 603, 605]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "flare"
+title = "Tell the editor what you want with Flare"
+summary = "Press Alt-g and say \"open a terminal next to my file\" or \"comment out the main function\". Flare does it, points at it or names the key, and u takes it back. It asks before it saves, deletes or quits. It uses the agent you configured and never sends what is in your files or terminals."
+status = "new"
+pull_requests = [599]
+channels = ["github", "discord", "x", "bluesky", "in_app"]
+
+[[stories]]
+id = "agent-pictures"
+title = "Show pictures to your agent"
+summary = "Paste a screenshot into a message with Ctrl-V, or paste the path of an image. Pictures that you send and that the agent opens appear in the conversation, if your terminal can draw them."
+status = "new"
+pull_requests = [586, 592]
+channels = ["github", "discord", "in_app"]
+
+[[stories]]
+id = "long-answers"
+title = "Find your way through long answers"
+summary = "Your question stays pinned above its answer, and one key takes you to the start or the live end. Drag over text to copy it, and a short notice confirms it."
+status = "improved"
+pull_requests = [578, 579]
+channels = ["github", "in_app"]
+
+[[stories]]
+id = "mermaid"
+title = "See more Mermaid diagrams"
+summary = "Red now draws 15 kinds of Mermaid diagrams as text, in Markdown files and in the agent's conversation."
+status = "improved"
+pull_requests = [585]
+channels = ["github", "discord", "in_app"]
 
 [[stories]]
 id = "blood"
-title = "Edit Blood without a language pack"
-summary = "Highlighting, comments and four-space indentation work as soon as you open a .blood file. With the Blood toolchain on PATH, you also get hover, go-to-definition and diagnostics from blood lsp. Blood is pre-alpha, so you can install the blood-language pack when you need a newer grammar."
+title = "Spill blood over the page"
+summary = "Type :blood and blood runs over your file until the new Blood theme is in place. From then on, deleted text bleeds away, new errors drip and heal when you fix them, and saving makes the cursor beat. In Revide it's a glossy liquid. Your text stays readable and never changes. Type :blood again to end it. The first .blood file you open bleeds once by itself, calmly, and your theme stays. Warning: by default, :blood flashes red quickly over large parts of the window, which can be dangerous for people with photosensitive epilepsy. Set calm_blood = true for a calmer version, or reduced_motion = true under [agent] for no motion."
 status = "new"
-pull_requests = [561]
+pull_requests = [619, 630, 633, 635, 636]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "language-setup"
-title = "Set up a language server from the file"
-summary = "If a language pack's server is missing, click Enable or Set up on the bottom row, or run :LspSetup. Red looks for a server you already have before it offers a download, and you review every download first."
+id = "revide-cursor"
+title = "Pick from six new cursor effects in Revide"
+summary = "Blood, portal, tesla, silk, wake and shatter join the six that were there. They are off by default and only paint, so your text never changes."
 status = "new"
-pull_requests = [537]
-channels = ["github", "discord", "x", "bluesky", "in_app"]
+pull_requests = [620]
+channels = ["github", "discord", "in_app"]
 
 [[stories]]
-id = "picker-mouse"
-title = "Use the mouse in every picker"
-summary = "Click to select, double-click to accept and scroll the list or preview under the pointer. Every picker now shows what Enter and Esc do, even in a narrow terminal."
+id = "local-files"
+title = "Open projects from others more safely"
+summary = "Red now picks pictures, repositories and previews only on your computer or on the network share that your project is on. Flare asks before it follows a link to another computer. We recommend this update to everyone who uses Red on Windows."
 status = "improved"
-pull_requests = [544, 545]
-channels = ["github", "discord", "x", "bluesky", "in_app"]
+pull_requests = [617, 626]
+channels = ["github", "discord", "in_app"]
+
+[[stories]]
+id = "insert-keys"
+title = "Use Vim's Insert mode keys"
+summary = "Ctrl-w deletes a word, Ctrl-u deletes back to the start of the line, Ctrl-r inserts a register and Ctrl-c leaves Insert mode, as in Neovim. Escape now also cancels a number that you started to type."
+status = "improved"
+pull_requests = [591, 601, 621]
+channels = ["github", "in_app"]
+
+[[stories]]
+id = "suggestions"
+title = "Get suggestions while a project is still loading"
+summary = "When a language server breaks off a question because a file has changed, Red asks again instead of showing nothing. In large Rust projects, methods after a dot appear much sooner. rust-analyzer uses more memory for that, and the language guide shows how to switch it off."
+status = "improved"
+pull_requests = [623]
+channels = ["github", "in_app"]
+
+[[stories]]
+id = "claude-worktrees"
+title = "Use Claude Code in Git worktrees"
+summary = "If you've told Claude Code to trust a repository, Red now also starts it in that repository's worktrees."
+status = "improved"
+pull_requests = [622]
+channels = ["github", "in_app"]
+
+[[stories]]
+id = "reliability"
+title = "Lose less when something goes wrong"
+summary = "Red keeps running and keeps your unsaved text in many more cases, such as damaged files, stuck language servers and crashes. :LspRestart replaces a language server that got stuck."
+status = "improved"
+pull_requests = [576, 577, 580, 588, 589, 612, 613]
+channels = ["github", "in_app"]
