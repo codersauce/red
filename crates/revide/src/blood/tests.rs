@@ -48,7 +48,8 @@ fn a_spill_only_ever_draws_the_text_of_the_editor() {
     let area = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
     let grid = Grid::new(&ctx, area, 16.);
     let _ = ctx.end_pass();
-    for event in [Bleeding::Spill((30, 4)), Bleeding::Drain((30, 4))] {
+    for event in [Bleeding::Spill, Bleeding::Drain, Bleeding::Visit] {
+        let event = event((30, 4));
         let mut bleed = Bleed::default();
         bleed.start(vec![event], &grid, &page(&[old]), Color32::BLACK, 0.);
         let mut most = 0;
@@ -417,9 +418,102 @@ fn the_look_comes_from_the_editor() {
                 ..Default::default()
             };
             let spill = vec![Bleeding::Spill((3, 3))];
-            bleed.start(spill, grid, &page(&["fn main() {}"]), Color32::BLACK, 0.);
-            let motion = bleed.motion.as_ref().unwrap();
-            assert_eq!(motion.blood.drying().is_some(), calm);
+            let page = page(&["fn main() {}"]);
+            bleed.start(spill, grid, &page, Color32::BLACK, 0.);
+            let is_calm = |bleed: &Bleed| {
+                let motion = bleed.motion.as_ref().unwrap();
+                motion.blood.drying().is_some()
+            };
+            assert_eq!(is_calm(&bleed), calm);
+            // Nobody asked for a visit, so it doesn't follow the setting.
+            let visit = vec![Bleeding::Visit((3, 3))];
+            bleed.start(visit, grid, &page, Color32::BLACK, 0.);
+            assert!(is_calm(&bleed));
         }
     });
+}
+
+/// Paints the calm surface like `liquid.wgsl`, with sixteen pixels for each cell.
+struct Pixels {
+    size: (usize, usize),
+    slow: Vec<f32>,
+    clock: f32,
+}
+
+impl Pixels {
+    /// The cells with a pixel that liquid covers now.
+    fn covered(&mut self, blood: &Blood) -> Vec<bool> {
+        let (width, height) = (self.size.0 * 4, self.size.1 * 4);
+        let mut drops = vec![(0_f32, 0_f32); width * height];
+        blood.drops(|drop| {
+            for (index, (fast, slow)) in drops.iter_mut().enumerate() {
+                let x = ((index % width) as f32 + 0.5) / 4. - drop.x;
+                let y = ((index / width) as f32 + 0.5) / 2. - drop.y;
+                let (px, py) = drop.path;
+                let back = (-(x * px + y * py) / (px * px + py * py).max(1e-6)).clamp(0., 1.);
+                let (x, y) = (x + px * back, y + py * back);
+                let falloff = (1. - (x * x + y * y) / (drop.radius * drop.radius)).max(0.);
+                let amount = drop.strength * falloff * falloff;
+                *fast += 1.7 * drop.fast * amount;
+                *slow += (1. - drop.fast) * amount;
+            }
+        });
+        let elapsed = blood.clock() - self.clock;
+        self.clock = blood.clock();
+        let mut covered = vec![false; self.size.0 * self.size.1];
+        for (index, (fast, slow)) in drops.into_iter().enumerate() {
+            let deep = slow.min(Drying::FULL);
+            let old = &mut self.slow[index];
+            let time = if deep > *old {
+                Drying::RISE
+            } else {
+                Drying::FALL
+            };
+            *old += (deep - *old) * (1. - (-elapsed / time).exp());
+            let amount = (fast * (1. - smooth(0.1, 0.45, *old))).max(*old);
+            let cell = index / width / 4 * self.size.0 + index % width / 4;
+            covered[cell] |= amount > 0.46;
+        }
+        covered
+    }
+}
+
+#[test]
+fn no_calm_liquid_covers_a_word_that_is_not_on_top() {
+    let size = (40, 14);
+    let start = Instant::now();
+    let solid: Vec<_> = (0..size.0 * size.1).map(|cell| cell % 5 != 4).collect();
+    let letters = (4..34).map(|column| (column, 3, "x".to_string()));
+    let mut cut = Blood::moments(size.0, size.1, 12, start).calm_with_round_drops();
+    cut.add(Moment::Cut(letters.collect()), start);
+    for blood in [
+        Blood::spill(size.0, size.1, (8, 1), start).calm_with_round_drops(),
+        Blood::spill(size.0, size.1, (20, 7), start).calm_with_round_drops(),
+        Blood::drain(size.0, size.1, &solid, (8, 1), start).calm_with_round_drops(),
+        cut,
+    ] {
+        let mut motion = Motion::new(blood, false, size, None, None);
+        let mut pixels = Pixels {
+            size,
+            slow: vec![0.; size.0 * size.1 * 16],
+            clock: 0.,
+        };
+        let (mut frame, mut checked) = (0, 0);
+        while !motion
+            .blood
+            .is_over(start + Duration::from_millis(33) * frame)
+        {
+            let now = start + Duration::from_millis(33) * frame;
+            motion.blood.advance(&solid, now, &mut motion.field);
+            for (cell, covered) in pixels.covered(&motion.blood).into_iter().enumerate() {
+                if covered {
+                    let cover = motion.cover(cell % size.0, cell / size.0);
+                    assert!(cover > 0.95, "frame {frame}, cell {cell}: {cover}");
+                    checked += 1;
+                }
+            }
+            frame += 1;
+        }
+        assert!(checked > 100, "{checked}");
+    }
 }

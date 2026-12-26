@@ -13,6 +13,8 @@ struct Settings {
     full: f32,
     // 1 for the calm look, where drops leave trails, otherwise 0.
     calm: f32,
+    rise: f32,
+    fall: f32,
 }
 
 @group(0) @binding(0) var<uniform> view: Settings;
@@ -68,13 +70,8 @@ fn dry_vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return everywhere(index);
 }
 
-// Seconds in which slow blood rises and sinks. A wave that comes back soon finds the
-// surface still up.
-const RISE: f32 = 0.08;
-const FALL: f32 = 0.5;
-
-// The trail follows the rules of `Field::settle`: wet at once, wet for a while, then
-// slowly dry. Red: its height. Green: its age. Blue: slow blood. Alpha: fast drops.
+// This follows the rules of `Field::settle`. The trail is wet at once, wet for a while,
+// then slowly dry. Red: its height. Green: its age. Blue: slow blood. Alpha: fast drops.
 @fragment
 fn dry_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let place = vec2i(position.xy);
@@ -91,7 +88,7 @@ fn dry_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     }
     // Without a limit, deep blood would still be there when the words are dry.
     let deep = min(drops.g, view.full);
-    let time = select(FALL, RISE, deep > old.b);
+    let time = select(view.fall, view.rise, deep > old.b);
     let slow = mix(old.b, deep, 1.0 - exp(-view.elapsed / time));
     return vec4f(film, age, slow, drops.r);
 }

@@ -120,6 +120,9 @@ impl Fluid {
             };
             let dies_at = end - self.dice.unit().powf(1.3) * 1.7;
             let size = 1.55 + 0.95 * self.dice.unit().powi(3);
+            // The jet falls back into a few columns. They would flicker if as many of its
+            // drops were shown as of those that spread over the page.
+            let rank = (rank(flight) * if jet { 3.0 } else { 1.0 }).min(1.0);
             self.beads.push(Bead {
                 x: x + angle.cos() * spread,
                 y: y + angle.sin() * spread,
@@ -128,7 +131,7 @@ impl Fluid {
                 lands_at: now + flight,
                 dies_at,
                 size,
-                rank: rank(flight),
+                rank,
             });
         }
     }
@@ -316,6 +319,12 @@ impl Drying {
     };
     /// More blood than this looks the same, and would take too long to dry.
     pub const FULL: f32 = 2.0;
+    /// Seconds in which slow blood rises and sinks in Revide. A wave that comes back
+    /// soon finds the surface still up.
+    pub const RISE: f32 = 0.08;
+    pub const FALL: f32 = 0.5;
+    /// Around slow blood this low nothing is painted, so words don't need to be on top.
+    pub const GONE: f32 = 0.13;
     /// Seconds that the light takes to follow the surface.
     const CALM: f32 = 0.25;
 
@@ -324,9 +333,10 @@ impl Drying {
         self.hold + Self::FULL / self.rate
     }
 
-    /// The share of the way that the light follows in `elapsed` seconds.
-    pub(super) fn follow(elapsed: f32) -> f32 {
-        1.0 - (-elapsed / Self::CALM).exp()
+    /// The share of the way that something does in `elapsed` seconds if it follows
+    /// something else in `time` seconds.
+    pub(super) fn follow(elapsed: f32, time: f32) -> f32 {
+        1.0 - (-elapsed / time).exp()
     }
 }
 
@@ -334,11 +344,14 @@ impl Drying {
 struct Sample {
     /// The drops that are here now.
     amount: f32,
+    /// The part of `amount` that does not fly.
+    slowly: f32,
     /// The drops that are or were here.
     film: f32,
     /// Seconds since the film was that thick.
     age: f32,
     relief: f32,
+    slow: f32,
 }
 
 /// How much blood covers each quarter of a cell. Overlapping drops join into one
@@ -392,7 +405,10 @@ impl Field {
                 let (dx, dy) = (dx + path.0 * back, dy + path.1 * back);
                 let falloff = 1.0 - (dx * dx + dy * dy) / (radius * radius);
                 if falloff > 0.0 {
-                    self.samples[sy * self.width + sx].amount += drop.strength * falloff * falloff;
+                    let amount = drop.strength * falloff * falloff;
+                    let sample = &mut self.samples[sy * self.width + sx];
+                    sample.amount += amount;
+                    sample.slowly += amount * (1.0 - drop.fast);
                 }
             }
         }
@@ -404,13 +420,19 @@ impl Field {
         let Some((left, top, right, bottom)) = self.wet else {
             return true;
         };
-        let follow = Drying::follow(elapsed);
+        let follow = |time| Drying::follow(elapsed, time);
+        let (light, rise, fall) = (
+            follow(Drying::CALM),
+            follow(Drying::RISE),
+            follow(Drying::FALL),
+        );
         let mut dry = true;
         for row in top..bottom {
             for sample in &mut self.samples[row * self.width + left..row * self.width + right] {
                 let amount = std::mem::take(&mut sample.amount);
+                let slowly = std::mem::take(&mut sample.slowly);
                 let Some(drying) = drying else {
-                    (sample.film, sample.relief) = (amount, amount);
+                    (sample.film, sample.relief, sample.slow) = (amount, amount, slowly);
                     dry &= amount <= 0.0;
                     continue;
                 };
@@ -422,8 +444,11 @@ impl Field {
                 } else if sample.age > drying.hold {
                     sample.film = (sample.film - drying.rate * elapsed).max(amount);
                 }
-                sample.relief += (sample.film - sample.relief) * follow;
-                dry &= sample.film <= 0.0;
+                sample.relief += (sample.film - sample.relief) * light;
+                let slowly = slowly.min(Drying::FULL);
+                let share = if slowly > sample.slow { rise } else { fall };
+                sample.slow += (slowly - sample.slow) * share;
+                dry &= sample.film <= 0.0 && sample.slow <= Drying::GONE;
             }
         }
         if dry {
@@ -441,6 +466,11 @@ impl Field {
 
     pub fn at(&self, x: isize, y: isize) -> f32 {
         self.sample(x, y).film
+    }
+
+    /// The surface of the slow blood in Revide's calm look. It sinks later than `at`.
+    pub fn slow(&self, x: isize, y: isize) -> f32 {
+        self.sample(x, y).slow
     }
 
     /// The surface that the light falls on. It follows `at` slowly.

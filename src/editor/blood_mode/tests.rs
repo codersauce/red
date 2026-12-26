@@ -24,6 +24,8 @@ const BLOOD_PAGE: Style = Style {
 /// Has wide characters from below and above the CJK blocks.
 const LINE: &str = "let 漢字 = pour(\"❤️ ⚡ ©️ 🩸\");";
 
+mod first;
+
 fn page(style: &Style) -> RenderBuffer {
     let mut buffer = RenderBuffer::new(60, 20, style);
     for row in 0..18 {
@@ -195,6 +197,7 @@ fn editor() -> Editor {
     let buffer = Buffer::new(None, "let blood = \"red\";\n".into());
     let mut editor = Editor::with_size(lsp, 60, 20, config, theme, vec![buffer]).unwrap();
     editor.test_disable_terminal_output();
+    editor.blood.remote = Remote(false);
     editor
 }
 
@@ -408,7 +411,6 @@ fn bleeding_editor() -> (Editor, RenderBuffer) {
     editor.stdout = std::io::BufWriter::new(Box::new(std::io::sink()));
     editor.terminal_output_enabled = true;
     editor.toggle_blood_mode().unwrap();
-    editor.blood.watch = Watch::new(false);
     let mut buffer = RenderBuffer::new(60, 20, &Style::default());
     editor.blood.motion = None;
     editor.render(&mut buffer).unwrap();
@@ -768,6 +770,7 @@ fn flashes(mut motion: Motion, live: &RenderBuffer, style: &Style, cuts: &[usize
     meter.frame(&picture(&motion.before, &motion.before_style));
     for frame in 0.. {
         let now = start + Duration::from_secs_f32(frame as f32 / flashes::RATE as f32);
+        motion.turn_back(live, style, now);
         if cuts.contains(&frame) {
             let cells = (0..rows).flat_map(|row| (4..44).map(move |column| (column, 6 + row)));
             let letters = cells.map(|(column, row)| (column, row, "x".to_string()));
@@ -812,6 +815,21 @@ fn calm_blood_does_not_flicker_on_its_way() {
                 let spill = Motion::new(spill.calm(), old.clone(), paper.clone());
                 scope.spawn(move || flashes(drain, &old, paper, &[], 0));
                 scope.spawn(move || flashes(spill, &blood, &BLOOD_PAGE, &[], 0));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_first_file_does_not_flicker_on_the_whole_way_there_and_back() {
+    std::thread::scope(|scope| {
+        for size in [(60, 20), (110, 36)] {
+            for paper in [&PAGE, &WHITE_PAGE] {
+                let page = screen(size, paper);
+                let wound = (size.0 / 4, size.1 / 3);
+                let visit = Blood::visit(size.0, size.1, wound, Instant::now());
+                let visit = Motion::new(visit.calm(), page.clone(), paper.clone());
+                scope.spawn(move || flashes(visit, &page, paper, &[], 0));
             }
         }
     });
@@ -899,6 +917,25 @@ fn calm_round_drops_are_few_and_leave_the_slow_blood_alone() {
     }
     assert!(most > 5, "{most}");
     assert!(round.is_over(start + FRAME * frame));
+}
+
+#[test]
+fn a_wound_in_the_first_line_shows_a_smaller_share_of_its_drops() {
+    let start = Instant::now();
+    let flying = |mut blood: Blood| {
+        let (mut field, mut flying) = (Field::new(100, 40), 0);
+        for frame in 0..180 {
+            blood.advance(&[], start + FRAME * frame, &mut field);
+            blood.drops(|drop| flying += usize::from(drop.fast == 1.0));
+        }
+        flying as f32
+    };
+    let share = |row| {
+        let blood = || Blood::spill(100, 40, (8, row), start);
+        flying(blood().calm_with_round_drops()) / flying(blood().calm())
+    };
+    let (first, middle) = (share(1), share(20));
+    assert!(first > 0.01 && first < middle * 0.75, "{first} {middle}");
 }
 
 #[test]

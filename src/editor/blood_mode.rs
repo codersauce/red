@@ -5,8 +5,10 @@
 //! scrolling and the cursor keep working under it. Text stays legible: blood tints
 //! the cells behind words and only draws shapes in blank ones.
 //!
-//! While blood mode is on, small moments bleed too: see `moments`.
+//! While blood mode is on, small moments bleed too: see `moments`. Someone's first
+//! `.blood` file bleeds without being asked, once: see `first`.
 
+mod first;
 #[cfg(test)]
 mod flashes;
 mod flow;
@@ -22,6 +24,7 @@ use std::{
 
 use super::{rendering::resolve_cell_colors, Editor};
 use crate::{
+    buffer::BufferId,
     color::{ensure_minimum_contrast, mix_color, Color},
     highlighter::Highlighter,
     theme::{Style, Theme},
@@ -59,6 +62,22 @@ pub(super) struct BloodMode {
     watch: Watch,
     /// What Revide still has to paint.
     passed_on: Vec<Bleeding>,
+    /// A `.blood` file that the user opened and maybe has not seen yet.
+    opened: Option<BufferId>,
+    /// Whether Revide would paint blood now.
+    window_shows_blood: bool,
+    remote: Remote,
+}
+
+/// Whether Red runs over SSH. Blood needs more frames than a connection may carry.
+struct Remote(bool);
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self(crate::clipboard::over_ssh(|key| {
+            std::env::var_os(key).is_some_and(|value| !value.is_empty())
+        }))
+    }
 }
 
 struct Motion {
@@ -109,6 +128,16 @@ impl Motion {
             before,
             last_frame: None,
         }
+    }
+
+    /// Lets a visit flow back over the page as it is now.
+    fn turn_back(&mut self, live: &RenderBuffer, style: &Style, now: Instant) {
+        if !self.blood.turns_back() {
+            return;
+        }
+        glyphs(live, &mut self.solid);
+        let blood = self.blood.way_back(&self.solid, now).calm();
+        *self = Self::new(blood, live.clone(), style.clone());
     }
 
     fn fits(&self, live: &RenderBuffer) -> bool {
@@ -390,13 +419,26 @@ impl Editor {
             self.install_theme(theme, highlighter);
             THEME.to_string()
         };
+        let event = if returning {
+            Bleeding::Drain
+        } else {
+            Bleeding::Spill
+        };
+        self.move_blood(event, before, before_style);
+        self.blood.watch = Watch::new(self.blood.remote.0 && !self.native_window);
+        Ok(name)
+    }
+
+    /// Starts blood at the cursor, over the page `before`.
+    fn move_blood(
+        &mut self,
+        event: fn((usize, usize)) -> Bleeding,
+        before: Option<RenderBuffer>,
+        before_style: Style,
+    ) {
         if self.native_window && !self.config.agent.reduced_motion {
             let wound = self.render_cursor_position().unwrap_or_default();
-            self.blood.passed_on.push(if returning {
-                Bleeding::Drain(wound)
-            } else {
-                Bleeding::Spill(wound)
-            });
+            self.blood.passed_on.push(event(wound));
         }
         // Only a terminal paints composed frames. Revide paints its own, and detached
         // clients read the editor's cells, so they change theme at once.
@@ -408,31 +450,34 @@ impl Editor {
                     && frame.width > 0
                     && frame.height > 2
             })
-            .map(|frame| {
+            .and_then(|frame| {
                 let wound = self
                     .render_cursor_position()
                     .filter(|(x, y)| *x < frame.width && *y < frame.height)
                     .unwrap_or((frame.width / 2, frame.height / 3));
                 let (width, height, now) = (frame.width, frame.height, Instant::now());
-                let blood = if returning {
-                    let mut solid = Vec::new();
-                    glyphs(&frame, &mut solid);
-                    Blood::drain(width, height, &solid, wound, now)
-                } else {
-                    Blood::spill(width, height, wound, now)
+                let blood = match event(wound) {
+                    Bleeding::Spill(wound) => Blood::spill(width, height, wound, now),
+                    Bleeding::Visit(wound) => Blood::visit(width, height, wound, now),
+                    Bleeding::Drain(wound) => {
+                        let mut solid = Vec::new();
+                        glyphs(&frame, &mut solid);
+                        Blood::drain(width, height, &solid, wound, now)
+                    }
+                    Bleeding::Moment { .. } => return None,
                 };
-                Box::new(Motion::new(self.in_look(blood), frame, before_style))
+                Some(Box::new(Motion::new(
+                    self.in_look(blood),
+                    frame,
+                    before_style,
+                )))
             });
-        let remote = crate::clipboard::over_ssh(|key| {
-            std::env::var_os(key).is_some_and(|value| !value.is_empty())
-        });
-        self.blood.watch = Watch::new(remote && !self.native_window);
-        Ok(name)
     }
 
-    /// `blood` in the look that the user chose.
+    /// `blood` in the look that the user chose. A visit is always calm, because nobody
+    /// asked for it.
     fn in_look(&self, blood: Blood) -> Blood {
-        if self.config.calm_blood {
+        if self.config.calm_blood || blood.is_visit() {
             blood.calm()
         } else {
             blood
@@ -444,6 +489,11 @@ impl Editor {
         !self.blood.passed_on.is_empty()
     }
 
+    /// Revide has settings of its own, and pages that cover the editor.
+    pub(super) fn set_window_shows_blood(&mut self, shows: bool) {
+        self.blood.window_shows_blood = shows;
+    }
+
     pub(super) fn take_bleeding(&mut self) -> Vec<Bleeding> {
         std::mem::take(&mut self.blood.passed_on)
     }
@@ -452,6 +502,9 @@ impl Editor {
     pub(super) fn present_frame(&mut self, buffer: &RenderBuffer) -> anyhow::Result<()> {
         let now = Instant::now();
         if let Some(mut motion) = self.blood.motion.take() {
+            if motion.fits(buffer) {
+                motion.turn_back(buffer, &self.theme.style, now);
+            }
             if motion.fits(buffer) && !motion.blood.is_over(now) && self.shows_moments(&motion) {
                 motion.advance(buffer, now);
                 // Writing to the cells of a picture erases it, or names another one in
@@ -486,6 +539,7 @@ impl Editor {
 
     pub(super) fn service_blood(&mut self, buffer: &mut RenderBuffer) -> anyhow::Result<()> {
         self.watch_errors();
+        self.watch_first_file(buffer)?;
         let due = self
             .blood
             .motion
