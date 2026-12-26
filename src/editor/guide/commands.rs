@@ -158,7 +158,7 @@ impl Editor {
         self.tell_plugins_of_guide(before, runtime).await?;
         // For every command alike, so that none can be forgotten: a step that did not
         // work leaves the next one in a place that the model did not mean.
-        let waits = late || self.guide.search.is_some();
+        let waits = late || fact.searching;
         self.guide.request.so_far.broken |= !fact.done && !fact.already && !waits;
         Ok(fact)
     }
@@ -361,6 +361,7 @@ impl Editor {
         Ok(Fact {
             done,
             already: entry.effect == Some(Effect::Looks) && !problem,
+            searching: false,
             text,
             told,
             key,
@@ -609,6 +610,7 @@ impl Editor {
             done: open
                 || !(nothing_to_choose || message.as_ref().is_some_and(|(problem, _)| *problem)),
             already: false,
+            searching: false,
             text: match message {
                 Some((_, text)) if !open => format!("{}: {text}", entry.title),
                 _ => entry.title.clone(),

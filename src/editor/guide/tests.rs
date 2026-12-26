@@ -8,6 +8,7 @@ mod late;
 mod places;
 mod real;
 mod requests;
+mod search;
 mod sight;
 mod undo;
 
