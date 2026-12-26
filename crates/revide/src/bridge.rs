@@ -2,7 +2,7 @@
 use eframe::egui;
 use red::{
     cli::Args,
-    editor::{Action, DetachedEditorCore},
+    editor::{native::blood::Bleeding, Action, DetachedEditorCore},
     headless::{InputEvent, LinePatch, RenderDelta},
 };
 use std::{
@@ -47,13 +47,52 @@ impl From<InputEvent> for Request {
     }
 }
 
+/// What bled since the window took its last frame. A hidden window takes none.
+#[derive(Default)]
+pub struct Wounds(Vec<(Instant, Bleeding)>);
+impl Wounds {
+    /// Older moments are no news when the window comes back.
+    const FRESH: Duration = Duration::from_secs(1);
+    const MOST: usize = 16;
+
+    fn add(&mut self, events: Vec<Bleeding>, now: Instant) {
+        for event in events {
+            if matches!(event, Bleeding::Moment { .. }) {
+                self.forget_old(now);
+                if self.0.len() >= Self::MOST {
+                    continue;
+                }
+            } else {
+                // The whole page changes, whatever happened on it before.
+                self.0.clear();
+            }
+            self.0.push((now, event));
+        }
+    }
+
+    /// The theme has changed for good, so a spill or a drain never gets too old.
+    fn forget_old(&mut self, now: Instant) {
+        self.0.retain(|(at, event)| {
+            !matches!(event, Bleeding::Moment { .. }) || now.duration_since(*at) < Self::FRESH
+        });
+    }
+
+    pub fn take(&mut self, now: Instant) -> Vec<Bleeding> {
+        self.forget_old(now);
+        std::mem::take(&mut self.0)
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect()
+    }
+}
+
 #[derive(Default)]
 pub struct Frame {
     pub check_updates: bool,
     pub update_position: Option<(usize, usize)>,
     pub restart_blocked: bool,
     pub scene: Option<red::editor::native::Presentation>,
-    pub bleeding: Vec<red::editor::native::blood::Bleeding>,
+    pub bleeding: Wounds,
     pub settings: Option<anyhow::Result<crate::settings::Settings>>,
     pub lines: BTreeMap<usize, LinePatch>,
     pub revision: Option<u64>,
@@ -240,7 +279,7 @@ async fn run(
         // Only defer the new wake, never editor processing or row merging.
         wake_pending |= pending.merge(frame, base);
         pending.scene = Some(scene);
-        pending.bleeding.extend(bleeding);
+        pending.bleeding.add(bleeding, Instant::now());
         drop(pending);
         if !defer && std::mem::take(&mut wake_pending) {
             wake_editor(ctx);
@@ -421,8 +460,40 @@ mod tests {
     }
 
     #[test]
+    fn a_hidden_window_does_not_save_up_old_blood() {
+        use red::editor::native::blood::Moment;
+        let saved = |row| Bleeding::Moment {
+            moment: Moment::Saved(0, row),
+            pane: (0, 0, 10, 10),
+        };
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs_f64(seconds);
+        let mut wounds = Wounds::default();
+
+        // An agent saves ten times a second while the window is hidden.
+        for save in 0..600 {
+            wounds.add(vec![saved(save)], after(save as f64 / 10.));
+            assert!(wounds.0.len() <= Wounds::MOST);
+        }
+        assert_eq!(wounds.take(after(59.95)).last(), Some(&saved(599)));
+        wounds.add(vec![saved(1)], after(60.));
+        assert!(wounds.take(after(62.)).is_empty());
+
+        // Many at once.
+        wounds.add((0..100).map(saved).collect(), after(70.));
+        assert_eq!(wounds.take(after(70.)).len(), Wounds::MOST);
+        assert!(wounds.take(after(70.)).is_empty());
+
+        // The theme did change, so only its last change has to be shown.
+        let (spill, drain) = (Bleeding::Spill((1, 1)), Bleeding::Drain((2, 2)));
+        wounds.add(vec![saved(1), spill, saved(2), drain.clone()], after(80.));
+        wounds.add(vec![saved(3)], after(80.5));
+        assert_eq!(wounds.take(after(200.)), [drain]);
+    }
+
+    #[test]
     fn the_window_gets_everything_that_bled_between_two_frames() {
-        use red::editor::native::blood::{Bleeding, Moment};
+        use red::editor::native::blood::Moment;
         let test = "bridge::tests::the_window_gets_everything_that_bled_between_two_frames";
         if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
             let dir = tempfile::tempdir().unwrap();
@@ -451,7 +522,7 @@ mod tests {
             session_into(&folder, requests, &frame),
             Exit::Quit
         ));
-        let bled = frame.into_inner().unwrap().bleeding;
+        let bled = frame.into_inner().unwrap().bleeding.take(Instant::now());
         let [Bleeding::Spill(_), Bleeding::Moment { moment, .. }] = bled.as_slice() else {
             panic!("{bled:?}");
         };

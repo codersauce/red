@@ -150,6 +150,38 @@ fn nothing_is_drawn_when_nothing_moves() {
 }
 
 #[test]
+fn a_second_blood_starts_from_what_the_window_shows() {
+    with_grid(|ctx, grid| {
+        let lines = page(&["text"]);
+        let mut bleed = Bleed::default();
+        let spill = vec![Bleeding::Spill((0, 0))];
+        bleed.start(spill, grid, &lines, Color32::WHITE, 0.);
+        let painter = ctx.layer_painter(LayerId::background());
+        for frame in 1..40 {
+            bleed.paint(&painter, grid, &lines, None, f64::from(frame) / 60.);
+        }
+        let motion = bleed.motion.as_ref().unwrap();
+        let shown: Vec<_> = (0..motion.cells())
+            .map(|cell| {
+                if motion.blood.since(cell) < 0. {
+                    Color32::WHITE
+                } else {
+                    Color32::BLACK
+                }
+            })
+            .collect();
+        assert!(shown.contains(&Color32::WHITE) && shown.contains(&Color32::BLACK));
+
+        let drain = vec![Bleeding::Drain((0, 0))];
+        bleed.start(drain, grid, &lines, Color32::BLACK, 0.65);
+        let before = bleed.motion.as_ref().unwrap().before.as_ref().unwrap();
+        for (cell, color) in shown.into_iter().enumerate() {
+            assert_eq!(before.background(cell), color);
+        }
+    });
+}
+
+#[test]
 fn a_new_size_ends_the_blood() {
     with_grid(|ctx, grid| {
         let lines = page(&["text"]);
@@ -161,4 +193,71 @@ fn a_new_size_ends_the_blood() {
         bleed.paint(&painter, &small, &lines, None, 0.1);
         assert!(!bleed.is_moving());
     });
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_picture_is_drawn_once_and_in_front_of_the_blood() {
+    use red::{buffer::Buffer, config::Config, editor::*, lsp::LspManager};
+    let dir = tempfile::tempdir().unwrap();
+    let png = include_bytes!("../../../../images/revide/revide-64.png");
+    std::fs::write(dir.path().join("logo.png"), png).unwrap();
+    let config = "disable_ai=true\nmarkdown_images='kitty'\n[lsp]\nenabled=false";
+    let config = Config::from_user_toml_with_overrides(config, &[]).unwrap();
+    let theme = red::theme::load(&config.theme, dir.path()).unwrap();
+    let notes = dir.path().join("notes.md").display().to_string();
+    let text = "before\n![logo](logo.png)\nafter\n".to_string();
+    let editor = Editor::test_with_size(
+        Box::new(LspManager::new(config.lsp.clone())),
+        60,
+        20,
+        config,
+        theme,
+        vec![Buffer::new(Some(notes), text)],
+    )
+    .unwrap();
+    let run = tokio::task::LocalSet::new();
+    let presentation = run
+        .run_until(async {
+            let mut core = DetachedEditorCore::embedded(editor).await.unwrap();
+            for _ in 0..500 {
+                let _ = core.tick().await;
+                let presentation = core.presentation();
+                if !presentation.images.is_empty() {
+                    return presentation;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the picture never loaded");
+        })
+        .await;
+
+    let ctx = Context::default();
+    let lines = page(&["before"]);
+    ctx.begin_pass(Default::default());
+    let mut scene = crate::scene::Scene::default();
+    scene.update(&ctx, presentation, &lines, false);
+    let _ = ctx.end_pass();
+    for bleeding in [false, true] {
+        ctx.begin_pass(Default::default());
+        let grid = Grid::new(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(600., 400.)), 16.);
+        scene.images_later = bleeding;
+        let painter = ctx.layer_painter(LayerId::background());
+        scene.paint(&painter, &grid, &lines, None);
+        painter.circle_filled(Pos2::ZERO, 9., Color32::RED);
+        if bleeding {
+            scene.paint_images(&painter, &grid);
+        }
+        let shapes: Vec<_> = ctx.end_pass().shapes.into_iter().map(|s| s.shape).collect();
+        let drop = shapes
+            .iter()
+            .position(|s| matches!(s, Shape::Circle(_)))
+            .unwrap();
+        let pictures: Vec<_> = (0..shapes.len())
+            .filter(
+                |i| matches!(&shapes[*i], Shape::Mesh(m) if m.texture_id != TextureId::default()),
+            )
+            .collect();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0] > drop, bleeding);
+    }
 }

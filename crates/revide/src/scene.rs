@@ -18,6 +18,8 @@ pub struct Scene {
     runs: crate::accessibility::Runs,
     ink: crate::grid::RetainedInk,
     viewport_moved: bool,
+    /// The caller draws something behind the pictures, and then the pictures.
+    pub images_later: bool,
 }
 
 struct Scroll {
@@ -240,7 +242,9 @@ impl Scene {
             Some(bg),
             (!std::mem::take(&mut self.viewport_moved)).then_some(&mut self.ink),
         );
-        self.paint_images(p, g);
+        if !self.images_later {
+            self.paint_images(p, g);
+        }
         if let Some((scroll, v)) = scrolling {
             let top = v.origin.1;
             let layer = p.with_clip_rect(covered);

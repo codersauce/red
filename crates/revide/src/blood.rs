@@ -36,19 +36,34 @@ const EDGE: Color = Color::Rgb { r: 40, g: 0, b: 8 };
 
 /// The colors of a page. Its text always comes from the editor, so it is never old.
 struct Page {
-    cells: Vec<Option<(String, Style)>>,
+    cells: Vec<Cell>,
     plain: Style,
-    fill: Color32,
+}
+
+#[derive(Clone)]
+struct Cell {
+    glyph: String,
+    style: Style,
+    background: Color32,
 }
 
 impl Page {
     fn new(grid: &Grid, lines: &[Option<LinePatch>], fill: Color32) -> Self {
         let (width, height) = (usize::from(grid.size.0), usize::from(grid.size.1));
-        let mut cells = vec![None; width * height];
+        let blank = Cell {
+            glyph: String::new(),
+            style: Style::default(),
+            background: fill,
+        };
+        let mut cells = vec![blank; width * height];
         for line in lines.iter().flatten().filter(|line| line.row < height) {
             grid.visit_line(line, |columns, glyph, style| {
                 for column in columns.start..columns.end.min(width) {
-                    cells[line.row * width + column] = Some((glyph.to_owned(), style.clone()));
+                    cells[line.row * width + column] = Cell {
+                        glyph: glyph.to_owned(),
+                        style: style.clone(),
+                        background: rgb(style.bg, fill),
+                    };
                 }
             });
         }
@@ -61,20 +76,32 @@ impl Page {
             }),
             ..Style::default()
         };
-        Self { cells, plain, fill }
+        Self { cells, plain }
+    }
+
+    /// Keeps what `running` still shows of an even older page.
+    fn under(mut self, running: Option<&Motion>) -> Self {
+        let running = running.filter(|motion| motion.cells() == self.cells.len());
+        if let Some((motion, older)) = running.and_then(|m| Some((m, m.before.as_ref()?))) {
+            for (index, cell) in self.cells.iter_mut().enumerate() {
+                if motion.blood.since(index) < 0. {
+                    cell.clone_from(&older.cells[index]);
+                }
+            }
+        }
+        self
     }
 
     /// Text that changed since then has no old colors of its own.
     fn style(&self, cell: usize, glyph: &str) -> &Style {
         match self.cells.get(cell) {
-            Some(Some((old, style))) if old == glyph && style.fg.is_some() => style,
+            Some(old) if old.glyph == glyph && old.style.fg.is_some() => &old.style,
             _ => &self.plain,
         }
     }
 
     fn background(&self, cell: usize) -> Color32 {
-        let style = self.cells.get(cell).and_then(|cell| cell.as_ref());
-        rgb(style.and_then(|(_, style)| style.bg), self.fill)
+        self.cells[cell].background
     }
 }
 
@@ -157,23 +184,28 @@ impl Bleed {
             pane,
         };
         for event in events {
-            let page = || Some(Page::new(grid, lines, fill));
+            // A second `:blood` can come before the first spill is over.
+            let page = |running: Option<&Motion>| {
+                let running = running.filter(|motion| !motion.blood.is_over(at));
+                Some(Page::new(grid, lines, fill).under(running))
+            };
             match event {
                 Bleeding::Spill(wound) => {
                     let blood = Blood::spill(width, height, wound, at);
-                    self.motion = Some(motion(blood, page(), None));
+                    self.motion = Some(motion(blood, page(self.motion.as_ref()), None));
                 }
                 Bleeding::Drain(wound) => {
                     let blood = Blood::drain(width, height, &solid(grid, lines), wound, at);
-                    self.motion = Some(motion(blood, page(), None));
+                    self.motion = Some(motion(blood, page(self.motion.as_ref()), None));
                 }
                 Bleeding::Moment { moment, pane } => {
                     let (x, y, w, h) = pane;
                     let pane = cells(grid, x..x + w, y..y + h);
-                    let running = self
-                        .motion
-                        .take()
-                        .filter(|m| !m.blood.is_over(at) && m.pane.is_none_or(|p| p == pane));
+                    let running = self.motion.take().filter(|motion| {
+                        motion.size == size
+                            && !motion.blood.is_over(at)
+                            && motion.pane.is_none_or(|running| running == pane)
+                    });
                     let mut running = running.unwrap_or_else(|| {
                         motion(Blood::moments(width, height, y + h, at), None, Some(pane))
                     });
@@ -239,6 +271,10 @@ fn solid(grid: &Grid, lines: &[Option<LinePatch>]) -> Vec<bool> {
 }
 
 impl Motion {
+    fn cells(&self) -> usize {
+        self.size.0 * self.size.1
+    }
+
     fn is_dry(&self, column: usize, row: usize) -> bool {
         self.before.is_some() && self.blood.since(row * self.size.0 + column) < 0.
     }

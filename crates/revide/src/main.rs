@@ -390,6 +390,7 @@ impl App {
                 }
                 self.motion = s.motion && !settings::reduced_motion();
                 self.cursor = cursor::Cursor::new(s.cursor.clone());
+                self.bleed.clear();
                 self.settings = s;
                 self.scene.settle();
                 self.config_error = None;
@@ -597,11 +598,11 @@ impl eframe::App for App {
                     self.pending.push_back(Request::Snapshot);
                 } else {
                     self.updates.position = frame.update_position;
-                    let bleeds = self.motion && blood::Bleed::takes_cut(&frame.bleeding);
+                    let events = frame.bleeding.take(std::time::Instant::now());
+                    let bleeds = self.motion && blood::Bleed::takes_cut(&events);
                     // Blood starts from the colors of the page before.
-                    if self.motion && !frame.bleeding.is_empty() {
+                    if self.motion && !events.is_empty() {
                         let now = ctx.input(|i| i.time);
-                        let events = std::mem::take(&mut frame.bleeding);
                         self.bleed
                             .start(events, &grid, &self.lines, self.scene.fill(), now);
                     }
@@ -847,7 +848,12 @@ impl eframe::App for App {
         // Eframe shares the app's clear color with the settings viewport.
         let surface = format;
         let format = format.filter(|_| self.dialog.is_none());
+        if self.embedded() {
+            // Nothing moves behind a dialog, and old blood is no news after it.
+            self.bleed.clear();
+        }
         let bleeding = self.bleed.is_moving();
+        self.scene.images_later = bleeding;
         if bleeding {
             // Words are drawn on top of the blood, so their lines must be at rest.
             self.scene.settle();

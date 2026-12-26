@@ -618,7 +618,7 @@ fn a_window_gets_told_what_bleeds() {
     assert!(editor.take_bleeding().is_empty());
 
     editor.render(&mut buffer).unwrap();
-    // While the window is hidden, nobody takes them.
+    // Like a macro that saves many times before the window hears of it.
     for _ in 0..40 {
         editor.bleed_saved();
     }

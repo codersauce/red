@@ -290,8 +290,12 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
                 }
             }
             let painter = ctx.layer_painter(egui::LayerId::background());
+            scene.images_later = bleed.is_moving();
             let clear = scene.paint(&painter, &grid, &lines, Some(format));
             bleed.paint(&painter, &grid, &lines, Some(format), now);
+            if scene.images_later {
+                scene.paint_images(&painter, &grid);
+            }
             let page = scene.page(&grid, &lines);
             cursor.paint(&painter, &grid, scene.caret(), "", page, true);
             let output = ctx.end_pass();

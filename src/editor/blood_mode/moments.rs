@@ -25,6 +25,7 @@ use crate::{
 const SETTLED: Duration = Duration::from_millis(500);
 /// A broken build is one disaster, not a hundred.
 const MAX_ERRORS: usize = 5;
+/// A macro can delete many times before a window hears of it.
 const MAX_PASSED_ON: usize = 16;
 
 /// A terminal that takes this long for a frame would hold up the next key.
@@ -125,7 +126,6 @@ impl Editor {
         let now = Instant::now();
         let area = self.moment_area();
         if self.native_window {
-            // Nobody takes these while the window is hidden, and old ones are no news.
             if self.blood.passed_on.len() < MAX_PASSED_ON {
                 self.blood.passed_on.push(Bleeding::Moment {
                     moment,
