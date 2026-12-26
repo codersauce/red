@@ -291,6 +291,26 @@ async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
 }
 
 #[tokio::test]
+async fn a_message_that_was_not_taken_shares_nothing() {
+    let mut s = Shell::new().await;
+    let submit = |s: &mut Shell, text: &str| {
+        s.h.editor
+            .handle_agent_pane_request(PluginRequest::AgentSubmit {
+                text: text.into(),
+                transcript: String::new(),
+            });
+    };
+    // One waits for the conversation and the others wait behind it.
+    for _ in 0..=crate::editor::agent_pane::MAX_QUEUED_PROMPTS {
+        submit(&mut s, "go on");
+    }
+    submit(&mut s, "look at @shell");
+    let message = s.h.editor.last_error.clone().unwrap_or_default();
+    assert_eq!(message, "Agent follow-up queue is full");
+    assert_eq!(s.h.editor.share_mentioned_terminals(SESSION), "");
+}
+
+#[tokio::test]
 async fn a_mention_lets_the_agent_read_and_no_more() {
     let mut s = Shell::new().await;
     s.type_text("echo look\n");
