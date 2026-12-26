@@ -129,6 +129,16 @@ pub(super) fn replace_mentions(text: &str, replace: impl Fn(&str) -> String) -> 
     result
 }
 
+/// A text to quote, which mentions no terminal.
+pub(super) fn without_mentions(text: &str) -> String {
+    let mut text = text.to_string();
+    // Each round takes one `@` off a name, and there can be more in front of it.
+    while mentions(&text).next().is_some() {
+        text = replace_mentions(&text, str::to_string);
+    }
+    text
+}
+
 /// The sign a prompt ends with, such as `$`. The folder before it can change.
 fn prompt_sign(prompt: &Option<String>) -> Option<char> {
     prompt.as_ref()?.trim_end().chars().next_back()

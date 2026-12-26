@@ -155,6 +155,22 @@ async fn only_the_request_that_is_handed_over_mentions_a_terminal() {
 }
 
 #[tokio::test]
+async fn what_was_said_before_never_mentions_a_terminal_in_the_draft() {
+    let said = "@@shell, @@@shell, (@@@@shell-1) and @@shell-@@shell. me@example.com @a/b";
+    let (mut h, _) = with_code().await;
+    h.ask(said).await;
+    h.answer(said).await;
+    h.ask("which theme is this?").await;
+    h.answer(said).await;
+    let draft = h.editor.guide_handover();
+    assert_eq!(draft.matches("shell-1").count(), 3, "{draft}");
+    assert_eq!(draft.matches("me@example.com @a/b").count(), 3, "{draft}");
+    crate::editor::shared_terminals::replace_mentions(&draft, |name| {
+        panic!("{name} is mentioned in {draft}")
+    });
+}
+
+#[tokio::test]
 async fn an_answer_that_goes_on_and_on_is_cut_off() {
     let mut h = Harness::new();
     h.ask("open a terminal").await;

@@ -175,18 +175,20 @@ impl Editor {
     }
 
     pub(super) fn handle_agent_pane_request(&mut self, mut request: PluginRequest) {
+        let mut message = None;
         match &request {
-            PluginRequest::AgentSubmit { text, .. } => {
-                let text = text.clone();
-                self.note_terminal_mentions(&text);
-            }
+            PluginRequest::AgentSubmit { text, .. } => message = Some(text.clone()),
             PluginRequest::AgentDiscardQueued | PluginRequest::AgentReset { .. } => {
                 self.forget_terminal_mentions();
             }
             _ => {}
         }
         match self.agent_pane.apply(&mut request) {
-            PaneIntentResult::Applied => {}
+            PaneIntentResult::Applied => {
+                if let Some(message) = message {
+                    self.note_terminal_mentions(&message);
+                }
+            }
             PaneIntentResult::QueueFull => self.set_notification_message(
                 Severity::Warning,
                 Some("Agent follow-up queue is full".to_string()),
