@@ -2547,7 +2547,8 @@ impl DetachedEditorCore {
         if self.editor.persist_session_snapshot(/*force*/ false) {
             self.editor.render(&mut self.render_buffer)?;
         }
-        if self.editor.render_generation == render_generation {
+        // A window paints blood itself, so news of it comes without a new frame.
+        if self.editor.render_generation == render_generation && !self.editor.has_bleeding() {
             perf::increment("detach:idle_tick", 1);
             return Ok(None);
         }

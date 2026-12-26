@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    flow::{Blood, Moment, MAX_LETTERS},
+    flow::{Bleeding, Blood, Moment, Pane, MAX_LETTERS},
     Motion,
 };
 use crate::{
@@ -25,6 +25,8 @@ use crate::{
 const SETTLED: Duration = Duration::from_millis(500);
 /// A broken build is one disaster, not a hundred.
 const MAX_ERRORS: usize = 5;
+/// A macro can delete many times before a window hears of it.
+const MAX_PASSED_ON: usize = 16;
 
 /// A terminal that takes this long for a frame would hold up the next key.
 const SLOW_FRAME: Duration = Duration::from_millis(50);
@@ -91,12 +93,15 @@ fn news(before: &[Known], now: &[Known]) -> (Vec<TextPosition>, Vec<TextPosition
     (new, gone.iter().map(|error| error.at).collect())
 }
 
+fn pane(area: ScreenRect) -> Pane {
+    (area.x, area.y, area.width, area.height)
+}
+
 impl Editor {
     fn moments_bleed(&self) -> bool {
         self.wears_blood()
             && !self.blood.watch.is_quiet(Instant::now())
-            && self.terminal_output_enabled
-            && !self.native_window
+            && (self.terminal_output_enabled || self.native_window)
             && !self.config.agent.reduced_motion
             && self.current_dialog.is_none()
             && !self.workspace_manager.is_active()
@@ -114,6 +119,11 @@ impl Editor {
         }
     }
 
+    /// Where a window may show moments now, as a column, a row, a width and a height.
+    pub(in crate::editor) fn bleeds_in(&self) -> Option<Pane> {
+        self.moments_bleed().then(|| pane(self.moment_area()))
+    }
+
     /// A spill covers everything. Moments end when their window moves or is covered.
     pub(super) fn shows_moments(&self, motion: &Motion) -> bool {
         motion
@@ -124,6 +134,15 @@ impl Editor {
     fn bleed(&mut self, moment: Moment) {
         let now = Instant::now();
         let area = self.moment_area();
+        if self.native_window {
+            if self.blood.passed_on.len() < MAX_PASSED_ON {
+                self.blood.passed_on.push(Bleeding::Moment {
+                    moment,
+                    pane: pane(area),
+                });
+            }
+            return;
+        }
         let running = self
             .blood
             .motion

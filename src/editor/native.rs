@@ -4,6 +4,16 @@ use crate::{buffer::BufferId, color::Color, window::WindowId};
 
 pub use super::image_frame::NativeImage;
 
+/// Blood mode, without the characters that a terminal paints it with.
+pub mod blood {
+    pub use crate::editor::blood_mode::{Bleeding, Blood, Field, Moment, Pane};
+
+    /// How well a letter can be read, from 1 to 21.
+    pub fn contrast(ink: crate::color::Color, paper: crate::color::Color) -> f32 {
+        crate::color::contrast_ratio(ink, paper)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Viewport {
     pub window: WindowId,
@@ -41,9 +51,16 @@ pub struct Presentation {
     pub background: Option<Color>,
     pub viewport: Option<Viewport>,
     pub images: Vec<NativeImage>,
+    /// Where blood mode may show moments now.
+    pub bleeds_in: Option<blood::Pane>,
 }
 
 impl DetachedEditorCore {
+    /// What started to bleed since the last call. Belongs to the next presentation.
+    pub fn take_bleeding(&mut self) -> Vec<blood::Bleeding> {
+        self.editor.take_bleeding()
+    }
+
     pub fn take_update_check(&mut self) -> bool {
         std::mem::take(&mut self.editor.update.desktop_check)
     }
@@ -180,6 +197,7 @@ impl DetachedEditorCore {
             background: e.theme.style.bg,
             viewport,
             images,
+            bleeds_in: e.bleeds_in(),
         }
     }
 }

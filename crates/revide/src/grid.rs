@@ -269,6 +269,20 @@ impl Grid {
         }
     }
 
+    /// The columns of each span and the background it asks for, blanks included.
+    pub fn visit_papers(
+        &self,
+        line: &LinePatch,
+        mut visit: impl FnMut(std::ops::Range<usize>, Option<Color>),
+    ) {
+        let mut col = 0;
+        for span in &line.spans {
+            let width = display_width(&span.text);
+            visit(col..col + width, span.style.bg);
+            col += width;
+        }
+    }
+
     pub fn paint_letters<'a>(&self, p: &Painter, letters: impl Iterator<Item = Letter<'a>>) {
         let slot = p.add(Shape::Noop);
         let mut layer = GlyphLayer {

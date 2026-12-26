@@ -18,6 +18,8 @@ pub struct Scene {
     runs: crate::accessibility::Runs,
     ink: crate::grid::RetainedInk,
     viewport_moved: bool,
+    /// The caller draws something behind the pictures, and then the pictures.
+    pub images_later: bool,
 }
 
 struct Scroll {
@@ -162,11 +164,43 @@ impl Scene {
         let view = self.viewport()?;
         Some(crate::effects::Page::new(grid, lines, self.fill(), view))
     }
-    fn fill(&self) -> Color32 {
+    pub fn fill(&self) -> Color32 {
         crate::grid::rgb(
             self.current.as_ref().and_then(|s| s.background),
             Color32::from_rgb(24, 24, 24),
         )
+    }
+    pub fn paint_images(&self, p: &Painter, g: &Grid) {
+        let bg = self.fill();
+        let Some(scene) = &self.current else {
+            return;
+        };
+        for image in &scene.images {
+            let pos = g.pos(image.origin.0.into(), image.origin.1.into());
+            let size = g.cell * vec2(image.size.0.into(), image.size.1.into());
+            let destination = Rect::from_min_size(pos, size);
+            let Some(texture) = self.images.get(&image.signature) else {
+                p.with_clip_rect(destination).text(
+                    pos,
+                    Align2::LEFT_TOP,
+                    "[image too large for device]",
+                    FontId::monospace(g.cell.y * 0.7),
+                    if bg.intensity() < 0.5 {
+                        Color32::LIGHT_GRAY
+                    } else {
+                        Color32::DARK_GRAY
+                    },
+                );
+                continue;
+            };
+            let [x, y, u, v] = image.uv;
+            p.image(
+                texture.id(),
+                destination,
+                Rect::from_min_max(pos2(x, y), pos2(u, v)),
+                Color32::WHITE,
+            );
+        }
     }
     pub fn settle(&mut self) {
         self.scroll = None;
@@ -208,34 +242,8 @@ impl Scene {
             Some(bg),
             (!std::mem::take(&mut self.viewport_moved)).then_some(&mut self.ink),
         );
-        let Some(scene) = &self.current else {
-            return clear;
-        };
-        for image in &scene.images {
-            let pos = g.pos(image.origin.0.into(), image.origin.1.into());
-            let size = g.cell * vec2(image.size.0.into(), image.size.1.into());
-            let destination = Rect::from_min_size(pos, size);
-            let Some(texture) = self.images.get(&image.signature) else {
-                p.with_clip_rect(destination).text(
-                    pos,
-                    Align2::LEFT_TOP,
-                    "[image too large for device]",
-                    FontId::monospace(g.cell.y * 0.7),
-                    if bg.intensity() < 0.5 {
-                        Color32::LIGHT_GRAY
-                    } else {
-                        Color32::DARK_GRAY
-                    },
-                );
-                continue;
-            };
-            let [x, y, u, v] = image.uv;
-            p.image(
-                texture.id(),
-                destination,
-                Rect::from_min_max(pos2(x, y), pos2(u, v)),
-                Color32::WHITE,
-            );
+        if !self.images_later {
+            self.paint_images(p, g);
         }
         if let Some((scroll, v)) = scrolling {
             let top = v.origin.1;
@@ -345,6 +353,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         wheel_lines: 3,
         background: Some(bg),
         images: vec![],
+        bleeds_in: None,
     };
     let lines = ["H", "", "", "L    M    R", "", "", "S"]
         .into_iter()

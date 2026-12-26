@@ -97,6 +97,17 @@ const LOOPS: Script = &[
     (0.9, "gg0"),
     (1.3, ""),
 ];
+/// `:blood`, then text that is deleted and saved. `\r` is the Enter key.
+const BLEEDS: Script = &[
+    (0.8, "6j"),
+    (0.5, ":blood\r"),
+    (5.6, "jdd"),
+    (1.9, "3dd"),
+    (2.2, "kkdd"),
+    (1.8, "u"),
+    (0.8, ":blood\r"),
+    (2.6, ""),
+];
 const EDITS: Script = &[
     (0.7, "7jj"),
     (0.6, "k"),
@@ -123,6 +134,8 @@ fn film_effects() {
                 .build()
                 .unwrap();
             for (name, effect, script) in [
+                ("liquid", Effect::None, BLEEDS),
+                ("liquid-light", Effect::None, BLEEDS),
                 ("blood", Effect::Blood, BEATS),
                 ("portal", Effect::Portal, TOUR),
                 ("tesla", Effect::Tesla, TOUR),
@@ -211,8 +224,14 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
         &[],
     )?;
     let root = tempfile::tempdir()?;
-    let theme = red::theme::load(&config.theme, root.path())?;
-    let (file, source) = if effect == Effect::Blood {
+    let light = path.to_string_lossy().ends_with("-light.mp4");
+    let name = if light {
+        "red-light.json"
+    } else {
+        &config.theme
+    };
+    let theme = red::theme::load(name, root.path())?;
+    let (file, source) = if matches!(effect, Effect::Blood | Effect::None) {
         ("heart.blood", BLOOD)
     } else {
         ("light.rs", RUST)
@@ -244,6 +263,7 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
     }
     scene.update(&ctx, core.presentation(), &lines, false);
 
+    let mut bleed = crate::blood::Bleed::default();
     let mut frame = 0;
     for (wait, keys) in script {
         let end = frame + (wait * FPS as f64) as usize;
@@ -253,7 +273,14 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
             if frame + 1 == end {
                 for key in keys.chars() {
                     let before = (scene.viewport().cloned(), lines.clone());
-                    let delta = core.input(press(KeyCode::Character(key))).await?;
+                    let key = match key {
+                        '\r' => KeyCode::Enter,
+                        key => KeyCode::Character(key),
+                    };
+                    let delta = core.input(press(key)).await?;
+                    let bleeding = core.take_bleeding();
+                    let bleeds = crate::blood::Bleed::takes_cut(&bleeding);
+                    bleed.start(bleeding, &grid, &lines, scene.fill(), now);
                     scene.update(&ctx, core.presentation(), &lines, true);
                     for line in delta.lines {
                         let row = line.row;
@@ -262,7 +289,7 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
                     let (Some(old), Some(page)) = (&before.0, scene.page(&grid, &lines)) else {
                         continue;
                     };
-                    if page.view.is_some_and(|new| new.revision != old.revision) {
+                    if !bleeds && page.view.is_some_and(|new| new.revision != old.revision) {
                         let before = Page::new(&grid, &before.1, page.background, old);
                         let mode = scene.caret().expect("a focused editor").mode;
                         cursor.edited(&before, &page, mode, now);
@@ -270,7 +297,12 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
                 }
             }
             let painter = ctx.layer_painter(egui::LayerId::background());
+            scene.images_later = bleed.is_moving();
             let clear = scene.paint(&painter, &grid, &lines, Some(format));
+            bleed.paint(&painter, &grid, &lines, scene.fill(), Some(format), now);
+            if scene.images_later {
+                scene.paint_images(&painter, &grid);
+            }
             let page = scene.page(&grid, &lines);
             cursor.paint(&painter, &grid, scene.caret(), "", page, true);
             let output = ctx.end_pass();

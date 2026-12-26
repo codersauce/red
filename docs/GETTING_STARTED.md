@@ -825,8 +825,9 @@ Letters that you delete one by one while typing don't bleed, and errors wait
 until you leave insert mode. Red skips these moments over SSH, and pauses them
 for a few seconds when the terminal can't keep up.
 
-With `reduced_motion = true` under `[agent]`, and in Revide and detached
-sessions, only the theme changes.
+Revide paints all of this as a glossy liquid. With `reduced_motion = true` under
+`[agent]`, with animations turned off in Revide, and in detached sessions, only
+the theme changes.
 
 ## Plugins and themes
 
