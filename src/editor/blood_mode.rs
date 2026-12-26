@@ -142,7 +142,12 @@ impl Motion {
         // How well the surface faces the light, from -1 to 1.
         let facing = -(0.6 * slope_x + 0.8 * slope_y) / steep.max(0.35);
         let steep = steep.min(1.6) / 1.6;
-        let depth = smooth(0.9, Drying::FULL, self.field.relief(x, y));
+        let (thin, deep) = if self.blood.drying().is_some() {
+            (0.9, Drying::FULL)
+        } else {
+            (1.2, 3.6)
+        };
+        let depth = smooth(thin, deep, self.field.relief(x, y));
         let mut color = mix_color(BLOOD, CLOT, 0.1 + 0.4 * depth);
         if facing > 0.0 {
             color = mix_color(color, FRESH, (facing * steep * 1.1).min(1.0));
@@ -221,8 +226,9 @@ impl Motion {
             if self.solid[index] || !painted {
                 let cover = shades.iter().flatten().map(|shade| shade.0).sum::<f32>() / 4.0;
                 let page = coarse(average(&colors, 0b1111));
-                // Dark letters disappear in deep blood.
-                let under = if brightness(page) < 0.42 { GLINT } else { INK };
+                // Calm blood lies deep, and dark letters disappear in it.
+                let deep = self.blood.drying().is_some() && brightness(page) < 0.42;
+                let under = if deep { GLINT } else { INK };
                 let ink = coarse(mix_color(fg, under, smooth(0.3, 0.75, cover)));
                 target.style.bg = Some(page);
                 target.style.fg = Some(if self.area.is_some() {
@@ -415,13 +421,22 @@ impl Editor {
                 } else {
                     Blood::spill(width, height, wound, now)
                 };
-                Box::new(Motion::new(blood, frame, before_style))
+                Box::new(Motion::new(self.in_look(blood), frame, before_style))
             });
         let remote = crate::clipboard::over_ssh(|key| {
             std::env::var_os(key).is_some_and(|value| !value.is_empty())
         });
         self.blood.watch = Watch::new(remote && !self.native_window);
         Ok(name)
+    }
+
+    /// `blood` in the look that the user chose.
+    fn in_look(&self, blood: Blood) -> Blood {
+        if self.config.calm_blood {
+            blood.calm()
+        } else {
+            blood
+        }
     }
 
     /// Whether something bled that a window hasn't heard of. Taking it makes this false.

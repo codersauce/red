@@ -21,6 +21,11 @@ theme = "red.json"
 # picker and enable automatic switching. The picker saves an [appearance]
 # table. The theme above remains the startup fallback.
 
+# Make :blood calmer, with slow trails and fewer drops. By default it flashes red
+# quickly over large parts of the window, which can be dangerous for people with
+# photosensitive epilepsy. reduced_motion under [agent] turns the motion off.
+calm_blood = false
+
 # The number of lines to scroll when using the mouse wheel
 mouse_scroll_lines = 3
 

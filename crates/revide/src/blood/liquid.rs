@@ -1,8 +1,8 @@
 //! Joins the drops into one surface on the graphics card and lights it.
 //!
-//! The first pass adds every drop to a height map. The second one keeps what was wet a
-//! moment ago, so drops leave trails. The last one turns the slopes into a wet surface,
-//! inside egui's own render pass.
+//! The first pass adds every drop to a height map. The last one turns the slopes into a
+//! wet surface, inside egui's own render pass. The calm look has one more between them,
+//! which keeps what was wet a moment ago, so drops leave trails.
 use crate::grid::Grid;
 use eframe::{
     egui::{Rect, Shape},
@@ -31,7 +31,8 @@ struct Liquid {
     format: TextureFormat,
     /// When this is, in seconds since the motion started.
     clock: f32,
-    drying: Drying,
+    /// `None` when this isn't the calm look.
+    drying: Option<Drying>,
 }
 
 pub(super) fn shape(blood: &Blood, grid: &Grid, area: Rect, format: TextureFormat) -> Shape {
@@ -71,6 +72,8 @@ struct Gpu {
 struct Map {
     size: [u32; 2],
     target: TextureView,
+    /// Shows the drops without a film.
+    shade: BindGroup,
     /// The film of this picture and the one before it, in turns.
     films: [Film; 2],
     current: usize,
@@ -216,6 +219,16 @@ impl Gpu {
         };
         let target = texture(HEIGHT);
         let targets = [texture(FILM), texture(FILM)];
+        let shade = |surface| {
+            bind(
+                &self.shade,
+                [
+                    (0, self.settings.as_entire_binding()),
+                    (1, BindingResource::TextureView(surface)),
+                    (2, BindingResource::Sampler(&self.sampler)),
+                ],
+            )
+        };
         let films = [0, 1].map(|index| Film {
             target: targets[index].clone(),
             dry: bind(
@@ -226,17 +239,11 @@ impl Gpu {
                     (3, BindingResource::TextureView(&targets[1 - index])),
                 ],
             ),
-            shade: bind(
-                &self.shade,
-                [
-                    (0, self.settings.as_entire_binding()),
-                    (1, BindingResource::TextureView(&targets[index])),
-                    (2, BindingResource::Sampler(&self.sampler)),
-                ],
-            ),
+            shade: shade(&targets[index]),
         });
         self.map = Some(Map {
             size,
+            shade: shade(&target),
             target,
             films,
             current: 0,
@@ -265,7 +272,9 @@ impl CallbackTrait for Liquid {
         // The clock of a new motion starts again, and its page is clean.
         let running = self.clock >= gpu.clock;
         let elapsed = self.clock - if running { gpu.clock } else { 0. };
-        gpu.clock = self.clock;
+        // Only the calm look keeps its film for the next picture.
+        gpu.clock = self.drying.map_or(f32::INFINITY, |_| self.clock);
+        let (hold, rate) = (self.drying).map_or((0., 0.), |drying| (drying.hold, drying.rate));
         let [width, height] = screen.size_in_pixels;
         queue.write_buffer(
             &gpu.settings,
@@ -281,10 +290,10 @@ impl CallbackTrait for Liquid {
                 scale,
                 elapsed,
                 f32::from(u8::from(running)),
-                self.drying.hold,
-                self.drying.rate,
+                hold,
+                rate,
                 Drying::FULL,
-                0.,
+                f32::from(u8::from(self.drying.is_some())),
             ]),
         );
         let drops = bytes(&self.drops);
@@ -323,13 +332,15 @@ impl CallbackTrait for Liquid {
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..6, 0..gpu.count);
             });
-            map.current = 1 - map.current;
-            let film = &map.films[map.current];
-            draw(&film.target, &|pass| {
-                pass.set_pipeline(&gpu.dry);
-                pass.set_bind_group(0, &film.dry, &[]);
-                pass.draw(0..3, 0..1);
-            });
+            if self.drying.is_some() {
+                map.current = 1 - map.current;
+                let film = &map.films[map.current];
+                draw(&film.target, &|pass| {
+                    pass.set_pipeline(&gpu.dry);
+                    pass.set_bind_group(0, &film.dry, &[]);
+                    pass.draw(0..3, 0..1);
+                });
+            }
         }
         Vec::new()
     }
@@ -350,7 +361,9 @@ impl CallbackTrait for Liquid {
         let [width, height] = info.screen_size_px.map(|side| side as f32);
         pass.set_viewport(0., 0., width, height, 0., 1.);
         pass.set_pipeline(&gpu.shade);
-        pass.set_bind_group(0, &map.films[map.current].shade, &[]);
+        let film = &map.films[map.current];
+        let shade = self.drying.map_or(&map.shade, |_| &film.shade);
+        pass.set_bind_group(0, shade, &[]);
         pass.draw(0..3, 0..1);
     }
 }

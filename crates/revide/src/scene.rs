@@ -354,6 +354,7 @@ fn scrolling_omits_covered_text_but_keeps_adjacent_panes_and_chrome() {
         background: Some(bg),
         images: vec![],
         bleeds_in: None,
+        calm_blood: false,
     };
     let lines = ["H", "", "", "L    M    R", "", "", "S"]
         .into_iter()

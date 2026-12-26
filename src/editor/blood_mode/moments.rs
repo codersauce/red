@@ -154,7 +154,7 @@ impl Editor {
             };
             let floor = (area.y + area.height).min(page.height);
             let blood = Blood::moments(page.width, page.height, floor, now);
-            let mut motion = Motion::new(blood, page, self.theme.style.clone());
+            let mut motion = Motion::new(self.in_look(blood), page, self.theme.style.clone());
             motion.area = Some(area);
             self.blood.motion = Some(Box::new(motion));
         }

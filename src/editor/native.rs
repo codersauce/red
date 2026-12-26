@@ -53,6 +53,7 @@ pub struct Presentation {
     pub images: Vec<NativeImage>,
     /// Where blood mode may show moments now.
     pub bleeds_in: Option<blood::Pane>,
+    pub calm_blood: bool,
 }
 
 impl DetachedEditorCore {
@@ -198,6 +199,7 @@ impl DetachedEditorCore {
             viewport,
             images,
             bleeds_in: e.bleeds_in(),
+            calm_blood: e.config.calm_blood,
         }
     }
 }

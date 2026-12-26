@@ -600,6 +600,9 @@ impl eframe::App for App {
                     self.updates.position = frame.update_position;
                     let events = frame.bleeding.take(std::time::Instant::now());
                     let bleeds = self.motion && blood::Bleed::takes_cut(&events);
+                    if let Some(scene) = &frame.scene {
+                        self.bleed.calm = scene.calm_blood;
+                    }
                     // Blood starts from the colors of the page before.
                     if self.motion && !events.is_empty() {
                         let now = ctx.input(|i| i.time);

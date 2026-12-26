@@ -11,7 +11,8 @@ struct Settings {
     hold: f32,
     rate: f32,
     full: f32,
-    unused: f32,
+    // 1 for the calm look, where drops leave trails, otherwise 0.
+    calm: f32,
 }
 
 @group(0) @binding(0) var<uniform> view: Settings;
@@ -104,9 +105,13 @@ fn film(pixel: vec2f) -> vec4f {
     return textureSampleLevel(surface, smooth_sampler, pixel / view.screen, 0.0);
 }
 
-// Fast drops disappear in slow blood instead of making waves in it.
+// In the calm look, fast drops disappear in slow blood instead of making waves in it.
+// Otherwise this reads the drops themselves, and none of them counts as fast.
 fn amount(pixel: vec2f) -> f32 {
     let here = film(pixel);
+    if view.calm < 0.5 {
+        return here.g;
+    }
     return max(here.a * (1.0 - smoothstep(0.1, 0.45, here.b)), here.b);
 }
 
@@ -127,10 +132,26 @@ fn rise(pixel: vec2f) -> f32 {
 }
 
 const EDGE: f32 = 0.46;
-// Drops have almost the color of the trail. Light makes them round, and a drop that
-// crosses a trail changes little.
+// Calm drops have almost the color of the trail. Light makes them round, and a drop
+// that crosses a trail changes little.
 const TRAIL = vec3f(0.60, 0.02, 0.07);
 const BODY = vec3f(0.63, 0.02, 0.07);
+
+fn body(depth: f32, facing: f32) -> vec3f {
+    if view.calm > 0.5 {
+        return BODY * (0.5 + 0.8 * facing);
+    }
+    let fresh = vec3f(0.80, 0.07, 0.16);
+    let deep = vec3f(0.36, 0.015, 0.06);
+    let color = mix(fresh, deep, smoothstep(0.7, 3.4, depth) * 0.75) * (0.50 + 0.75 * facing);
+    // Thin edges let the light through, and the lower side lies in shadow.
+    return color + vec3f(0.30, 0.03, 0.05) * (1.0 - smoothstep(EDGE, EDGE + 0.5, depth));
+}
+
+fn on_screen(color: vec3f) -> vec3f {
+    let shown = clamp(color, vec3f(0.0), vec3f(1.0));
+    return select(shown, pow(shown, vec3f(2.2)), view.linear > 0.5);
+}
 
 @fragment
 fn shade_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
@@ -150,7 +171,7 @@ fn shade_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let facing = max(dot(normal, light), 0.0);
     let glance = max(dot(normal, halfway), 0.0);
 
-    var color = BODY * (0.5 + 0.8 * facing);
+    var color = body(depth, facing);
     // A wide sheen, the reflection of a window above, and a sharp spark.
     let mirror = reflect(vec3f(0.0, 0.0, -1.0), normal);
     let window = smoothstep(0.42, 0.50, -mirror.y) * (1.0 - smoothstep(0.80, 0.90, -mirror.y))
@@ -158,16 +179,16 @@ fn shade_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     color += vec3f(1.0, 0.80, 0.78) * (0.16 * pow(glance, 10.0) + 0.38 * window);
     color += vec3f(1.0, 0.95, 0.92) * 0.85 * pow(glance, 90.0) * smoothstep(0.02, 0.10, length(slope));
 
-    // The liquid lies on its trail and throws a small shadow. Words are only painted
-    // again where `Field` is wet, so the trail has to be gone before that.
+    // The liquid lies on the page, or on its trail, and throws a small shadow.
     let above = amount(at - vec2f(1.5, 3.0) * view.scale);
-    let shadow = 0.3 * smoothstep(0.25, 0.75, above);
-    let wet = smoothstep(0.38, 0.6, trail(at));
-    let under = wet + shadow * (1.0 - wet);
-    let alpha = mix(under, 1.0, cover);
-    var shown = mix(TRAIL * (1.0 - shadow) * wet, clamp(color, vec3f(0.0), vec3f(1.0)), cover);
-    if view.linear > 0.5 {
-        shown = alpha * pow(shown / max(alpha, 0.001), vec3f(2.2));
+    let shadow = mix(0.42, 0.3, view.calm) * smoothstep(0.25, 0.75, above);
+    var wet = 0.0;
+    if view.calm > 0.5 {
+        // Words are only painted again where `Field` is wet, so the trail has to be gone
+        // before that.
+        wet = smoothstep(0.38, 0.6, trail(at));
     }
-    return vec4f(shown, alpha);
+    let under = wet + shadow * (1.0 - wet);
+    let shown = mix(on_screen(TRAIL * (1.0 - shadow)) * wet, on_screen(color), cover);
+    return vec4f(shown, mix(under, 1.0, cover));
 }

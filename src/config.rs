@@ -383,6 +383,9 @@ pub struct Config {
     pub theme: String,
     #[serde(default)]
     pub appearance: AppearanceConfig,
+    /// Paint blood mode with slow trails and fewer drops, so it flashes less.
+    #[serde(default)]
+    pub calm_blood: bool,
     /// Cursor shape by editor mode.
     #[serde(default)]
     pub cursor: CursorConfig,
@@ -1905,6 +1908,7 @@ fn known_top_level_field(field: &str) -> bool {
         "keys"
             | "theme"
             | "appearance"
+            | "calm_blood"
             | "cursor"
             | "revide"
             | "plugins"
@@ -5395,6 +5399,7 @@ inherit_env = ["PROJECT_SEARCH_TOKEN"]
             "keys",
             "theme",
             "appearance",
+            "calm_blood",
             "cursor",
             "revide",
             "plugins",

@@ -38,7 +38,7 @@ fn spill(before: RenderBuffer, now: Instant) -> Motion {
 }
 
 /// Runs a whole motion at `fps` and hands every composed frame to `check`.
-fn play(returning: bool, fps: f32, mut check: impl FnMut(&Motion)) -> Motion {
+fn play(returning: bool, calm: bool, fps: f32, mut check: impl FnMut(&Motion)) -> Motion {
     let (before, live) = (page(&PAGE), page(&BLOOD_PAGE));
     let start = Instant::now();
     let blood = if returning {
@@ -48,6 +48,7 @@ fn play(returning: bool, fps: f32, mut check: impl FnMut(&Motion)) -> Motion {
     } else {
         Blood::spill(before.width, before.height, (30, 6), start)
     };
+    let blood = if calm { blood.calm() } else { blood };
     let mut motion = Motion::new(blood, before, PAGE);
     for frame in 1.. {
         let now = start + Duration::from_secs_f32(frame as f32 / fps);
@@ -72,9 +73,9 @@ fn words_are_never_replaced_by_blood() {
         column = end;
     }
     assert_eq!(display_width("❤️⚡©️🩸"), 8);
-    for returning in [false, true] {
+    for (returning, calm) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut painted = 0;
-        play(returning, 30.0, |motion| {
+        play(returning, calm, 30.0, |motion| {
             for (index, (shown, real)) in motion.frame.cells.iter().zip(&live.cells).enumerate() {
                 if index / live.width < 18 && words[index % live.width] {
                     assert_eq!(shown.text, real.text);
@@ -90,8 +91,14 @@ fn words_are_never_replaced_by_blood() {
 
 #[test]
 fn blood_reaches_every_cell_and_then_leaves() {
-    for (returning, fps) in [(false, 60.0), (false, 15.0), (true, 60.0)] {
-        let motion = play(returning, fps, |_| {});
+    for (returning, fps, calm) in [
+        (false, 60.0, false),
+        (false, 15.0, false),
+        (true, 60.0, false),
+        (false, 60.0, true),
+        (true, 15.0, true),
+    ] {
+        let motion = play(returning, calm, fps, |_| {});
         let cells = motion.frame.cells.len();
         assert!((0..cells).all(|cell| motion.blood.since(cell) > 0.0));
         // Almost everything has dried up by then.
@@ -417,49 +424,52 @@ fn cut(editor: &mut Editor, start: (usize, usize), end: (usize, usize)) {
 
 #[test]
 fn a_deleted_line_falls_apart_without_covering_the_text() {
-    let (mut editor, mut buffer) = bleeding_editor();
-    cut(&mut editor, (1, 0), (2, 0));
-    let blood = &editor.blood.motion.as_ref().unwrap().blood;
-    let gone: String = blood.letters().iter().map(|l| l.glyph.as_str()).collect();
-    assert_eq!(gone, "letone=1;");
+    for calm in [false, true] {
+        let (mut editor, mut buffer) = bleeding_editor();
+        editor.config.calm_blood = calm;
+        cut(&mut editor, (1, 0), (2, 0));
+        let blood = &editor.blood.motion.as_ref().unwrap().blood;
+        let gone: String = blood.letters().iter().map(|l| l.glyph.as_str()).collect();
+        assert_eq!(gone, "letone=1;");
 
-    editor.render(&mut buffer).unwrap();
-    let (mut frames, mut letters, mut stains) = (0, 0, 0);
-    while editor.blood_is_moving() {
-        next_frame(&mut editor, &mut buffer);
-        let shown = editor.previous_render_buffer.as_ref().unwrap();
-        for (index, (shown, real)) in shown.cells.iter().zip(&buffer.cells).enumerate() {
-            if shown == real {
-                continue;
-            }
-            if real.text != " " {
-                assert_eq!(shown.text, real.text);
-                let (fg, bg) = resolve_cell_colors(&shown.style, &editor.theme.style);
-                assert!(crate::color::contrast_ratio(fg, bg) > 4.4);
-            } else if shown.text != real.text {
-                if BLOCKS.contains(&shown.c) {
-                    stains += 1;
-                } else {
-                    assert!(gone.contains(&shown.text));
-                    // A letter beside a word would become a part of it.
-                    let row = &buffer.cells[index / 60 * 60..][..60];
-                    let column = index % 60;
-                    let near = &row[column.saturating_sub(2)..(column + 3).min(60)];
-                    assert!(near.iter().all(|cell| cell.text == " "));
-                    letters += 1;
+        editor.render(&mut buffer).unwrap();
+        let (mut frames, mut letters, mut stains) = (0, 0, 0);
+        while editor.blood_is_moving() {
+            next_frame(&mut editor, &mut buffer);
+            let shown = editor.previous_render_buffer.as_ref().unwrap();
+            for (index, (shown, real)) in shown.cells.iter().zip(&buffer.cells).enumerate() {
+                if shown == real {
+                    continue;
+                }
+                if real.text != " " {
+                    assert_eq!(shown.text, real.text);
+                    let (fg, bg) = resolve_cell_colors(&shown.style, &editor.theme.style);
+                    assert!(crate::color::contrast_ratio(fg, bg) > 4.4);
+                } else if shown.text != real.text {
+                    if BLOCKS.contains(&shown.c) {
+                        stains += 1;
+                    } else {
+                        assert!(gone.contains(&shown.text));
+                        // A letter beside a word would become a part of it.
+                        let row = &buffer.cells[index / 60 * 60..][..60];
+                        let column = index % 60;
+                        let near = &row[column.saturating_sub(2)..(column + 3).min(60)];
+                        assert!(near.iter().all(|cell| cell.text == " "));
+                        letters += 1;
+                    }
                 }
             }
+            frames += 1;
+            assert!(frames < 220);
         }
-        frames += 1;
-        assert!(frames < 220);
+        assert!(letters > 20 && stains > 100, "{letters} {stains}");
+        // Drawing ends together with the blood.
+        let blood = &editor.blood;
+        assert!(blood.motion.is_none() && blood.passed_on.is_empty());
+        // Nothing is left behind.
+        let shown = editor.previous_render_buffer.as_ref().unwrap();
+        assert!(shown.cells == buffer.cells);
     }
-    assert!(letters > 20 && stains > 100, "{letters} {stains}");
-    // Drawing ends together with the blood.
-    let blood = &editor.blood;
-    assert!(blood.motion.is_none() && blood.passed_on.is_empty());
-    // Nothing is left behind.
-    let shown = editor.previous_render_buffer.as_ref().unwrap();
-    assert!(shown.cells == buffer.cells);
 }
 
 #[test]
@@ -564,20 +574,23 @@ fn errors_bleed_when_they_appear_and_heal_when_they_go() {
 
 #[test]
 fn holding_a_delete_key_keeps_one_small_puddle() {
-    let (mut editor, mut buffer) = bleeding_editor();
-    let line = "    let blood = pump(heart, 96);\n";
-    *editor.current_buffer_mut() = Buffer::new(None, line.repeat(300));
-    editor.render(&mut buffer).unwrap();
-    for left in (1..=300).rev() {
-        cut(&mut editor, (0, 0), (1, 0));
+    for calm in [false, true] {
+        let (mut editor, mut buffer) = bleeding_editor();
+        editor.config.calm_blood = calm;
+        let line = "    let blood = pump(heart, 96);\n";
+        *editor.current_buffer_mut() = Buffer::new(None, line.repeat(300));
         editor.render(&mut buffer).unwrap();
-        next_frame(&mut editor, &mut buffer);
-        let blood = &editor.blood.motion.as_ref().unwrap().blood;
-        assert!(blood.letters().len() <= flow::MAX_LETTERS);
-        let mut drops = 0;
-        blood.drops(|_| drops += 1);
-        assert!(drops <= 200, "{drops}");
-        assert_eq!(editor.current_buffer().len(), left - 1);
+        for left in (1..=300).rev() {
+            cut(&mut editor, (0, 0), (1, 0));
+            editor.render(&mut buffer).unwrap();
+            next_frame(&mut editor, &mut buffer);
+            let blood = &editor.blood.motion.as_ref().unwrap().blood;
+            assert!(blood.letters().len() <= flow::MAX_LETTERS);
+            let mut drops = 0;
+            blood.drops(|_| drops += 1);
+            assert!(drops <= if calm { 200 } else { 900 }, "{drops}");
+            assert_eq!(editor.current_buffer().len(), left - 1);
+        }
     }
 }
 
@@ -784,7 +797,7 @@ fn screen((width, height): (usize, usize), style: &Style) -> RenderBuffer {
 }
 
 #[test]
-fn a_spill_and_the_way_back_do_not_flicker() {
+fn calm_blood_does_not_flicker_on_its_way() {
     std::thread::scope(|scope| {
         for size in [(60, 20), (110, 36)] {
             for paper in [&PAGE, &WHITE_PAGE] {
@@ -794,9 +807,9 @@ fn a_spill_and_the_way_back_do_not_flicker() {
                 glyphs(&old, &mut solid);
                 let now = Instant::now();
                 let drain = Blood::drain(size.0, size.1, &solid, wound, now);
-                let drain = Motion::new(drain, blood.clone(), BLOOD_PAGE);
+                let drain = Motion::new(drain.calm(), blood.clone(), BLOOD_PAGE);
                 let spill = Blood::spill(size.0, size.1, wound, now);
-                let spill = Motion::new(spill, old.clone(), paper.clone());
+                let spill = Motion::new(spill.calm(), old.clone(), paper.clone());
                 scope.spawn(move || flashes(drain, &old, paper, &[], 0));
                 scope.spawn(move || flashes(spill, &blood, &BLOOD_PAGE, &[], 0));
             }
@@ -805,7 +818,7 @@ fn a_spill_and_the_way_back_do_not_flicker() {
 }
 
 #[test]
-fn deleting_again_and_again_does_not_flicker() {
+fn calm_blood_does_not_flicker_when_deleting_again_and_again() {
     let held: Vec<_> = (0..80).step_by(4).collect();
     let paragraphs = [0, 20, 40, 60, 80, 100];
     std::thread::scope(|scope| {
@@ -813,7 +826,7 @@ fn deleting_again_and_again_does_not_flicker() {
             for (cuts, rows) in [(&held[..], 1), (&paragraphs[..], 8)] {
                 let live = screen(size, &BLOOD_PAGE);
                 let blood = Blood::moments(size.0, size.1, size.1 - 2, Instant::now());
-                let mut motion = Motion::new(blood, live.clone(), BLOOD_PAGE);
+                let mut motion = Motion::new(blood.calm(), live.clone(), BLOOD_PAGE);
                 motion.area = Some(ScreenRect {
                     x: 0,
                     y: 0,
@@ -827,7 +840,7 @@ fn deleting_again_and_again_does_not_flicker() {
 }
 
 #[test]
-fn a_wet_place_stays_wet_and_then_dries_slowly() {
+fn in_calm_blood_a_wet_place_dries_slowly() {
     let mut field = Field::new(4, 4);
     let drop = Drop {
         x: 2.0,
@@ -839,29 +852,29 @@ fn a_wet_place_stays_wet_and_then_dries_slowly() {
         rank: 0.0,
     };
     field.splat(drop);
-    field.settle(0.1, Drying::SLOW);
+    field.settle(0.1, Some(Drying::SLOW));
     assert_eq!(field.at(4, 4), Drying::FULL);
     for _ in 0..4 {
-        field.settle(0.1, Drying::SLOW);
+        field.settle(0.1, Some(Drying::SLOW));
     }
     assert_eq!(field.at(4, 4), Drying::FULL);
     let mut last = Drying::FULL;
     for _ in 0..3 {
-        field.settle(0.1, Drying::SLOW);
-        field.settle(0.1, Drying::SLOW);
+        field.settle(0.1, Some(Drying::SLOW));
+        field.settle(0.1, Some(Drying::SLOW));
         assert!(field.at(4, 4) < last && field.at(4, 4) > 0.0);
         last = field.at(4, 4);
     }
-    field.settle(1.0, Drying::SLOW);
+    field.settle(1.0, Some(Drying::SLOW));
     assert_eq!(field.at(4, 4), 0.0);
     assert_eq!(field.wet(), (0..0, 0..0));
 }
 
 #[test]
-fn round_drops_are_few_and_leave_the_slow_blood_alone() {
+fn calm_round_drops_are_few_and_leave_the_slow_blood_alone() {
     let start = Instant::now();
-    let mut all = Blood::spill(100, 40, (30, 12), start);
-    let mut round = Blood::spill(100, 40, (30, 12), start).with_round_drops();
+    let mut all = Blood::spill(100, 40, (30, 12), start).calm();
+    let mut round = Blood::spill(100, 40, (30, 12), start).calm_with_round_drops();
     let mut fields = [Field::new(100, 40), Field::new(100, 40)];
     let count = |blood: &Blood| {
         let (mut flying, mut slow) = (0, 0);
@@ -886,4 +899,64 @@ fn round_drops_are_few_and_leave_the_slow_blood_alone() {
     }
     assert!(most > 5, "{most}");
     assert!(round.is_over(start + FRAME * frame));
+}
+
+#[test]
+fn the_full_splash_shows_only_the_drops_of_its_moment() {
+    let start = Instant::now();
+    let solid = vec![false; 100 * 40];
+    let letters = (4..44).map(|column| (column, 6, "x".to_string()));
+    let mut cut = Blood::moments(100, 40, 38, start);
+    cut.add(Moment::Cut(letters.collect()), start);
+    let mut deepest = 0.0_f32;
+    for mut blood in [
+        Blood::spill(100, 40, (30, 12), start),
+        Blood::drain(100, 40, &solid, (30, 12), start),
+        cut,
+    ] {
+        let mut field = Field::new(100, 40);
+        let mut frame = 0;
+        while !blood.is_over(start + FRAME * frame) {
+            blood.advance(&solid, start + FRAME * frame, &mut field);
+            let mut now = Field::new(100, 40);
+            blood.drops(|drop| now.splat(drop));
+            now.settle(0.0, None);
+            for (x, y) in (0..80).flat_map(|y| (0..200).map(move |x| (x, y))) {
+                assert_eq!(field.at(x, y), now.at(x, y));
+                assert_eq!(field.relief(x, y), now.at(x, y));
+                deepest = deepest.max(now.at(x, y));
+            }
+            frame += 1;
+        }
+    }
+    // Nothing limits how deep it gets either.
+    assert!(deepest > Drying::FULL, "{deepest}");
+}
+
+#[test]
+fn one_setting_makes_all_blood_calm() {
+    let load = |text: &str| {
+        Config::load_user_toml(text, std::path::Path::new("config.toml"), &[])
+            .unwrap()
+            .config
+            .calm_blood
+    };
+    assert!(!load("") && load("calm_blood = true"));
+
+    for calm in [false, true] {
+        let (mut editor, mut buffer) = bleeding_editor();
+        editor.config.calm_blood = calm;
+        let is_calm = |editor: &Editor| {
+            let motion = editor.blood.motion.as_ref().unwrap();
+            motion.blood.drying().is_some()
+        };
+        cut(&mut editor, (1, 0), (2, 0));
+        assert_eq!(is_calm(&editor), calm, "a moment");
+        for way in ["back", "there"] {
+            editor.toggle_blood_mode().unwrap();
+            assert_eq!(is_calm(&editor), calm, "the way {way}");
+            editor.blood.motion = None;
+            editor.render(&mut buffer).unwrap();
+        }
+    }
 }

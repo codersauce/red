@@ -11,6 +11,7 @@ use super::{embedded_config_value, find_unquoted, known_schema_path, render_path
 
 const EXTRA_SCHEMA_PATHS: &[&[&str]] = &[
     &["theme"],
+    &["calm_blood"],
     &["log_file"],
     &["mouse_scroll_lines"],
     &["scrolloff"],

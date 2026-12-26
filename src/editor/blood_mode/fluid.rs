@@ -157,11 +157,13 @@ impl Fluid {
         smooth(slow, slow * 2.5, (x * x + y * y).sqrt())
     }
 
-    pub(super) fn drops(&self, now: f32, elapsed: f32, mut put: impl FnMut(Drop)) {
+    /// With `tails`, a drop in the air has two smaller ones behind it, so sprays look
+    /// like threads and not like dust.
+    pub(super) fn drops(&self, now: f32, elapsed: f32, tails: bool, mut put: impl FnMut(Drop)) {
         for bead in &self.beads {
             // The last moments shrink a drop instead of removing it at once.
             let left = ((bead.dies_at - now) * 4.0).clamp(0.3, 1.0);
-            put(Drop {
+            let drop = Drop {
                 x: bead.x,
                 y: bead.y,
                 path: (bead.vx * elapsed, bead.vy * elapsed),
@@ -169,7 +171,19 @@ impl Fluid {
                 radius: bead.size * left,
                 strength: 0.62,
                 rank: bead.rank,
-            });
+            };
+            put(drop);
+            if tails && now < bead.lands_at {
+                for (behind, thin) in [(0.012, 0.85), (0.026, 0.65)] {
+                    put(Drop {
+                        x: bead.x - bead.vx * behind,
+                        y: bead.y - bead.vy * behind,
+                        radius: bead.size * thin,
+                        strength: 0.5,
+                        ..drop
+                    });
+                }
+            }
         }
     }
 
@@ -278,8 +292,9 @@ impl Fluid {
     }
 }
 
-/// How a wet place dries. A drop that runs on leaves a trail, so many drops in a row
-/// are one change on the screen and not a flicker. Revide does the same for each pixel.
+/// How a wet place dries in the calm look. A drop that runs on leaves a trail, so many
+/// drops in a row are one change on the screen and not a flicker. Revide does the same
+/// for each pixel.
 #[derive(Clone, Copy)]
 pub struct Drying {
     /// Seconds that a place stays as wet as it was.
@@ -383,9 +398,9 @@ impl Field {
         }
     }
 
-    /// Lets the drops since the last call wet the page, and dries what is older.
-    /// Returns whether everything is dry.
-    pub(super) fn settle(&mut self, elapsed: f32, drying: Drying) -> bool {
+    /// Lets the drops since the last call wet the page, and dries what is older. Without
+    /// `drying`, only the drops that are here now count. Returns whether everything is dry.
+    pub(super) fn settle(&mut self, elapsed: f32, drying: Option<Drying>) -> bool {
         let Some((left, top, right, bottom)) = self.wet else {
             return true;
         };
@@ -393,7 +408,13 @@ impl Field {
         let mut dry = true;
         for row in top..bottom {
             for sample in &mut self.samples[row * self.width + left..row * self.width + right] {
-                let amount = std::mem::take(&mut sample.amount).min(Drying::FULL);
+                let amount = std::mem::take(&mut sample.amount);
+                let Some(drying) = drying else {
+                    (sample.film, sample.relief) = (amount, amount);
+                    dry &= amount <= 0.0;
+                    continue;
+                };
+                let amount = amount.min(Drying::FULL);
                 sample.age += elapsed;
                 if amount >= sample.film {
                     sample.film = amount;
