@@ -1,5 +1,5 @@
 schema_version = 1
-version = "0.17.0"
+version = "0.18.0"
 headline = "Blood is Red"
 summary = "Open a .blood file and start editing. Red and Revide now include highlighting and indentation for Blood, the new language from Anomaly, and use its language server when Blood is installed."
 website = "https://github.com/codersauce/red/releases/latest"

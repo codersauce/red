@@ -28,9 +28,9 @@ Open a file and start editing, without configuration. Bring Codex or Claude Code
 
 </div>
 
-<!-- current-release: 0.17.0 -->
+<!-- current-release: 0.18.0 -->
 The current documented release is
-[v0.17.0](https://github.com/codersauce/red/releases/tag/v0.17.0).
+[v0.18.0](https://github.com/codersauce/red/releases/tag/v0.18.0).
 
 ![Red with a project tree, a Rust file and a terminal that has just passed its tests](docs/images/editor-overview.jpg)
 
@@ -175,7 +175,7 @@ Both packages provide the `red-editor` command.
 To pin a release or choose another directory:
 
 ```shell
-RED_VERSION=0.17.0 RED_INSTALL_DIR="$HOME/bin" \
+RED_VERSION=0.18.0 RED_INSTALL_DIR="$HOME/bin" \
   sh -c "$(curl --proto '=https' --tlsv1.2 -fsSL https://getred.dev/install.sh)"
 ```
 

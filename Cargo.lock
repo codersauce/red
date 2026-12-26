@@ -5843,7 +5843,7 @@ dependencies = [
 
 [[package]]
 name = "red"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -6129,7 +6129,7 @@ dependencies = [
 
 [[package]]
 name = "revide"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "allsorts",
  "anyhow",

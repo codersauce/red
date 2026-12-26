@@ -2,6 +2,123 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.18.0](https://github.com/codersauce/red/compare/v0.17.0...v0.18.0)
+
+### Features
+
+- **blood:** Let the first Blood file bleed once ([#636](https://github.com/codersauce/red/issues/636)) ([519f915](https://github.com/codersauce/red/commit/519f91520134cbcc56240e1d0cb91b489b089a72))
+- **blood:** Add a setting for a calmer blood mode ([#635](https://github.com/codersauce/red/issues/635)) ([2e5f74f](https://github.com/codersauce/red/commit/2e5f74f36a5e1161a93bf6cb769e005d73d098a9))
+- **revide:** Paint blood mode as a liquid ([#633](https://github.com/codersauce/red/issues/633)) ([5ab34c5](https://github.com/codersauce/red/commit/5ab34c53fd93ae2f869ca7eae6f69b52f09ef4eb))
+- Let deleted text, errors and saves bleed in blood mode ([#630](https://github.com/codersauce/red/issues/630)) ([21177f2](https://github.com/codersauce/red/commit/21177f2ad544f816bdbbf2622f9c56ff0402475b))
+- **editor:** Spill blood over the page with :blood ([#619](https://github.com/codersauce/red/issues/619)) ([98d2961](https://github.com/codersauce/red/commit/98d2961a6effa152cc6ae890889dbe4b64303f00))
+- **revide:** Add blood, portal, tesla, silk, wake and shatter cursor effects ([#620](https://github.com/codersauce/red/issues/620)) ([5c9ac41](https://github.com/codersauce/red/commit/5c9ac417c369a351ddfd97dae8ba380cbce30f39))
+- **guide:** Give Flare better models and a second try ([#618](https://github.com/codersauce/red/issues/618)) ([e139aa0](https://github.com/codersauce/red/commit/e139aa0c26e7945ad1bd4738014b94cb6125491a))
+- **guide:** Talk to the editor with Flare ([#599](https://github.com/codersauce/red/issues/599)) ([4c391cf](https://github.com/codersauce/red/commit/4c391cf558ed862b0ac9ca6bf0ee135ad5e84dc6))
+- **images:** Ask Windows terminals too, and keep keys typed while Red starts ([#600](https://github.com/codersauce/red/issues/600)) ([cbe42ff](https://github.com/codersauce/red/commit/cbe42ff7fb142027acd495b00e0ebf4d1b0660e0))
+- **agent:** Show pictures in the conversation ([#592](https://github.com/codersauce/red/issues/592)) ([627a57d](https://github.com/codersauce/red/commit/627a57d870f458e721a8acffc8839b2b9f3cbf4c))
+- **editor:** Support vim's ctrl-w, ctrl-u, ctrl-r, and ctrl-c in insert mode ([#591](https://github.com/codersauce/red/issues/591)) ([e377d27](https://github.com/codersauce/red/commit/e377d27e2185ad91443a099c45ab6e2e5c562bc5))
+- **agent:** Run and watch the agent's commands in Red's own terminals ([#587](https://github.com/codersauce/red/issues/587)) ([9ca8e4c](https://github.com/codersauce/red/commit/9ca8e4c1d0ca92ab06a2cd7ddc14d1c74d44c159))
+- **agent:** Paste images into a message ([#586](https://github.com/codersauce/red/issues/586)) ([fde925b](https://github.com/codersauce/red/commit/fde925bf431f2952931f4f139a69c9ae3fc07a67))
+- **markdown:** Draw more Mermaid diagrams, also in the agent's conversation ([#585](https://github.com/codersauce/red/issues/585)) ([1c0e872](https://github.com/codersauce/red/commit/1c0e87252fcf6f4d5db6d2331d214da9b1dfd024))
+- **lsp:** Restart stuck language servers with :LspRestart ([#580](https://github.com/codersauce/red/issues/580)) ([17a2279](https://github.com/codersauce/red/commit/17a2279de034b843f0b2b6d6def80bd02c028945))
+- **agent:** Pin the question above its answer and jump to either end ([#579](https://github.com/codersauce/red/issues/579)) ([c1c2a79](https://github.com/codersauce/red/commit/c1c2a7954305d402b628bc0e4628772e1a1f3652))
+- **agent:** Confirm copies in the agent window and copy on select ([#578](https://github.com/codersauce/red/issues/578)) ([b8d11d2](https://github.com/codersauce/red/commit/b8d11d27f76b15bf9477843f8f9a5b08bd7a41ce))
+- **syntax:** Highlight tmux configuration files ([#567](https://github.com/codersauce/red/issues/567)) ([80d78e1](https://github.com/codersauce/red/commit/80d78e105c2412f0e28e207764455e62c98f24f0))
+
+### Bug Fixes
+
+- **editor:** Stop `.` from ending red after `J` on a selection ([#639](https://github.com/codersauce/red/issues/639)) ([bbf2257](https://github.com/codersauce/red/commit/bbf225723656977225df55a839172a63b1d73386))
+- **guide:** Stop freezing when Flare no longer needs a search ([#640](https://github.com/codersauce/red/issues/640)) ([70695f2](https://github.com/codersauce/red/commit/70695f2d36e39a22038e12be948954d0af669637))
+- **editor:** Stop crashing after joining selected lines ([#638](https://github.com/codersauce/red/issues/638)) ([23ff716](https://github.com/codersauce/red/commit/23ff7163f3ab2983dc2b9c0234ee593da614a219))
+- **terminal:** Say that Claude Code's rules do not apply in a terminal you hand over ([#634](https://github.com/codersauce/red/issues/634)) ([57c9d64](https://github.com/codersauce/red/commit/57c9d644febb8e9e634a41fa06b5e1dba233b022))
+- Keep the pane title in tmux and say what Flare needs without Codex ([#632](https://github.com/codersauce/red/issues/632)) ([f55a71a](https://github.com/codersauce/red/commit/f55a71a0a38aac0a6867c254749608f4a0b48c92))
+- **terminal:** Refuse a line as soon as a Codex rule forbids one of its commands ([#631](https://github.com/codersauce/red/issues/631)) ([73ff178](https://github.com/codersauce/red/commit/73ff1788ac536d6b8b6b9796619e2a79f9cfce7c))
+- Start on Linux with glibc 2.34 ([#629](https://github.com/codersauce/red/issues/629)) ([5c2cefd](https://github.com/codersauce/red/commit/5c2cefd65aa4a121243c1ae68235bfce5cb68cec))
+- Keep Git status on Windows in the project's own checkouts ([#626](https://github.com/codersauce/red/issues/626)) ([7a61be7](https://github.com/codersauce/red/commit/7a61be724073d8cda7b38c54232544797c207369))
+- **helix:** Don't count compiling a query against its time limit ([#627](https://github.com/codersauce/red/issues/627)) ([4dc3eb8](https://github.com/codersauce/red/commit/4dc3eb85433bddf1e08f067391d9217bc839461a))
+- **lsp:** Show rust methods after a dot instead of timing out ([#623](https://github.com/codersauce/red/issues/623)) ([881ac19](https://github.com/codersauce/red/commit/881ac1915ccca24c3d02033f17e9506962513d3b))
+- **agent:** Let Claude Code work in the worktrees of a trusted repository ([#622](https://github.com/codersauce/red/issues/622)) ([1fee481](https://github.com/codersauce/red/commit/1fee481a7a87a893dd8fe9709cd6abfcdbcf49bf))
+- Pick files and repositories only on this computer or on the project's own share ([#617](https://github.com/codersauce/red/issues/617)) ([61a8e0b](https://github.com/codersauce/red/commit/61a8e0b5108a30ae9fd3c14fa4b2c0a3cb29c937))
+- **editor:** Let escape cancel a count, as in neovim ([#621](https://github.com/codersauce/red/issues/621)) ([0021e85](https://github.com/codersauce/red/commit/0021e85f35f360334fed5e4f713ae0b8260dd7a5))
+- **lsp:** Limit the memory of a stuck language server and end its processes ([#612](https://github.com/codersauce/red/issues/612)) ([8afb7a3](https://github.com/codersauce/red/commit/8afb7a307b29a633782d17abb68a08834c92ac5b))
+- **editor:** Keep the cursor visible when jumping within a long wrapped line ([#616](https://github.com/codersauce/red/issues/616)) ([119a2d7](https://github.com/codersauce/red/commit/119a2d73e5fb648f51fb914213ff77eeecd8c841))
+- **plugins:** Remove RPC storage on plugin remove --purge ([#574](https://github.com/codersauce/red/issues/574)) ([e38fde0](https://github.com/codersauce/red/commit/e38fde0e1a8e30ff0fd9b79d3d4b6ab963964cdd))
+- **plugin:** End a stuck plugin worker when red is gone ([#614](https://github.com/codersauce/red/issues/614)) ([a9907bf](https://github.com/codersauce/red/commit/a9907bfcd9b1d452277cb27c96cf34a3d7587c21))
+- **lsp:** Start when the language server can't open the first file ([#613](https://github.com/codersauce/red/issues/613)) ([fc366be](https://github.com/codersauce/red/commit/fc366be341438a9358c30979dbf661d84e697c53))
+- **window:** Keep the cursor when splitting a window ([#611](https://github.com/codersauce/red/issues/611)) ([c5a0879](https://github.com/codersauce/red/commit/c5a0879daf22e4b3c18f811da40ad7f29aa85f8a))
+- **editor:** Give put text the line ending of the file ([#609](https://github.com/codersauce/red/issues/609)) ([4f83339](https://github.com/codersauce/red/commit/4f83339081b69719cd04a04c08087f55ff052ca1))
+- **editor:** Keep CRLF line endings when pasting several lines in insert mode ([#606](https://github.com/codersauce/red/issues/606)) ([014e281](https://github.com/codersauce/red/commit/014e2811c7591f2aff7329597d815b2707f27fe0))
+- **release:** Start on Linux systems with glibc 2.34 again ([#607](https://github.com/codersauce/red/issues/607)) ([8fefca0](https://github.com/codersauce/red/commit/8fefca0ba13e269dbb4810fbd9eec868d71c5441))
+- **images:** Draw images at their place in tmux ([#604](https://github.com/codersauce/red/issues/604)) ([b711d80](https://github.com/codersauce/red/commit/b711d802efb6a3e1a1cafbc4f56e4e5e41650cc1))
+- **editor:** Keep arrow keys and ctrl-u right after suggestions and inserted registers ([#601](https://github.com/codersauce/red/issues/601)) ([b6baa4b](https://github.com/codersauce/red/commit/b6baa4b75f53fa90947f4a7a1bdc30d4e329d118))
+- **terminal:** Keep the last words when the window closes ([#605](https://github.com/codersauce/red/issues/605)) ([bd3d08c](https://github.com/codersauce/red/commit/bd3d08cbdb534518a7929529c7fab55605a23f73))
+- **terminal:** Keep the agent's commands off the clipboard in shared terminals ([#603](https://github.com/codersauce/red/issues/603)) ([79fee14](https://github.com/codersauce/red/commit/79fee143bc9ee989740c844b3e741c866fac4965))
+- **terminal:** Keep a paste together that arrives while Red starts on Windows ([#602](https://github.com/codersauce/red/issues/602)) ([0b7d950](https://github.com/codersauce/red/commit/0b7d9509be82d1adb283eecd63e6e8d2013568b5))
+- **release:** Ship every license and check that terminals work ([#598](https://github.com/codersauce/red/issues/598)) ([f8220ee](https://github.com/codersauce/red/commit/f8220eea579a8efeb16aa762d5f5d7a523763a9d))
+- **editor:** Keep running when Escape follows an arrow key in a new indented line ([#597](https://github.com/codersauce/red/issues/597)) ([a841853](https://github.com/codersauce/red/commit/a84185303649cf6cde4c5dec94bf90ee68fa2f4e))
+- **editor:** Keep the cursor visible next to comments and search less for Copilot ([#596](https://github.com/codersauce/red/issues/596)) ([95317fb](https://github.com/codersauce/red/commit/95317fb300f346bed2adc17afe4ff5db4e7d711a))
+- **images:** Draw Sixel images in their own proportions ([#595](https://github.com/codersauce/red/issues/595)) ([49ded77](https://github.com/codersauce/red/commit/49ded77d3ea3de160268c300d85e220433a27ab2))
+- **terminal:** End after a signal even if the terminal takes no more output ([#593](https://github.com/codersauce/red/issues/593)) ([dcd769f](https://github.com/codersauce/red/commit/dcd769fe7a6eddd02cc2199d635b2ba0c165142b))
+- **terminal:** Keep what is typed while Red starts ([#590](https://github.com/codersauce/red/issues/590)) ([8af4e5f](https://github.com/codersauce/red/commit/8af4e5f5ba4a0b3bd3f61d6640c9f4c586187124))
+- **editor:** Fix pickers, settings, and recovery that quietly did nothing or too much ([#589](https://github.com/codersauce/red/issues/589)) ([9521de7](https://github.com/codersauce/red/commit/9521de7c8717e276a913bce4ffe52a7c90d45b67))
+- **editor:** Keep running and keep work through bad paths, pipes, damaged plugins, and signals ([#588](https://github.com/codersauce/red/issues/588)) ([3e11bc8](https://github.com/codersauce/red/commit/3e11bc81d3edc71fd032cec593fda2d4353d53f0))
+- **images:** Keep pictures right across splits, scrolling, and zoom ([#584](https://github.com/codersauce/red/issues/584)) ([8a688f7](https://github.com/codersauce/red/commit/8a688f7114b13101aee8d43e65667046c173965b))
+- **agent:** Let a rebound jump key win over the Follow keys ([#581](https://github.com/codersauce/red/issues/581)) ([bf2af3f](https://github.com/codersauce/red/commit/bf2af3f6a6496a1d5719cde7f6f17570c9f8a5b7))
+- **detach:** Keep the unsaved text of a crashed session when it is started again ([#577](https://github.com/codersauce/red/issues/577)) ([18949dd](https://github.com/codersauce/red/commit/18949dd0c8cad3f9a7446848d6e64d8ddc539300))
+- **editor:** Survive background panics, reattach at once, and end language servers ([#576](https://github.com/codersauce/red/issues/576)) ([2a3dcea](https://github.com/codersauce/red/commit/2a3dceae668b8d6273d1b76b5ac1111f76fb84d7))
+- **editor:** Prevent crashes on damaged images and split flags, and keep unsaved files open ([#575](https://github.com/codersauce/red/issues/575)) ([ee5bda7](https://github.com/codersauce/red/commit/ee5bda74f80426cba47ed888e749e0e5b62fd7ff))
+- **editor:** Support Vim registers and keep edits where the cursor is drawn ([#573](https://github.com/codersauce/red/issues/573)) ([0479d2d](https://github.com/codersauce/red/commit/0479d2da87d19033b1a8225046432ae74315c951))
+- **editor:** Keep picker filters, block highlights and line ends out of the wrong edits ([#572](https://github.com/codersauce/red/issues/572)) ([3d23e0d](https://github.com/codersauce/red/commit/3d23e0d852a6859823ead110951f084b4c7bf5bf))
+- **config:** Start when a key group contains a mistake ([397b1b8](https://github.com/codersauce/red/commit/397b1b80705d3741bb5d47e595343f10e0e3ce68))
+- **helix:** Keep the text intact when reloading a changed file ([4821cc3](https://github.com/codersauce/red/commit/4821cc3815ceb0c90f2b60d29d51f5a34f547bad))
+- **agent:** Keep added lines in order when applying an edit ([7bb682f](https://github.com/codersauce/red/commit/7bb682f0bac59ed08b976d148e8fb898ff5b02b4))
+- **agent:** Ask before an edit overwrites unsaved changes ([4d057be](https://github.com/codersauce/red/commit/4d057bef7ff7d52b6dea4b61812d49ebbb5c7ea5))
+- **editing:** Update vimlet to 0.2.2 ([#570](https://github.com/codersauce/red/issues/570)) ([df7fd7f](https://github.com/codersauce/red/commit/df7fd7f5f231f121f68b1f6078eefc00ed416781))
+- **session:** Delete old session folders on Windows too ([7cf1dd6](https://github.com/codersauce/red/commit/7cf1dd69124ad707a875560f1ed6be51a1471405))
+- **session:** Delete old session folders ([c8da97b](https://github.com/codersauce/red/commit/c8da97b04c82c22905ef34a620ccfed5d06e6033))
+- **files:** Undo a deletion when another trash record is damaged ([1415615](https://github.com/codersauce/red/commit/1415615da5e92622db75a8be59fbebad6d2d56db))
+- **editing:** End lines only at a line feed ([a06cd98](https://github.com/codersauce/red/commit/a06cd98b07feb1c959faaba9c3b5b04eefce1fcd))
+- **input:** Read keys on macOS when stdin isn't the terminal ([8ac6bdf](https://github.com/codersauce/red/commit/8ac6bdf6f752da78bf048d29fee1ae1d974c2cc6))
+- **editing:** Paste a line copied from the end of a file whole ([47b768e](https://github.com/codersauce/red/commit/47b768e65414ce01730290743e9118e31564f481))
+- **theme:** Report a color with other letters as invalid ([5648a32](https://github.com/codersauce/red/commit/5648a32df1d09a18711251cc600ce0678e67db80))
+- **statusline:** Count Git changes in the background ([91fea22](https://github.com/codersauce/red/commit/91fea2248b72d3854c3c9bc10f3d4b8903eee03f))
+- **panels:** Select the clicked row above a list of shortcuts ([86f9625](https://github.com/codersauce/red/commit/86f962578840a8fbe39bdac91689926b0c787e54))
+- **markdown:** Don't download images that are turned off ([3dc6244](https://github.com/codersauce/red/commit/3dc6244c188d263b085bf0c5a6185051c76ba02c))
+- **lsp:** Accept servers that describe a feature with an object ([b0191bb](https://github.com/codersauce/red/commit/b0191bbaf8df1ef7b55483b0acba9e179f73e12d))
+- **filetypes:** Recognize .rpmnew files and XHTML without an extension ([6f9f088](https://github.com/codersauce/red/commit/6f9f088c6dcd6904232bced807c3a80d410f053d))
+- **lsp:** Keep jumps working after go to definition without a server ([89f7500](https://github.com/codersauce/red/commit/89f7500675ded9a9ff231feef7d5f682ff5e87e2))
+- **plugins:** Stop a text pattern that takes too long ([2805ba8](https://github.com/codersauce/red/commit/2805ba88ba08e13da907a834017df87c4af4b4af))
+- **plugins:** Stop a plugin's companion that no longer answers ([03064d0](https://github.com/codersauce/red/commit/03064d0e2cbacf6da2af86db619b5db9a715dd57))
+- **plugins:** Keep the editor open when plugin data can't be saved ([6576451](https://github.com/codersauce/red/commit/6576451bbd4254412bbec3773871f16491b16229))
+- **preferences:** Keep what other windows have saved ([5f3015d](https://github.com/codersauce/red/commit/5f3015d7fb0363157d12e50ea4b185be9b842dca))
+- **preferences:** Keep the old file until the new one is complete ([dc86bd3](https://github.com/codersauce/red/commit/dc86bd3d92f604f80f5814435f1336829c70c2e5))
+- **save:** Finish a save when its language server is reloaded ([a44e936](https://github.com/codersauce/red/commit/a44e9369945143d8de780c63d14b0c28408ada2e))
+- **lsp:** Keep the editor running when a language server stops reading ([8e23301](https://github.com/codersauce/red/commit/8e2330177d57ab9d1583f6deaf1b92dc5e4832ba))
+- **editing:** Keep the cursor on pasted lines that get reindented ([#569](https://github.com/codersauce/red/issues/569)) ([663159a](https://github.com/codersauce/red/commit/663159a30a989f032296070b73777dd1892f2a2c))
+
+### Documentation
+
+- **readme:** Show what makes red special and use the current logo ([#615](https://github.com/codersauce/red/issues/615)) ([851fa75](https://github.com/codersauce/red/commit/851fa7505717b3f013fad83c7952996ebab00cf6))
+
+### Refactoring
+
+- Move shared helpers out of the Husk crates ([#563](https://github.com/codersauce/red/issues/563)) ([d278683](https://github.com/codersauce/red/commit/d27868333fec6f54715fdff9ec15329a378b604f))
+
+### Testing
+
+- **terminal:** Wait for a new prompt, not an earlier one ([#628](https://github.com/codersauce/red/issues/628)) ([a7c22ae](https://github.com/codersauce/red/commit/a7c22aee3b3ac3e81b35e1c41d505b8f47e0aa76))
+- **git:** Give Git time to answer on a busy computer ([#625](https://github.com/codersauce/red/issues/625)) ([ade8aea](https://github.com/codersauce/red/commit/ade8aea4a5795a7b9b4381c095f9305e54b77aba))
+- **images:** Wait for the picture before the reuse check ([#624](https://github.com/codersauce/red/issues/624)) ([566d90c](https://github.com/codersauce/red/commit/566d90c94a451ccd797f6c121d82a013b9d4cd84))
+- Hold slow work instead of limiting its time ([#610](https://github.com/codersauce/red/issues/610)) ([3578af6](https://github.com/codersauce/red/commit/3578af636056824ff5521eca7e73c99938f57deb))
+- **explore:** Prove that input works during an index without a time limit ([#608](https://github.com/codersauce/red/issues/608)) ([c2b5feb](https://github.com/codersauce/red/commit/c2b5feb05698905b442523b1010303bcf8f1d73f))
+- **session:** Close the folder before it gets deleted ([87fb458](https://github.com/codersauce/red/commit/87fb458b35176dcb2aee5662f390b9be020751f6))
+- **plugins:** Cover the plugin host with Lua instead of Husk ([#564](https://github.com/codersauce/red/issues/564)) ([f687c1c](https://github.com/codersauce/red/commit/f687c1c56f2688a035da9507ff0336dfc64fdd77))
+
+### Continuous Integration
+
+- Run slow Linux jobs on WarpBuild and scheduled tests on GitHub ([#583](https://github.com/codersauce/red/issues/583)) ([2b8b2d8](https://github.com/codersauce/red/commit/2b8b2d85d955df406b21df2626d3f3b09dedfe12))
+- Run Apple Silicon jobs on WarpBuild for listed authors ([#582](https://github.com/codersauce/red/issues/582)) ([77c5260](https://github.com/codersauce/red/commit/77c52609bea0b78282ca0fc8197e62f7a19ddcd1))
+
 ## [0.17.0](https://github.com/codersauce/red/compare/v0.16.3...v0.17.0)
 
 ### Features
