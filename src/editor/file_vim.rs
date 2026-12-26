@@ -14,7 +14,10 @@ pub(super) use targets::syntax_target;
 
 use crate::editing::RopeText;
 
-use super::{Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, TabStops, TextPosition};
+use super::{
+    Action, CaseTransform, Editor, Mode, RenderBuffer, Runtime, SemanticChange, SemanticChangeStep,
+    TabStops, TextPosition,
+};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation as _;
 use vimlet::{
@@ -24,6 +27,8 @@ use vimlet::{
 };
 
 pub(super) const REPEAT_HOST_CHANGE: u64 = 1;
+/// Like the one above, but a count before `.` does not matter, as in Neovim.
+const REPEAT_VISUAL_JOIN: u64 = 3;
 
 #[derive(Default)]
 pub(super) struct FileVim {
@@ -446,6 +451,7 @@ impl Editor {
                 return Ok(());
             }
         }
+        let join = self.join_to_repeat(&input);
         // Native insert and mode hooks dispatch nested actions. They share the open Red
         // transaction, while this invocation retains the outstanding Vimlet operation.
         let mut vim = std::mem::take(&mut self.file_vim);
@@ -487,7 +493,29 @@ impl Editor {
         }
         self.end_register_use(&mut vim, command);
         self.file_vim = vim;
+        if let Some((_, join)) = join.filter(|(before, _)| *before != self.file_version()) {
+            self.file_vim.session.record_host_change(REPEAT_VISUAL_JOIN);
+            self.last_semantic_change =
+                Some(SemanticChange::Recipe(vec![SemanticChangeStep::Action(
+                    Action::VimletInput(join),
+                )]));
+        }
         result
+    }
+
+    /// Vimlet joins a selection, but fails when `.` repeats that. So `.` joins as many lines
+    /// from the cursor instead. Returns that command and the text's version before the join.
+    fn join_to_repeat(&self, input: &Input) -> Option<(DocumentVersion, Input)> {
+        let selection = self.selection.filter(|_| self.is_visual())?;
+        let mut input = input.clone();
+        let Binding::Command(command) = &mut input.binding else {
+            return None;
+        };
+        if !matches!(command.action, vimlet::Action::Join { .. }) {
+            return None;
+        }
+        command.count = selection.y0.abs_diff(selection.y1) + 1;
+        Some((self.file_version(), input))
     }
 
     async fn finish_file_steps(
