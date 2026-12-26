@@ -420,6 +420,11 @@ impl Editor {
         Ok(name)
     }
 
+    /// Whether something bled that a window hasn't heard of. Taking it makes this false.
+    pub(super) fn has_bleeding(&self) -> bool {
+        !self.blood.passed_on.is_empty()
+    }
+
     pub(super) fn take_bleeding(&mut self) -> Vec<Bleeding> {
         std::mem::take(&mut self.blood.passed_on)
     }

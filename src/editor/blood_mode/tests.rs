@@ -648,3 +648,71 @@ fn a_window_gets_told_what_bleeds() {
     editor.bleed_saved();
     assert!(editor.take_bleeding().is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_idle_window_hears_of_blood_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs").display().to_string();
+    let mut editor = editor();
+    *editor.current_buffer_mut() = Buffer::new(Some(file), PAGE_OF_CODE.into());
+    let uri = editor.current_buffer().uri().unwrap().unwrap();
+    let mut core = crate::editor::DetachedEditorCore::embedded(editor)
+        .await
+        .unwrap();
+    core.editor.toggle_blood_mode().unwrap();
+    core.editor.render(&mut core.render_buffer).unwrap();
+    // Nobody presses a key in this test. Only the background work goes on.
+    let mut quiet = 0;
+    while quiet < 20 {
+        quiet = match core.tick().await.unwrap() {
+            Some(_) => 0,
+            None => quiet + 1,
+        };
+        core.take_bleeding();
+    }
+
+    let error: Diagnostic = serde_json::from_value(serde_json::json!({
+        "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 11}},
+        "severity": 1, "message": "no such name"
+    }))
+    .unwrap();
+    let report = |core: &mut crate::editor::DetachedEditorCore, errors: &[Diagnostic]| {
+        let kind = crate::editor::diagnostics::DiagnosticReportKind::Push;
+        core.editor.update_diagnostics(Some(&uri), errors, kind);
+    };
+    for step in ["error", "fixed", "saved", "drain"] {
+        match step {
+            "error" => report(&mut core, std::slice::from_ref(&error)),
+            "fixed" => report(&mut core, &[]),
+            "saved" => core.editor.bleed_saved(),
+            _ => drop(core.editor.toggle_blood_mode().unwrap()),
+        }
+        // Whatever else the change draws comes before the error has settled.
+        if matches!(step, "error" | "fixed") {
+            while core.tick().await.unwrap().is_some() {
+                assert!(core.take_bleeding().is_empty(), "{step}");
+            }
+            let changed = core.editor.blood.watch.changed.as_mut();
+            *changed.unwrap() -= Duration::from_secs(1);
+        }
+        let mut heard = Vec::new();
+        for _ in 0..50 {
+            // Like the window, which only looks when something is published.
+            if core.tick().await.unwrap().is_some() {
+                heard.push(core.take_bleeding());
+            }
+        }
+        assert_eq!(heard.len(), 1, "{step}: {heard:?}");
+        let expected = match heard[0].as_slice() {
+            [Bleeding::Moment { moment, .. }] => match moment {
+                Moment::Error(..) => "error",
+                Moment::Fixed(..) => "fixed",
+                Moment::Saved(..) => "saved",
+                Moment::Cut(_) => "cut",
+            },
+            [Bleeding::Drain(_)] => "drain",
+            _ => "something else",
+        };
+        assert_eq!(expected, step);
+    }
+}
