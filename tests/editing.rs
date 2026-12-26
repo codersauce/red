@@ -8301,6 +8301,110 @@ async fn a_key_that_only_joins_lines_ends_visual_mode_too() {
     }
 }
 
+/// The texts are what Neovim makes of the same keys.
+#[tokio::test]
+async fn dot_joins_as_many_lines_as_the_selection_had() {
+    let text = "one\n  two\n\n  four\n) five\nsix\n  seven\neight\n";
+    for (select, joined, repeated) in [
+        (
+            "j",
+            "one two\n\n  four\n) five\nsix\n  seven\neight\n",
+            "one two\nfour\n) five\nsix\n  seven\neight\n",
+        ),
+        (
+            "jj",
+            "one two\n  four\n) five\nsix\n  seven\neight\n",
+            "one two\n  four) five six\n  seven\neight\n",
+        ),
+    ] {
+        for (start, modifiers) in [
+            ('v', KeyModifiers::NONE),
+            ('V', KeyModifiers::NONE),
+            ('v', KeyModifiers::CONTROL),
+        ] {
+            // The count does not matter to a selection.
+            for join in ["J", "3J"] {
+                let mut h = EditorHarness::with_config(
+                    Buffer::new(None, text.into()),
+                    default_key_config(),
+                );
+                type_normal_keys(&mut h, "qa").await;
+                press_key(&mut h, KeyCode::Char(start), modifiers).await;
+                type_normal_keys(&mut h, select).await;
+                type_normal_keys(&mut h, join).await;
+                h.assert_buffer_contents(joined);
+                type_normal_keys(&mut h, "j0.").await;
+                h.assert_mode(Mode::Normal);
+                h.assert_buffer_contents(repeated);
+                type_normal_keys(&mut h, "qu").await;
+                h.assert_buffer_contents(joined);
+                type_normal_keys(&mut h, "u").await;
+                h.assert_buffer_contents(text);
+                type_normal_keys(&mut h, "gg0@a").await;
+                h.assert_buffer_contents(repeated);
+                // Another change takes its place.
+                type_normal_keys(&mut h, "gg0x.").await;
+                h.assert_line_contents(0, "e two\n");
+            }
+        }
+    }
+}
+
+/// Every key of Visual mode, also one that is added later. The keys after Space open
+/// something, and do not change the text.
+#[tokio::test]
+async fn dot_works_after_every_key_of_visual_mode() {
+    fn press(name: &str) -> Vec<(KeyCode, KeyModifiers)> {
+        let (key, modifiers) = match name.strip_prefix("Ctrl-") {
+            Some(key) => (key, KeyModifiers::CONTROL),
+            None => (name, KeyModifiers::NONE),
+        };
+        key.chars()
+            .map(|key| (KeyCode::Char(key), modifiers))
+            .collect()
+    }
+    let keys = default_key_config().keys;
+    // These two take the next key themselves, or come from the keys of Normal mode.
+    let mut tried = vec![press("rz"), press("3J")];
+    for (name, action) in keys.visual.iter().chain(&keys.visual_block) {
+        match action {
+            _ if ["Esc", " "].contains(&name.as_str()) => {}
+            KeyAction::Nested(nested) => tried.extend(
+                nested
+                    .keys()
+                    .map(|second| [press(name), press(second)].concat()),
+            ),
+            _ => tried.push(press(name)),
+        }
+    }
+    assert!(tried.len() > 20, "{tried:?}");
+
+    let text = "one 1\n  two 2\n\n    four 4\nfive 5\nsix 6\n  seven 7\neight 8\n";
+    for keys in &tried {
+        for start in ["v", "V", "Ctrl-v"] {
+            println!("{start} j {keys:?}");
+            let mut h =
+                EditorHarness::with_config(Buffer::new(None, text.into()), default_key_config());
+            // Something to put, and to repeat if the key itself changes nothing.
+            type_normal_keys(&mut h, "yyx").await;
+            for (code, modifiers) in [press(start), press("j"), keys.clone()].concat() {
+                press_key(&mut h, code, modifiers).await;
+            }
+            if h.is_insert() {
+                type_normal_keys(&mut h, "Q").await;
+            }
+            press_key(&mut h, KeyCode::Esc, KeyModifiers::NONE).await;
+            for more in ["j.", "j2.", "u", "."] {
+                type_normal_keys(&mut h, more).await;
+                // The first frame can hide what the second one meets.
+                h.render_row(0).unwrap();
+                h.render_row(0).unwrap();
+                h.assert_mode(Mode::Normal);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn join_ex_command_supports_count_and_bang() {
     for (contents, command, expected) in [
