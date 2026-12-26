@@ -195,7 +195,10 @@ impl Editor {
 
         let Some(found) = self.search_project(&place, name, shown)? else {
             // Nobody sees this. The command runs again when the search is over.
-            return Ok(Fact::default());
+            return Ok(Fact {
+                searching: true,
+                ..Fact::default()
+            });
         };
         let mut paths = self.files_that_define(name, found.paths);
         if let Some(only_in) = only_in {

@@ -489,7 +489,7 @@ impl Editor {
             old.is_none_or(|old| old != now && known.contains(old))
         });
         known.extend(own);
-        if self.guide.search.is_some() {
+        if fact.searching {
             self.guide.consent.approved.push_front(held);
             return Ok(());
         }

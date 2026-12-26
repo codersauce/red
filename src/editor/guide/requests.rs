@@ -263,7 +263,7 @@ impl Editor {
     }
 
     /// The user chose one of the offers. It belongs to the same request, so `u` takes
-    /// back both.
+    /// back both. An offer that is still searching gives way to it.
     pub(super) async fn take_offer(
         &mut self,
         index: usize,
@@ -273,6 +273,8 @@ impl Editor {
         let Some(command) = self.guide.request.offers.get(index).cloned() else {
             return Ok(());
         };
+        self.guide.request.queue.clear();
+        self.guide.search = None;
         self.guide.arrows.clear();
         self.guide.request.so_far = SoFar::default();
         self.trust_places();
@@ -408,6 +410,8 @@ impl Editor {
                 self.guide.dirty = true;
                 self.carry_out(step, buffer, runtime).await?;
             } else {
+                // The step that wanted it can have ended without it.
+                self.guide.search = None;
                 return Ok(None);
             }
         }
@@ -509,7 +513,7 @@ impl Editor {
             return Ok(());
         }
         let fact = self.run_guide_command(&command, buffer, runtime).await?;
-        if self.guide.search.is_some() {
+        if fact.searching {
             // It runs again with what the search finds.
             self.guide.request.queue.push_front(Step::Do(command));
         } else {
