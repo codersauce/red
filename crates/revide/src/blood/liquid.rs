@@ -17,7 +17,7 @@ const HEIGHT: TextureFormat = TextureFormat::Rgba16Float;
 /// The trail, its age, the height of slow blood and that of drops that fly.
 const FILM: TextureFormat = TextureFormat::Rgba16Float;
 /// How many numbers the shader gets.
-const SETTINGS: u64 = 14;
+const SETTINGS: u64 = 16;
 const DROP: u64 = 7;
 /// The surface is smooth, so a height map with a quarter of the pixels is enough.
 const DETAIL: u32 = 2;
@@ -294,6 +294,8 @@ impl CallbackTrait for Liquid {
                 rate,
                 Drying::FULL,
                 f32::from(u8::from(self.drying.is_some())),
+                Drying::RISE,
+                Drying::FALL,
             ]),
         );
         let drops = bytes(&self.drops);

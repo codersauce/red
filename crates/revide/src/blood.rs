@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::*;
 use red::{
     color::Color,
-    editor::native::blood::{contrast, Bleeding, Blood, Field, Moment, Pane},
+    editor::native::blood::{contrast, Bleeding, Blood, Drying, Field, Moment, Pane},
     headless::LinePatch,
     theme::Style,
 };
@@ -533,6 +533,24 @@ impl Motion {
         grid.paint_letters(p, letters);
     }
 
+    /// How much a cell needs its word on top of the liquid, from 0 to 1.
+    fn cover(&self, column: usize, row: usize) -> f32 {
+        let (x, y) = (column as isize * 2, row as isize * 2);
+        let share = |surface: fn(&Field, isize, isize) -> f32, touched: f32, wet: f32| {
+            let amount = [(0, 0), (1, 0), (0, 1), (1, 1)]
+                .map(|(dx, dy)| surface(&self.field, x + dx, y + dy))
+                .into_iter()
+                .fold(0., f32::max);
+            ((amount - touched) / (wet - touched)).clamp(0., 1.)
+        };
+        if self.blood.drying().is_none() {
+            return share(Field::at, 0.25, 0.45);
+        }
+        // Liquid that only touches a cell is far from the middle of its samples. Slow blood
+        // is still there when its drops are gone.
+        share(Field::at, 0.03, 0.09).max(share(Field::slow, Drying::GONE, 0.23))
+    }
+
     /// Blood never hides a word. Words that it touches are drawn again on top, and so
     /// are words that still have their old colors.
     fn paint_words(&self, p: &Painter, grid: &Grid, lines: &[Option<LinePatch>]) {
@@ -544,15 +562,8 @@ impl Motion {
                 let corners = self.corners(columns.start, row);
                 (!corners.iter().all(|tide| tide.is_over())).then_some((page, corners))
             });
-            let (x, y) = (columns.start as isize * 2, row as isize * 2);
-            let amount = [(0, 0), (1, 0), (0, 1), (1, 1)]
-                .map(|(dx, dy)| self.field.at(x + dx, y + dy))
-                .into_iter()
-                .fold(0., f32::max);
             let calm = self.blood.drying().is_some();
-            // A single drop that only touches a cell is far from the middle of its samples.
-            let (touched, wet) = if calm { (0.06, 0.18) } else { (0.25, 0.45) };
-            let cover = ((amount - touched) / (wet - touched)).clamp(0., 1.);
+            let cover = self.cover(columns.start, row);
             let bounds = cells(grid, columns, row..row + 1);
             let mut add = |bounds, color, opacity| {
                 let style = Style {
