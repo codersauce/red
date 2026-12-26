@@ -180,12 +180,23 @@ struct Program {
     directory: TempDir,
 }
 
+fn not_found(kind: BackendKind) -> String {
+    let name = kind.name();
+    match kind {
+        BackendKind::Claude => format!("{name} was not found"),
+        // The default, so this can be somebody who only has the other one.
+        BackendKind::Codex => format!(
+            "{name} was not found. Install it, or start Red with `red -c agent.backend=claude` to use Claude Code."
+        ),
+    }
+}
+
 fn spawn(
     choice: &Choice,
     configure: impl FnOnce(&mut Command, &Path) -> Result<()>,
 ) -> Result<Program> {
-    let executable = utils::find_executable(&choice.command)
-        .with_context(|| format!("{} was not found", choice.kind.name()))?;
+    let executable =
+        utils::find_executable(&choice.command).with_context(|| not_found(choice.kind))?;
     // It starts in another directory, where a relative path means something else.
     let executable = std::path::absolute(executable)?;
     // Not the project: its instructions and hooks have no say here. Private and new, so
@@ -641,6 +652,26 @@ fn lines(mut output: BufReader<ChildStdout>) -> mpsc::Receiver<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn without_codex_flare_says_how_to_go_on() {
+        let config = AgentConfig {
+            command: Some("/nonexistent/codex".into()),
+            ..AgentConfig::default()
+        };
+        let mut voice = Voice::start(Choice::new(&config), "briefing".into());
+        let Some(Heard::Lost(message)) = voice.heard.recv().await else {
+            panic!("it started");
+        };
+        assert!(
+            message.contains("Codex was not found. Install it"),
+            "{message}"
+        );
+        assert!(
+            message.contains("`red -c agent.backend=claude`"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn codex_gets_the_first_visible_model_of_the_family_at_its_lowest_effort() {
