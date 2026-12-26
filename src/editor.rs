@@ -27010,6 +27010,7 @@ impl Editor {
         if self.note_readonly_text_edit() {
             return;
         }
+        self.bleed_cut(range, new_text);
         let diagnostic_edit = (!self.diagnostics.is_empty())
             .then(|| self.current_buffer().uri().ok().flatten())
             .flatten()
@@ -27919,6 +27920,7 @@ impl Editor {
     }
 
     fn mark_diagnostic_cache_dirty(&mut self) {
+        self.blood_errors_changed();
         if let Some(cache) = &mut self.diagnostic_cache {
             cache.mark_dirty();
         }

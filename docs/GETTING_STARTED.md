@@ -815,6 +815,16 @@ theme. You can keep working while it moves. Your saved theme does not change.
 Pictures stay whole, and blood flows behind them. Like Red's themes, it needs a
 terminal with true color.
 
+While blood mode is on, a few moments bleed too:
+
+- Deleted text turns red and falls off the page. Undo brings it back as usual.
+- A new error drips. When you fix it, the blood returns and the wound closes.
+- Saving a file makes the cursor beat twice.
+
+Letters that you delete one by one while typing don't bleed, and errors wait
+until you leave insert mode. Red skips these moments over SSH, and pauses them
+for a few seconds when the terminal can't keep up.
+
 With `reduced_motion = true` under `[agent]`, and in Revide and detached
 sessions, only the theme changes.
 

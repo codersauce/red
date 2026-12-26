@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     buffer::Buffer,
     config::{Config, MarkdownImagesMode},
-    lsp::LspManager,
+    lsp::{Diagnostic, LspManager},
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -32,14 +32,26 @@ fn page(style: &Style) -> RenderBuffer {
     buffer
 }
 
+fn spill(before: RenderBuffer, now: Instant) -> Motion {
+    let blood = Blood::spill(before.width, before.height, (30, 6), now);
+    Motion::new(blood, before, PAGE)
+}
+
 /// Runs a whole motion at `fps` and hands every composed frame to `check`.
 fn play(returning: bool, fps: f32, mut check: impl FnMut(&Motion)) -> Motion {
     let (before, live) = (page(&PAGE), page(&BLOOD_PAGE));
     let start = Instant::now();
-    let mut motion = Motion::new(before, PAGE, (30, 6), returning, start);
+    let blood = if returning {
+        let mut solid = Vec::new();
+        glyphs(&before, &mut solid);
+        Blood::drain(before.width, before.height, &solid, (30, 6), start)
+    } else {
+        Blood::spill(before.width, before.height, (30, 6), start)
+    };
+    let mut motion = Motion::new(blood, before, PAGE);
     for frame in 1.. {
         let now = start + Duration::from_secs_f32(frame as f32 / fps);
-        if motion.is_over(now) {
+        if motion.blood.is_over(now) {
             break;
         }
         motion.advance(&live, now);
@@ -80,20 +92,23 @@ fn words_are_never_replaced_by_blood() {
 fn blood_reaches_every_cell_and_then_leaves() {
     for (returning, fps) in [(false, 60.0), (false, 15.0), (true, 60.0)] {
         let motion = play(returning, fps, |_| {});
-        assert!(motion.reached.iter().all(|at| *at < motion.clock));
-        if let Flow::Spill(fluid) = &motion.flow {
-            assert!(motion.poured > 100);
-            assert!(fluid.beads.len() < motion.poured / 10);
-        }
+        let cells = motion.frame.cells.len();
+        assert!((0..cells).all(|cell| motion.blood.since(cell) > 0.0));
+        // Almost everything has dried up by then.
+        let mut left = 0;
+        motion.blood.drops(|_, _, _, _| left += 1);
+        assert!(left < 40, "returning {returning}: {left}");
     }
 }
 
 #[test]
 fn a_slow_terminal_cannot_keep_the_blood_forever() {
     let start = Instant::now();
-    let motion = Motion::new(page(&PAGE), PAGE, (0, 0), false, start);
-    assert!(!motion.is_over(start + Duration::from_secs(1)));
-    assert!(motion.is_over(start + GIVE_UP + Duration::from_millis(1)));
+    let motion = spill(page(&PAGE), start);
+    assert!(!motion.blood.is_over(start + Duration::from_secs(1)));
+    assert!(motion
+        .blood
+        .is_over(start + flow::GIVE_UP + Duration::from_millis(1)));
 }
 
 #[test]
@@ -101,7 +116,7 @@ fn text_typed_during_a_spill_shows_at_once() {
     let start = Instant::now();
     let mut before = page(&PAGE);
     before.cells[17 * 60 + 4].style.bg = Some(CLOT);
-    let mut motion = Motion::new(before, PAGE, (30, 6), false, start);
+    let mut motion = spill(before, start);
     let mut live = page(&BLOOD_PAGE);
     live.set_text(4, 17, "x", &BLOOD_PAGE);
     motion.advance(&live, start + Duration::from_millis(50));
@@ -115,12 +130,12 @@ fn text_typed_during_a_spill_shows_at_once() {
 #[test]
 fn text_typed_between_two_steps_shows_through_blood() {
     let start = Instant::now();
-    let mut motion = Motion::new(page(&PAGE), PAGE, (30, 6), false, start);
+    let mut motion = spill(page(&PAGE), start);
     let mut live = page(&BLOOD_PAGE);
     let mut now = start;
     let index = loop {
         now += Duration::from_millis(33);
-        assert!(!motion.is_over(now));
+        assert!(!motion.blood.is_over(now));
         motion.advance(&live, now);
         motion.compose(&live, &BLOOD_PAGE, &[]);
         let mut cells = motion.frame.cells.iter().zip(&live.cells);
@@ -138,7 +153,7 @@ fn text_typed_between_two_steps_shows_through_blood() {
 #[test]
 fn the_cursor_shows_where_blood_has_not_been_yet() {
     let start = Instant::now();
-    let mut motion = Motion::new(page(&PAGE), PAGE, (30, 6), false, start);
+    let mut motion = spill(page(&PAGE), start);
     let mut live = page(&BLOOD_PAGE);
     let index = 17 * live.width + 4;
     live.cells[index].style.bg = Some(BLOOD);
@@ -281,8 +296,7 @@ fn editor_with_a_picture(
 fn next_frame(editor: &mut Editor, buffer: &mut RenderBuffer) {
     let motion = editor.blood.motion.as_mut().unwrap();
     let passed = Duration::from_millis(33);
-    motion.started -= passed;
-    motion.last_step -= passed;
+    motion.blood.rewind(passed);
     motion.last_frame = None;
     editor.service_blood(buffer).unwrap();
 }
@@ -376,4 +390,214 @@ fn a_cursor_move_during_a_spill_draws_the_whole_frame() {
         next_frame(&mut editor, &mut buffer);
     }
     assert!(editor.can_render_cursor_motion_delta());
+}
+
+const PAGE_OF_CODE: &str = "fn main() {\n    let one = 1;\n    let two = 2;\n}\n\nend\n";
+
+/// An editor in blood mode, after the spill, that draws to a terminal nobody sees.
+fn bleeding_editor() -> (Editor, RenderBuffer) {
+    let mut editor = editor();
+    *editor.current_buffer_mut() = Buffer::new(None, PAGE_OF_CODE.into());
+    editor.stdout = std::io::BufWriter::new(Box::new(std::io::sink()));
+    editor.terminal_output_enabled = true;
+    editor.toggle_blood_mode().unwrap();
+    editor.blood.watch = Watch::new(false);
+    let mut buffer = RenderBuffer::new(60, 20, &Style::default());
+    editor.blood.motion = None;
+    editor.render(&mut buffer).unwrap();
+    editor.service_blood(&mut buffer).unwrap();
+    assert!(!editor.blood_is_moving());
+    (editor, buffer)
+}
+
+fn cut(editor: &mut Editor, start: (usize, usize), end: (usize, usize)) {
+    let at = |(line, character)| crate::undo::TextPosition::new(line, character);
+    editor.delete_text_range(crate::undo::TextRange::new(at(start), at(end)), "cut");
+}
+
+#[test]
+fn a_deleted_line_falls_apart_without_covering_the_text() {
+    let (mut editor, mut buffer) = bleeding_editor();
+    cut(&mut editor, (1, 0), (2, 0));
+    let blood = &editor.blood.motion.as_ref().unwrap().blood;
+    let gone: String = blood.letters().iter().map(|l| l.glyph.as_str()).collect();
+    assert_eq!(gone, "letone=1;");
+
+    editor.render(&mut buffer).unwrap();
+    let (mut frames, mut letters, mut stains) = (0, 0, 0);
+    while editor.blood_is_moving() {
+        next_frame(&mut editor, &mut buffer);
+        let shown = editor.previous_render_buffer.as_ref().unwrap();
+        for (index, (shown, real)) in shown.cells.iter().zip(&buffer.cells).enumerate() {
+            if shown == real {
+                continue;
+            }
+            if real.text != " " {
+                assert_eq!(shown.text, real.text);
+                let (fg, bg) = resolve_cell_colors(&shown.style, &editor.theme.style);
+                assert!(crate::color::contrast_ratio(fg, bg) > 4.4);
+            } else if shown.text != real.text {
+                if BLOCKS.contains(&shown.c) {
+                    stains += 1;
+                } else {
+                    assert!(gone.contains(&shown.text));
+                    // A letter beside a word would become a part of it.
+                    let row = &buffer.cells[index / 60 * 60..][..60];
+                    let column = index % 60;
+                    let near = &row[column.saturating_sub(2)..(column + 3).min(60)];
+                    assert!(near.iter().all(|cell| cell.text == " "));
+                    letters += 1;
+                }
+            }
+        }
+        frames += 1;
+        assert!(frames < 100);
+    }
+    assert!(letters > 20 && stains > 100, "{letters} {stains}");
+    // Nothing is left behind.
+    let shown = editor.previous_render_buffer.as_ref().unwrap();
+    assert!(shown.cells == buffer.cells);
+}
+
+#[test]
+fn only_text_that_really_goes_away_bleeds() {
+    let bleeds = |edit: fn(&mut Editor)| {
+        let (mut editor, _) = bleeding_editor();
+        edit(&mut editor);
+        editor.blood_is_moving()
+    };
+    assert!(bleeds(|e| cut(e, (1, 4), (1, 7))));
+    assert!(bleeds(|e| cut(e, (1, 4), (1, 5))));
+    // Blank space, one letter while typing, replaced text and a word that is not seen.
+    assert!(!bleeds(|e| cut(e, (1, 0), (1, 4))));
+    assert!(!bleeds(|e| {
+        e.mode = crate::editing::Mode::Insert;
+        cut(e, (1, 4), (1, 5));
+    }));
+    assert!(!bleeds(|e| {
+        let at = |character| crate::undo::TextPosition::new(1, character);
+        e.begin_transaction("replace");
+        e.replace_range(crate::undo::TextRange::new(at(4), at(7)), "var");
+    }));
+    assert!(!bleeds(|e| {
+        e.config.agent.reduced_motion = true;
+        cut(e, (1, 4), (1, 7));
+    }));
+    assert!(!bleeds(|e| {
+        e.toggle_blood_mode().unwrap();
+        e.blood.motion = None;
+        cut(e, (1, 4), (1, 7));
+    }));
+}
+
+#[test]
+fn moments_stay_in_their_window_and_out_of_a_spill() {
+    let (mut editor, mut buffer) = bleeding_editor();
+    cut(&mut editor, (0, 0), (3, 0));
+    let area = editor.blood.motion.as_ref().unwrap().area.unwrap();
+    editor.render(&mut buffer).unwrap();
+    while editor.blood_is_moving() {
+        next_frame(&mut editor, &mut buffer);
+        let shown = editor.previous_render_buffer.as_ref().unwrap();
+        for (index, (shown, real)) in shown.cells.iter().zip(&buffer.cells).enumerate() {
+            if !area.contains(index % buffer.width, index / buffer.width) {
+                assert!(shown == real);
+            }
+        }
+    }
+
+    editor.toggle_blood_mode().unwrap();
+    editor.toggle_blood_mode().unwrap();
+    cut(&mut editor, (0, 0), (1, 0));
+    let motion = editor.blood.motion.as_ref().unwrap();
+    assert!(motion.area.is_none() && motion.blood.letters().is_empty());
+}
+
+#[test]
+fn errors_bleed_when_they_appear_and_heal_when_they_go() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("main.rs").display().to_string();
+    let (mut editor, mut buffer) = bleeding_editor();
+    *editor.current_buffer_mut() = Buffer::new(Some(file), PAGE_OF_CODE.into());
+    editor.render(&mut buffer).unwrap();
+    editor.service_blood(&mut buffer).unwrap();
+
+    let uri = editor.current_buffer().uri().unwrap().unwrap();
+    let error: Diagnostic = serde_json::from_value(serde_json::json!({
+        "range": {"start": {"line": 1, "character": 8}, "end": {"line": 1, "character": 11}},
+        "severity": 1, "message": "no such name"
+    }))
+    .unwrap();
+    let report = |editor: &mut Editor, errors: &[Diagnostic]| {
+        let kind = crate::editor::diagnostics::DiagnosticReportKind::Push;
+        editor.update_diagnostics(Some(&uri), errors, kind);
+    };
+    let settle = |editor: &mut Editor| {
+        let changed = editor.blood.watch.changed.as_mut();
+        *changed.unwrap() -= Duration::from_secs(1);
+        editor.watch_errors();
+    };
+
+    // The server can still take a new report back.
+    report(&mut editor, std::slice::from_ref(&error));
+    editor.watch_errors();
+    assert!(!editor.blood_is_moving());
+    // Nobody wants to be told about half a word.
+    editor.mode = crate::editing::Mode::Insert;
+    settle(&mut editor);
+    assert!(!editor.blood_is_moving());
+    editor.mode = crate::editing::Mode::Normal;
+    editor.watch_errors();
+    assert!(editor.blood_is_moving());
+
+    editor.blood.motion = None;
+    report(&mut editor, std::slice::from_ref(&error));
+    settle(&mut editor);
+    assert!(!editor.blood_is_moving(), "the same error is no news");
+    report(&mut editor, &[]);
+    settle(&mut editor);
+    assert!(editor.blood_is_moving());
+}
+
+#[test]
+fn holding_a_delete_key_keeps_one_small_puddle() {
+    let (mut editor, mut buffer) = bleeding_editor();
+    let line = "    let blood = pump(heart, 96);\n";
+    *editor.current_buffer_mut() = Buffer::new(None, line.repeat(300));
+    editor.render(&mut buffer).unwrap();
+    for left in (1..=300).rev() {
+        cut(&mut editor, (0, 0), (1, 0));
+        editor.render(&mut buffer).unwrap();
+        next_frame(&mut editor, &mut buffer);
+        let blood = &editor.blood.motion.as_ref().unwrap().blood;
+        assert!(blood.letters().len() <= flow::MAX_LETTERS);
+        let mut drops = 0;
+        blood.drops(|_, _, _, _| drops += 1);
+        assert!(drops <= 900, "{drops}");
+        assert_eq!(editor.current_buffer().len(), left - 1);
+    }
+}
+
+#[test]
+fn a_second_window_of_the_same_file_stays_clean() {
+    let (mut editor, mut buffer) = bleeding_editor();
+    editor.window_manager.split_vertical(0);
+    editor.render(&mut buffer).unwrap();
+    let gone = editor.moment_area();
+    assert!(gone.width < 40);
+    cut(&mut editor, (1, 0), (2, 0));
+    editor.render(&mut buffer).unwrap();
+    let mut painted = 0;
+    while editor.blood_is_moving() {
+        next_frame(&mut editor, &mut buffer);
+        let shown = editor.previous_render_buffer.as_ref().unwrap();
+        for (index, (shown, real)) in shown.cells.iter().zip(&buffer.cells).enumerate() {
+            if gone.contains(index % 60, index / 60) {
+                painted += usize::from(shown != real);
+            } else {
+                assert!(shown == real);
+            }
+        }
+    }
+    assert!(painted > 50, "{painted}");
 }
