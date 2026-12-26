@@ -19514,8 +19514,14 @@ impl Editor {
             }
             Action::JoinLines(count) | Action::JoinLinesKeepSpaces(count) => {
                 let keep_spaces = matches!(action, Action::JoinLinesKeepSpaces(_));
+                let was_visual = self.is_visual();
+                self.capture_last_visual_selection();
                 if self.join_lines(*count, keep_spaces) {
                     self.notify_change(runtime).await?;
+                }
+                if was_visual {
+                    self.execute(&Action::EnterMode(Mode::Normal), buffer, runtime)
+                        .await?;
                 }
                 self.render(buffer)?;
             }
@@ -29184,6 +29190,8 @@ impl Editor {
     fn update_selection(&mut self) {
         self.fix_cursor_pos();
         let point = Point::new(self.window().cx, self.buffer_line());
+        // An edit can end the selection and leave Visual mode on. It starts again here.
+        self.selection_start.get_or_insert(point);
 
         if self.selection.is_none() {
             self.set_selection(point, point);
@@ -29194,7 +29202,7 @@ impl Editor {
     }
 
     fn update_selection_end(&mut self, point: Point) {
-        let start = self.selection_start.unwrap();
+        let start = self.selection_start.unwrap_or(point);
         let end = point;
 
         if start > end {
