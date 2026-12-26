@@ -12,7 +12,7 @@ use super::{
     *,
 };
 use crate::{
-    agent_backend::ids::SessionId,
+    agent_backend::ids::{BackendKind, SessionId},
     agent_tools::{
         presentation::label,
         terminal::{self as tools, TerminalAccess, OWN},
@@ -859,6 +859,12 @@ impl Editor {
                 "Let {agent} use your terminal {name}?\n\nHand over: it runs commands there as you, without a sandbox, until you press {prefix} Enter."
             ),
         };
+        // Red checks Codex's rules first, but does not know Claude Code's.
+        let skips_rules = access == TerminalAccess::Run
+            && self.agent_manager.agents().kind() == BackendKind::Claude;
+        if skips_rules {
+            message.push_str(" Your Claude Code rules for Bash do not apply there.");
+        }
         message.push_str("\n\nLet it read: it sees all the text there, earlier output included.");
         if let Some(path) = pane.folder() {
             message.push_str(&format!("\n\nFolder: {}", folder(&path)));
@@ -875,14 +881,13 @@ impl Editor {
                 answer(Some(TerminalAccess::Run)),
             ));
         }
-        Some(Confirmation::new_choices(
-            self,
-            super::agent_edit_decision::APPROVAL_TITLE,
-            message,
-            choices,
-            0,
-            0,
-        ))
+        let title = super::agent_edit_decision::APPROVAL_TITLE;
+        let dialog = Confirmation::new_choices(self, title, message, choices, 0, 0);
+        Some(if skips_rules {
+            dialog.must_be_read()
+        } else {
+            dialog
+        })
     }
 
     /// Carries out what the user answered. Returns what to tell the agent.

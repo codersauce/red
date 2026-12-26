@@ -230,6 +230,56 @@ async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
     assert_eq!(answer(&mut asked)["declined"], true);
     assert!(s.read().try_recv().unwrap().is_err());
 
+    // Only Codex's rules apply there. With Claude Code the question says so, and nobody hands
+    // the terminal over before that was in sight.
+    let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+    let size = s.h.editor.size;
+    for (kind, access, says_so) in [
+        (BackendKind::Claude, TerminalAccess::Run, true),
+        (BackendKind::Claude, TerminalAccess::Read, false),
+        (BackendKind::Codex, TerminalAccess::Run, false),
+    ] {
+        s.h.script.set_kind(kind);
+        for (width, height) in [(80, 24), (40, 12)] {
+            s.h.editor.size = (width as u16, height as u16);
+            let id = uuid::Uuid::new_v4();
+            let dialog = s.h.editor.own_terminal_dialog(id, "@shell", access);
+            let mut dialog = dialog.unwrap();
+            let is_shown = |dialog: &Confirmation| {
+                let mut screen = RenderBuffer::new(width, height, &Style::default());
+                dialog.draw(&mut screen).unwrap();
+                let text: String = screen.cells.iter().map(|cell| cell.c).collect();
+                let words: Vec<_> = text.split([' ', '│']).filter(|w| !w.is_empty()).collect();
+                let text = words.join(" ");
+                text.contains("Your Claude Code rules for Bash do not apply there.")
+            };
+            let hands_over = |dialog: &mut Confirmation| {
+                let action = dialog.handle_event(&press(KeyCode::Enter));
+                matches!(action, Some(KeyAction::Multiple(actions)) if matches!(
+                    actions.last(),
+                    Some(Action::AgentTerminalAccess { access: Some(TerminalAccess::Run), .. })
+                ))
+            };
+            let fits = width == 80;
+            assert_eq!(is_shown(&dialog), says_so && fits, "{kind:?} {width}");
+            std::thread::sleep(Duration::from_millis(400));
+            dialog.handle_event(&press(KeyCode::Tab));
+            dialog.handle_event(&press(KeyCode::Tab));
+            let is_free = access == TerminalAccess::Run && (fits || !says_so);
+            assert_eq!(hands_over(&mut dialog), is_free, "{kind:?} {width}");
+            let mut was_shown = is_shown(&dialog);
+            for _ in 0..20 {
+                dialog.handle_event(&press(KeyCode::Down));
+                was_shown |= is_shown(&dialog);
+            }
+            assert_eq!(was_shown, says_so, "{kind:?} {width}");
+            let can_run = access == TerminalAccess::Run;
+            assert_eq!(hands_over(&mut dialog), can_run, "{kind:?} {width}");
+        }
+    }
+    s.h.editor.size = size;
+    s.h.script.set_kind(BackendKind::Codex);
+
     // It cannot ask again before the user's next message.
     let mut again = s.request("read");
     assert_eq!(answer(&mut again)["declined"], true);
