@@ -54,6 +54,9 @@ const DETACHED_PASTE_CHUNK_BYTES: usize = 128 * 1024;
 const DETACHED_POLL_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(unix)]
 const DETACHED_RENDER_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long an owner may take to save its work and end its programs.
+#[cfg(unix)]
+const DETACHED_ENDING_LIMIT: Duration = Duration::from_secs(10);
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
@@ -164,6 +167,9 @@ async fn run() -> anyhow::Result<()> {
     }
     if let Some(session) = &args.detach {
         let session_guard = red::update::managed_session_guard().await?;
+        #[cfg(unix)]
+        red::headless::wait_for_free_session(&Config::path("run"), session, DETACHED_ENDING_LIMIT)
+            .await?;
         let owner_pid = start_detached_owner(&args, session)?;
         wait_for_detached_owner(session, owner_pid).await?;
         drop(session_guard);
@@ -849,10 +855,6 @@ fn start_detached_owner(args: &Args, session: &str) -> anyhow::Result<u32> {
     {
         use std::os::unix::process::CommandExt as _;
 
-        anyhow::ensure!(
-            !red::headless::session_is_active(&Config::path("run"), session)?,
-            "detach session `{session}` is already running; use `red --attach {session}`"
-        );
         let mut command = Command::new(std::env::current_exe()?);
         command
             .arg("--core-session")
@@ -915,7 +917,16 @@ async fn wait_for_detached_owner(session: &str, owner_pid: u32) -> anyhow::Resul
 async fn stop_session(session: &str) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
-        red::headless::stop_session(&Config::path("run"), session).await
+        let directory = Config::path("run");
+        red::headless::stop_session(&directory, session).await?;
+        let ended =
+            red::headless::wait_for_session_end(&directory, session, DETACHED_ENDING_LIMIT).await?;
+        anyhow::ensure!(
+            ended,
+            "detach session `{session}` was asked to stop, but is still ending after {} seconds",
+            DETACHED_ENDING_LIMIT.as_secs()
+        );
+        Ok(())
     }
     #[cfg(not(unix))]
     {

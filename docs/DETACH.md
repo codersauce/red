@@ -26,6 +26,10 @@ Stop the owner explicitly when finished:
 red --stop refactor
 ```
 
+The command returns when the owner has saved its work and ended, so you can use the
+name again at once. If the owner needs more than 10 seconds, the command says so and
+fails. `red --detach` also waits for an owner that is just ending, for example after `:q`.
+
 Use `red --detach src/main.rs` to open a file in the `default` session. Named sessions
 use the unambiguous `--detach=SESSION` form so the first file is never parsed as a
 session name. Only one TUI may attach to a session at a time. Sessions are local to the
