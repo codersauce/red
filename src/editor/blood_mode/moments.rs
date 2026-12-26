@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    flow::{Blood, Moment, MAX_LETTERS},
+    flow::{Bleeding, Blood, Moment, MAX_LETTERS},
     Motion,
 };
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
 const SETTLED: Duration = Duration::from_millis(500);
 /// A broken build is one disaster, not a hundred.
 const MAX_ERRORS: usize = 5;
+const MAX_PASSED_ON: usize = 16;
 
 /// A terminal that takes this long for a frame would hold up the next key.
 const SLOW_FRAME: Duration = Duration::from_millis(50);
@@ -95,8 +96,7 @@ impl Editor {
     fn moments_bleed(&self) -> bool {
         self.wears_blood()
             && !self.blood.watch.is_quiet(Instant::now())
-            && self.terminal_output_enabled
-            && !self.native_window
+            && (self.terminal_output_enabled || self.native_window)
             && !self.config.agent.reduced_motion
             && self.current_dialog.is_none()
             && !self.workspace_manager.is_active()
@@ -124,6 +124,16 @@ impl Editor {
     fn bleed(&mut self, moment: Moment) {
         let now = Instant::now();
         let area = self.moment_area();
+        if self.native_window {
+            // Nobody takes these while the window is hidden, and old ones are no news.
+            if self.blood.passed_on.len() < MAX_PASSED_ON {
+                self.blood.passed_on.push(Bleeding::Moment {
+                    moment,
+                    pane: (area.x, area.y, area.width, area.height),
+                });
+            }
+            return;
+        }
         let running = self
             .blood
             .motion

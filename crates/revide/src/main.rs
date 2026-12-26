@@ -3,6 +3,7 @@ mod accessibility;
 mod associations;
 #[cfg(test)]
 mod benchmark;
+mod blood;
 mod bridge;
 mod cursor;
 mod dialog;
@@ -245,6 +246,7 @@ fn main() -> eframe::Result {
                 show_settings: opts.settings,
                 motion: settings.motion && !settings::reduced_motion(),
                 cursor: cursor::Cursor::new(settings.cursor.clone()),
+                bleed: Default::default(),
                 settings,
 
                 ..Default::default()
@@ -278,6 +280,7 @@ struct App {
     pending: VecDeque<Request>,
     lines: Vec<Option<LinePatch>>,
     cursor: cursor::Cursor,
+    bleed: blood::Bleed,
 
     dims: (u16, u16),
     motion: bool,
@@ -314,6 +317,7 @@ impl App {
 
     fn return_to_chooser(&mut self, ctx: &Context, warning: Option<String>) {
         self.bridge = None;
+        self.bleed.clear();
         self.updates.reserved = false;
         self.updates.position = None;
         self.restoring = false;
@@ -593,6 +597,14 @@ impl eframe::App for App {
                     self.pending.push_back(Request::Snapshot);
                 } else {
                     self.updates.position = frame.update_position;
+                    let bleeds = self.motion && blood::Bleed::takes_cut(&frame.bleeding);
+                    // Blood starts from the colors of the page before.
+                    if self.motion && !frame.bleeding.is_empty() {
+                        let now = ctx.input(|i| i.time);
+                        let events = std::mem::take(&mut frame.bleeding);
+                        self.bleed
+                            .start(events, &grid, &self.lines, self.scene.fill(), now);
+                    }
                     self.retained = Some(rev);
                     if frame.base_revision.is_none() {
                         self.lines.clear();
@@ -608,6 +620,7 @@ impl eframe::App for App {
                             self.motion
                                 && frame.base_revision.is_some()
                                 && self.cursor.watches_edits()
+                                && !bleeds
                                 && next.buffer == old.buffer
                                 && next.revision != old.revision
                         })
@@ -832,7 +845,13 @@ impl eframe::App for App {
         grid.box_drawing = self.settings.box_drawing;
         let painter = ctx.layer_painter(LayerId::background());
         // Eframe shares the app's clear color with the settings viewport.
+        let surface = format;
         let format = format.filter(|_| self.dialog.is_none());
+        let bleeding = self.bleed.is_moving();
+        if bleeding {
+            // Words are drawn on top of the blood, so their lines must be at rest.
+            self.scene.settle();
+        }
         self.surface_clear = self.scene.paint(&painter, &grid, &self.lines, format);
         if self.lines.is_empty() {
             painter.text(
@@ -853,6 +872,12 @@ impl eframe::App for App {
             }
         }
         self.scene.accessibility(ctx, &grid, &self.lines);
+        self.bleed
+            .paint(&painter, &grid, &self.lines, surface, ctx.input(|i| i.time));
+        if bleeding {
+            // Blood flows behind pictures.
+            self.scene.paint_images(&painter, &grid);
+        }
         self.cursor.paint(
             &painter,
             &grid,

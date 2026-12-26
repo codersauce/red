@@ -4,6 +4,11 @@ use crate::{buffer::BufferId, color::Color, window::WindowId};
 
 pub use super::image_frame::NativeImage;
 
+/// Blood mode, without the characters that a terminal paints it with.
+pub mod blood {
+    pub use crate::editor::blood_mode::{Bleeding, Blood, Field, Moment};
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Viewport {
     pub window: WindowId,
@@ -44,6 +49,11 @@ pub struct Presentation {
 }
 
 impl DetachedEditorCore {
+    /// What started to bleed since the last call. Belongs to the next presentation.
+    pub fn take_bleeding(&mut self) -> Vec<blood::Bleeding> {
+        self.editor.take_bleeding()
+    }
+
     pub fn take_update_check(&mut self) -> bool {
         std::mem::take(&mut self.editor.update.desktop_check)
     }

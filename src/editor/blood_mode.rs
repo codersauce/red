@@ -26,8 +26,9 @@ use crate::{
     ui::{render_buffer::RenderBuffer, ScreenRect},
     unicode_utils::display_width,
 };
-use flow::Blood;
-use fluid::{smooth, Field};
+pub use flow::{Bleeding, Blood, Moment};
+use fluid::smooth;
+pub use fluid::Field;
 use moments::Watch;
 
 const THEME: &str = "blood.json";
@@ -54,6 +55,8 @@ pub(super) struct BloodMode {
     worn: Option<(Theme, Theme)>,
     motion: Option<Box<Motion>>,
     watch: Watch,
+    /// What Revide still has to paint.
+    passed_on: Vec<Bleeding>,
 }
 
 struct Motion {
@@ -377,8 +380,16 @@ impl Editor {
             self.install_theme(theme, highlighter);
             THEME.to_string()
         };
-        // Only a terminal paints composed frames. Revide and detached clients read the
-        // editor's own cells, so they change theme at once.
+        if self.native_window && !self.config.agent.reduced_motion {
+            let wound = self.render_cursor_position().unwrap_or_default();
+            self.blood.passed_on.push(if returning {
+                Bleeding::Drain(wound)
+            } else {
+                Bleeding::Spill(wound)
+            });
+        }
+        // Only a terminal paints composed frames. Revide paints its own, and detached
+        // clients read the editor's cells, so they change theme at once.
         self.blood.motion = before
             .filter(|frame| {
                 self.terminal_output_enabled
@@ -402,10 +413,15 @@ impl Editor {
                 };
                 Box::new(Motion::new(blood, frame, before_style))
             });
-        self.blood.watch = Watch::new(crate::clipboard::over_ssh(|key| {
+        let remote = crate::clipboard::over_ssh(|key| {
             std::env::var_os(key).is_some_and(|value| !value.is_empty())
-        }));
+        });
+        self.blood.watch = Watch::new(remote && !self.native_window);
         Ok(name)
+    }
+
+    pub(super) fn take_bleeding(&mut self) -> Vec<Bleeding> {
+        std::mem::take(&mut self.blood.passed_on)
     }
 
     /// Sends a finished frame to the terminal, under any blood that is still moving.

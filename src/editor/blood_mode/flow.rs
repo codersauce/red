@@ -34,6 +34,20 @@ pub enum Moment {
     Saved(usize, usize),
 }
 
+/// What a window has to paint itself. Places are cells on the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Bleeding {
+    /// `:blood` turned blood mode on, with the cursor at this place.
+    Spill((usize, usize)),
+    /// `:blood` turned it off again.
+    Drain((usize, usize)),
+    /// The pane is a column, a row, a width and a height.
+    Moment {
+        moment: Moment,
+        pane: (usize, usize, usize, usize),
+    },
+}
+
 enum Flow {
     /// Blood pours out of the cursor and soaks the page.
     Spill,

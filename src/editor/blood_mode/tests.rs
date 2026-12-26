@@ -601,3 +601,45 @@ fn a_second_window_of_the_same_file_stays_clean() {
     }
     assert!(painted > 50, "{painted}");
 }
+
+#[test]
+fn a_window_gets_told_what_bleeds() {
+    let mut editor = editor();
+    *editor.current_buffer_mut() = Buffer::new(None, PAGE_OF_CODE.into());
+    editor.native_window = true;
+    let mut buffer = RenderBuffer::new(60, 20, &Style::default());
+    editor.render(&mut buffer).unwrap();
+    editor.toggle_blood_mode().unwrap();
+    assert!(!editor.blood_is_moving(), "a window paints its own blood");
+    assert!(matches!(
+        editor.take_bleeding().as_slice(),
+        [Bleeding::Spill(_)]
+    ));
+    assert!(editor.take_bleeding().is_empty());
+
+    editor.render(&mut buffer).unwrap();
+    // While the window is hidden, nobody takes them.
+    for _ in 0..40 {
+        editor.bleed_saved();
+    }
+    let waiting = editor.take_bleeding();
+    assert_eq!(waiting.len(), 16);
+    assert!(waiting.iter().all(|event| matches!(
+        event,
+        Bleeding::Moment {
+            moment: Moment::Saved(..),
+            ..
+        }
+    )));
+
+    editor.toggle_blood_mode().unwrap();
+    assert!(matches!(
+        editor.take_bleeding().as_slice(),
+        [Bleeding::Drain(_)]
+    ));
+    editor.bleed_saved();
+    editor.config.agent.reduced_motion = true;
+    editor.toggle_blood_mode().unwrap();
+    editor.bleed_saved();
+    assert!(editor.take_bleeding().is_empty());
+}

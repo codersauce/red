@@ -53,6 +53,7 @@ pub struct Frame {
     pub update_position: Option<(usize, usize)>,
     pub restart_blocked: bool,
     pub scene: Option<red::editor::native::Presentation>,
+    pub bleeding: Vec<red::editor::native::blood::Bleeding>,
     pub settings: Option<anyhow::Result<crate::settings::Settings>>,
     pub lines: BTreeMap<usize, LinePatch>,
     pub revision: Option<u64>,
@@ -223,7 +224,7 @@ async fn run(
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_revision: Option<u64> = None;
     let mut wake_pending = false;
-    let mut publish = |core: &DetachedEditorCore, delta: Option<RenderDelta>, defer: bool| {
+    let mut publish = |core: &mut DetachedEditorCore, delta: Option<RenderDelta>, defer: bool| {
         let (frame, base) = match (delta, last_revision) {
             (Some(d), Some(rev)) if (rev..=rev.saturating_add(1)).contains(&d.revision) => {
                 (d, Some(rev))
@@ -232,12 +233,14 @@ async fn run(
         };
         last_revision = Some(frame.revision);
         let scene = core.presentation();
+        let bleeding = core.take_bleeding();
         let mut pending = output.lock().unwrap();
         pending.update_position = core.update_position();
         // Keep every revision available to an animation already in progress.
         // Only defer the new wake, never editor processing or row merging.
         wake_pending |= pending.merge(frame, base);
         pending.scene = Some(scene);
+        pending.bleeding.extend(bleeding);
         drop(pending);
         if !defer && std::mem::take(&mut wake_pending) {
             wake_editor(ctx);
@@ -246,7 +249,7 @@ async fn run(
     let result = async {
         core.prepare_startup_welcome()?;
         let mut release = core.prepare_startup_whats_new()?;
-        publish(&core, None, false);
+        publish(&mut core, None, false);
         let recorded = remember_workspace
             .then(crate::launcher::Recents::record)
             .flatten();
@@ -274,7 +277,7 @@ async fn run(
                     }
                     _ = interval.tick() => {
                         if let Some(delta) = core.tick().await? {
-                            publish(&core, Some(delta), false);
+                            publish(&mut core, Some(delta), false);
                         }
                         continue;
                     }
@@ -291,11 +294,11 @@ async fn run(
                 Some(Request::Focus(focused)) => core.focus(focused).await?,
                 Some(Request::Resize(w, h)) => {
                     core.resize(w, h).await?;
-                    publish(&core, None, false);
+                    publish(&mut core, None, false);
                     continue;
                 }
                 Some(Request::Snapshot) => {
-                    publish(&core, None, false);
+                    publish(&mut core, None, false);
                     continue;
                 }
                 Some(Request::UpdateHint(show)) => core.reserve_update_hint(show)?,
@@ -332,7 +335,7 @@ async fn run(
             };
             if !core.stopped() {
                 let defer = key && burst.continues(&mut rx, Instant::now());
-                publish(&core, Some(delta), defer);
+                publish(&mut core, Some(delta), defer);
             }
         }
         if close_project && core.stopped() {
@@ -383,6 +386,14 @@ mod tests {
     }
 
     fn session(folder: &std::path::Path, requests: Vec<Request>) -> Exit {
+        session_into(folder, requests, &Mutex::default())
+    }
+
+    fn session_into(
+        folder: &std::path::Path,
+        requests: Vec<Request>,
+        frame: &Mutex<Frame>,
+    ) -> Exit {
         use crate::settings::Source;
         let source = Source::new(Default::default());
         let launch = Launch {
@@ -402,11 +413,53 @@ mod tests {
                 launch,
                 (80, 24),
                 rx,
-                &Mutex::default(),
+                frame,
                 &egui::Context::default(),
                 &mut None,
             )))
             .unwrap()
+    }
+
+    #[test]
+    fn the_window_gets_everything_that_bled_between_two_frames() {
+        use red::editor::native::blood::{Bleeding, Moment};
+        let test = "bridge::tests::the_window_gets_everything_that_bled_between_two_frames";
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            drive(dir.path(), test, "blood");
+            return;
+        }
+        let folder = std::env::current_dir().unwrap();
+        std::fs::create_dir_all(folder.join("red")).unwrap();
+        std::fs::write(
+            folder.join("red/config.toml"),
+            "show_whats_new=false\ndisable_ai=true\n[lsp]\nenabled=false",
+        )
+        .unwrap();
+        std::fs::write(folder.join("file.txt"), "one\ntwo\n").unwrap();
+        let requests = ":blood\rdd:q!\r"
+            .chars()
+            .map(|key| match key {
+                '\r' => KeyCode::Enter,
+                key => KeyCode::Character(key),
+            })
+            .map(|code| Request::Input(press(code)))
+            .collect();
+        // Nobody takes a frame in between, like a window that is slow to draw.
+        let frame = Mutex::default();
+        assert!(matches!(
+            session_into(&folder, requests, &frame),
+            Exit::Quit
+        ));
+        let bled = frame.into_inner().unwrap().bleeding;
+        let [Bleeding::Spill(_), Bleeding::Moment { moment, .. }] = bled.as_slice() else {
+            panic!("{bled:?}");
+        };
+        let Moment::Cut(letters) = moment else {
+            panic!("{moment:?}");
+        };
+        let text: String = letters.iter().map(|letter| letter.2.as_str()).collect();
+        assert_eq!(text, "one");
     }
 
     #[test]
