@@ -249,6 +249,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_text_of_a_deleted_file_stays_unsaved_until_it_is_written() {
+        async fn stays_open(editor: &mut Editor) {
+            for index in 0..2 {
+                editor.buffer_manager.set_active_index(index);
+                // Changes nothing in the end, but looks at the text again.
+                editor.current_buffer_mut().insert(0, 0, 'X');
+                editor.current_buffer_mut().remove(0, 0);
+                editor
+                    .test_execute_production_action(Action::DeleteBuffer(false))
+                    .await
+                    .unwrap();
+                assert_eq!(editor.buffer_manager.len(), 3);
+                let text = ["one\n", "two\n"][index];
+                assert_eq!(editor.current_buffer().contents(), text);
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let folder = workspace.join("folder");
+        let file = |name: &str, text: &str| {
+            Buffer::new(
+                Some(folder.join(name).to_str().unwrap().into()),
+                text.into(),
+            )
+        };
+        let mut source = editor(vec![
+            file("a.txt", "one\n"),
+            file("b.txt", "two\n"),
+            file("empty.txt", ""),
+        ]);
+        let mut session = WorkspaceSession::new(temp.path(), workspace.clone());
+        session.claim_and_load().unwrap();
+        source.set_workspace_session(session, None);
+        source
+            .reconcile_plugin_file_operation(&crate::plugin::filesystem::FileOperationOutcome {
+                payload: serde_json::Value::Null,
+                renames: Vec::new(),
+                removals: vec![folder],
+            })
+            .await
+            .unwrap();
+        stays_open(&mut source).await;
+        assert!(!source.buffer_manager[2].is_dirty(), "no text can be lost");
+
+        // After a crash, and after leaving and starting again.
+        let recovered = source.test_session_snapshot();
+        assert!(quit(&mut source, false).await);
+        drop(source);
+        let mut session = WorkspaceSession::new(temp.path(), workspace.clone());
+        let saved = session.claim_and_load().unwrap().unwrap();
+        for snapshot in [recovered, saved] {
+            let mut restored = editor(Editor::buffers_from_session_snapshot(&snapshot));
+            stays_open(&mut restored).await;
+
+            restored.buffer_manager.set_active_index(0);
+            let file = workspace.join("new.txt");
+            let _ = std::fs::remove_file(&file);
+            for action in [
+                Action::SaveAs(file.to_str().unwrap().into()),
+                Action::DeleteBuffer(false),
+            ] {
+                restored
+                    .test_execute_production_action(action)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "one\n");
+            assert_eq!(restored.buffer_manager.len(), 2);
+        }
+    }
+
+    #[tokio::test]
     async fn forced_quit_reopens_disk_text_and_keeps_scratchpad() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().canonicalize().unwrap();
