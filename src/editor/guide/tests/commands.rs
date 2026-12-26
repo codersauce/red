@@ -338,3 +338,97 @@ async fn an_edit_after_a_split_acts_at_the_cursor() {
     h.short_key('u').await;
     assert_eq!(h.editor.guide_place(), place);
 }
+
+/// A selection has text above and below it, and undo takes some of that text away again.
+async fn with_selection(mode: Mode) -> Harness {
+    let mut h = Harness::new();
+    let code = "fn a() {}\n\nfn b() { a(); }\n\nfn c() { a(); }\n";
+    h.show("/private/place/code.rs", code).await;
+    h.run(Action::MoveToBottom).await;
+    h.run(Action::EnterMode(Mode::Insert)).await;
+    h.run(Action::InsertString("one\ntwo\nthree\nfour\n".into()))
+        .await;
+    h.run(Action::EnterMode(Mode::Normal)).await;
+    h.run(Action::EnterMode(mode)).await;
+    h.run(Action::MoveUp).await;
+    h.settle().await;
+    h
+}
+
+/// Every command of the menu, also one that is added later, and every action that a key
+/// can run on a selection. The first frame after it can hide what the second one meets.
+async fn draw_after_every_command_in(mode: Mode) {
+    let mut actions = [
+        Action::Delete,
+        Action::Yank,
+        Action::Paste,
+        Action::PasteBefore,
+        Action::ChangeSelection,
+        Action::InsertBlock,
+        Action::AppendBlock,
+        Action::DeleteCurrentLine,
+        Action::IndentSelection(1),
+        Action::UnindentSelection(1),
+        Action::ToggleCommentSelection,
+        Action::FormatSelection,
+        Action::TransformSelection(crate::editor::CaseTransform::Upper),
+        Action::ReplaceSelection('x'),
+        Action::RestoreLastVisualSelection,
+        Action::Command("1,2join".into()),
+    ]
+    .map(|action| (format!("{action:?}"), action))
+    .to_vec();
+    for entry in Harness::new().commands() {
+        // This one asks a server for a new version.
+        if entry.id != "editor.update" {
+            actions.push((entry.id, entry.action));
+        }
+    }
+    assert!(actions.len() > 100, "{}", actions.len());
+    for (name, action) in actions {
+        let mut h = with_selection(mode).await;
+        // Names the command in the output if one of the next lines panics.
+        println!("{name}");
+        h.run(action).await;
+        h.settle().await;
+        h.settle().await;
+        h.run(Action::MoveDown).await;
+        h.settle().await;
+        let editor = &h.editor;
+        let whole = editor.selection.is_some() && editor.selection_start.is_some();
+        assert!(!editor.is_visual() || whole);
+    }
+}
+
+#[tokio::test]
+async fn red_can_draw_after_every_command_in_visual_mode() {
+    draw_after_every_command_in(Mode::Visual).await;
+}
+
+#[tokio::test]
+async fn red_can_draw_after_every_command_in_visual_line_mode() {
+    draw_after_every_command_in(Mode::VisualLine).await;
+}
+
+#[tokio::test]
+async fn red_can_draw_after_every_command_in_visual_block_mode() {
+    draw_after_every_command_in(Mode::VisualBlock).await;
+}
+
+#[tokio::test]
+async fn joining_selected_lines_ends_visual_mode() {
+    for mode in [Mode::Visual, Mode::VisualLine, Mode::VisualBlock] {
+        for id in ["edit.join", "edit.join_keep_spaces"] {
+            let mut h = with_selection(mode).await;
+            let file = h.active();
+            let before = h.text(file);
+            h.ask("join these lines").await;
+            h.answer(&format!(">do {id} 2\nDone.")).await;
+            assert_ne!(h.text(file), before, "{id} in {mode:?}");
+            assert_eq!(h.editor.mode, Mode::Normal, "{id} in {mode:?}");
+            h.settle().await;
+            h.run(Action::Undo).await;
+            assert_eq!(h.text(file), before, "{id} in {mode:?}");
+        }
+    }
+}

@@ -8249,6 +8249,58 @@ async fn join_lines_survives_macro_replay_and_eof() {
     harness.assert_buffer_contents("one two\nthree four");
 }
 
+/// `J` and `gJ` leave Visual mode with a second action, which a key of one's own may not have.
+#[tokio::test]
+async fn a_key_that_only_joins_lines_ends_visual_mode_too() {
+    let text = "one \n  two\n  three\n  four\n  five\n  six\n  seven\n";
+    for (action, joined, twice) in [
+        (
+            Action::JoinLines(2),
+            "one two three\n  four\n  five\n  six\n  seven\n",
+            "one two three\n  four five six\n  seven\n",
+        ),
+        (
+            Action::JoinLinesKeepSpaces(2),
+            "one   two  three\n  four\n  five\n  six\n  seven\n",
+            "one   two  three\n  four  five  six\n  seven\n",
+        ),
+    ] {
+        for (mode, start, modifiers) in [
+            (Mode::Visual, 'v', KeyModifiers::NONE),
+            (Mode::VisualLine, 'V', KeyModifiers::NONE),
+            (Mode::VisualBlock, 'v', KeyModifiers::CONTROL),
+        ] {
+            let mut config = default_key_config();
+            let own = KeyAction::Single(action.clone());
+            config.keys.visual.insert("Alt-j".into(), own);
+            let mut h = EditorHarness::with_config(Buffer::new(None, text.into()), config);
+
+            type_normal_keys(&mut h, "qa").await;
+            press_key(&mut h, KeyCode::Char(start), modifiers).await;
+            type_normal_keys(&mut h, "jj").await;
+            alt(&mut h, 'j').await;
+            // The first frame can hide what the second one meets.
+            h.render_row(0).unwrap();
+            h.render_row(0).unwrap();
+            h.assert_mode(Mode::Normal);
+            h.assert_buffer_contents(joined);
+
+            type_normal_keys(&mut h, "qj0.").await;
+            h.assert_buffer_contents(twice);
+            type_normal_keys(&mut h, "u").await;
+            h.assert_buffer_contents(joined);
+            type_normal_keys(&mut h, "u").await;
+            h.assert_buffer_contents(text);
+            type_normal_keys(&mut h, "gg0@a").await;
+            h.assert_buffer_contents(joined);
+
+            type_normal_keys(&mut h, "Ggv").await;
+            h.assert_mode(mode);
+            assert_eq!(h.buffer_line(), 0, "the joined line is selected again");
+        }
+    }
+}
+
 #[tokio::test]
 async fn join_ex_command_supports_count_and_bang() {
     for (contents, command, expected) in [
