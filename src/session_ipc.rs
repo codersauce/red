@@ -269,6 +269,9 @@ pub enum ServerMessage {
         sequence: u64,
         /// Resulting render state.
         delta: RenderDelta,
+        /// The owner is shutting down after this frame.
+        #[serde(default)]
+        stopped: bool,
     },
     /// Confirmation that the connection detached cleanly.
     Detached,

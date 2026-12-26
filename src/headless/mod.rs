@@ -150,8 +150,11 @@ pub async fn serve_editor_session(
                     }
                     _ = background_interval.tick() => {
                         let mut core = core.lock().await;
-                        core.tick().await?;
-                        if core.stopped() {
+                        if !core.stopped() {
+                            core.tick().await?;
+                        }
+                        // Let an attached client receive the final render on its next poll.
+                        if core.stopped() && matches!(*attachment.borrow(), Attachment::Free) {
                             core.shutdown().await;
                             return Ok(());
                         }
@@ -256,7 +259,7 @@ async fn serve_editor_connection(
         let Some(message) = message? else {
             return Ok(false);
         };
-        match message {
+        let (sequence, delta) = match message {
             ClientMessage::Input {
                 sequence,
                 event,
@@ -272,47 +275,25 @@ async fn serve_editor_connection(
                 )
                 .await?;
                 let clipboard_write = core.take_clipboard_write();
-                client_revision = delta.revision;
-                let stopped = core.stopped();
                 drop(core);
                 if let Some(text) = clipboard_write {
                     write_clipboard_effect(&mut writer, &text).await?;
                 }
-                write_frame(&mut writer, &ServerMessage::Render { sequence, delta }).await?;
-                if stopped {
-                    return Ok(true);
-                }
+                (sequence, delta)
             }
             ClientMessage::Resize { columns, rows } => {
                 validate_terminal_size(columns, rows)?;
                 let delta = core.lock().await.resize(columns, rows).await?;
-                client_revision = delta.revision;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Render {
-                        sequence: /*sequence*/ 0,
-                        delta,
-                    },
-                )
-                .await?;
+                (0, delta)
             }
             ClientMessage::ClipboardResult { message } => {
                 anyhow::ensure!(message.len() <= 4096, "clipboard result message too large");
                 let delta = core.lock().await.clipboard_result(message)?;
-                client_revision = delta.revision;
-                write_frame(&mut writer, &ServerMessage::Render { sequence: 0, delta }).await?;
+                (0, delta)
             }
             ClientMessage::Focus { focused } => {
                 let delta = core.lock().await.focus(focused).await?;
-                client_revision = delta.revision;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Render {
-                        sequence: /*sequence*/ 0,
-                        delta,
-                    },
-                )
-                .await?;
+                (0, delta)
             }
             ClientMessage::Heartbeat => {
                 let mut core = core.lock().await;
@@ -322,15 +303,7 @@ async fn serve_editor_connection(
                 if let Some(text) = copy {
                     write_clipboard_effect(&mut writer, &text).await?;
                 }
-                client_revision = delta.revision;
-                write_frame(
-                    &mut writer,
-                    &ServerMessage::Render {
-                        sequence: /*sequence*/ 0,
-                        delta,
-                    },
-                )
-                .await?;
+                (0, delta)
             }
             ClientMessage::Detach => {
                 write_frame(&mut writer, &ServerMessage::Detached).await?;
@@ -348,6 +321,7 @@ async fn serve_editor_connection(
                     },
                 )
                 .await?;
+                continue;
             }
             ClientMessage::StopControl { .. } => {
                 write_frame(
@@ -357,7 +331,22 @@ async fn serve_editor_connection(
                     },
                 )
                 .await?;
+                continue;
             }
+        };
+        client_revision = delta.revision;
+        let stopped = core.lock().await.stopped();
+        write_frame(
+            &mut writer,
+            &ServerMessage::Render {
+                sequence,
+                delta,
+                stopped,
+            },
+        )
+        .await?;
+        if stopped {
+            return Ok(true);
         }
         core.lock().await.mark_frame_presented(client_revision);
     }
@@ -516,6 +505,7 @@ where
     reader: BufReader<ReadHalf<S>>,
     writer: WriteHalf<S>,
     next_sequence: u64,
+    stopped: bool,
     /// Render returned by the successful connection handshake.
     pub initial_render: RenderDelta,
     pub clipboard_config: crate::config::ClipboardConfig,
@@ -584,10 +574,16 @@ where
             reader,
             writer,
             next_sequence: 1,
+            stopped: false,
             initial_render: render,
             clipboard_config,
             clipboard_write: None,
         })
+    }
+
+    /// Whether the owner confirmed shutdown in its last render.
+    pub fn stopped(&self) -> bool {
+        self.stopped
     }
 
     /// Submit one normalized event and wait for its correlated render delta.
@@ -734,8 +730,10 @@ where
                 Some(ServerMessage::Render {
                     sequence: response_sequence,
                     delta,
+                    stopped,
                 }) if response_sequence == sequence => {
                     anyhow::ensure!(!copy_in_progress, "incomplete clipboard effect");
+                    self.stopped = stopped;
                     return Ok(delta);
                 }
                 Some(ServerMessage::ClipboardWrite { text, final_chunk }) => {
@@ -1226,6 +1224,7 @@ mod tests {
                     &ServerMessage::Render {
                         sequence,
                         delta: render.clone(),
+                        stopped: false,
                     },
                 )
                 .await

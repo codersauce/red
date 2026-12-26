@@ -223,6 +223,23 @@ fn holds_text(folder: &Path, text: &str) -> bool {
 }
 
 #[test]
+fn attached_write_quit_saves_the_edit_and_exits_successfully() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("sample.txt");
+    std::fs::write(&path, "untouched\n").unwrap();
+    let mut terminal =
+        Terminal::start(home.path(), folder.path(), &["--detach=tour", "sample.txt"]);
+    terminal.keys("iEdited ");
+    terminal.leave_insert_mode();
+    terminal.keys(":wq\r");
+
+    let status = terminal.end();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "Edited untouched\n");
+    assert!(status.success(), "attached client exited with {status}");
+}
+
+#[test]
 fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
     use Signal::{SIGHUP, SIGINT, SIGTERM};
     // More than one at once is still one request. When a window closes, the system and the
