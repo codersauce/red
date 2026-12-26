@@ -42,11 +42,13 @@ impl Terminal {
         let config = home.join(".config/red");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(config.join("config.toml"), "").unwrap();
-        std::fs::write(
-            config.join("preferences.json"),
-            r#"{"last_seen_version":"0.17.0","welcome_completed":true}"#,
-        )
-        .unwrap();
+        // A version that has not been seen yet would open its release notes over the file.
+        let seen = concat!(
+            r#"{"last_seen_version":""#,
+            env!("CARGO_PKG_VERSION"),
+            r#"","welcome_completed":true}"#
+        );
+        std::fs::write(config.join("preferences.json"), seen).unwrap();
 
         let (mut master, mut slave) = (0, 0);
         let mut size = libc::winsize {
