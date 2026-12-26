@@ -36,20 +36,25 @@ targets in the workspace test command when changing CI or Runner Sizing.
 
 ## Who uses WarpBuild
 
+GitHub standard runners are the default for all PRs, pushes, nightly jobs,
+and manual runs. The repository is public, so the standard compute is free.
+Use paid runners only when waiting for a result justifies their cost.
+
 The repository variable `WARP_USERS` is a JSON list of GitHub logins, for example
-`["octocat"]`. If it is empty (`[]`) or missing, everything runs on GitHub's runners.
+`["octocat"]`. If it is empty (`[]`) or missing, every regular job stays on GitHub,
+even with a label or fast input.
 
 | Run | WarpBuild |
 | --- | --- |
-| Pull request from this repository by an author in the list | All jobs below |
-| Manual run by a person in the list | The same as for their pull requests |
-| Push | Apple Silicon Macs in relevant secondary workflows |
-| Schedule | Apple Silicon Macs |
-| All other pull requests, including forks and bots | None |
+| Same-repository PR by an author in the list **with `ci-fast`** | Selected jobs below |
+| Manual run by a person in the list and **`use_warpbuild: true`** | Selected test/secondary jobs below |
+| Explicit manual `fast_intel` / `fast_windows` by an allowlisted actor | Corresponding build only |
+| All default PRs, pushes, scheduled runs, forks, bots and other users | None |
 
-For a pull request, only the author counts, not who pushes to the branch or adds a
-label. Nobody waits for scheduled runs, so they use GitHub's runners, except for the
-Macs, because GitHub often has none.
+For a pull request, only the author and same-repository head count, not who
+pushes to the branch or adds a label. `ci-fast` cannot grant paid access to a fork.
+If a free Apple Silicon runner is slow to start, consider opting in for that PR
+or that manual run; do not switch every routine or background job to paid hosting.
 
 These jobs can use WarpBuild:
 
@@ -82,7 +87,9 @@ Adding the label late repeats completed CI jobs, so apply it early when possible
 
 Planning, workflow lint, formatting, changelog and the gate use WarpBuild
 Linux 2x. Clippy, runtime self-check and documentation use Linux 8x.
-The selected scope, required checks and secondary workflows stay the same.
+The selected scope and required checks stay the same. `ci-fast` also opts in
+the selected test matrix and eligible secondary jobs on subsequent pushes.
+Secondary workflows are not restarted by the label event alone.
 For other PRs the label does nothing. Other labels leave the active run alone
 and must never report a skipped check named `CI Gate`.
 
@@ -125,7 +132,7 @@ compile time. Track time to CI Gate separately from total runner-minutes.
 
 ## Test runners
 
-The normal paid test runner is `warp-ubuntu-latest-x64-8x`; standard PRs
+When explicitly opting in, the Linux test runner is `warp-ubuntu-latest-x64-8x`; standard PRs
 may also use `warp-macos-latest-arm64-6x`. Windows is release-only (or
 explicit full manual validation), using the existing 32x runner for eligible
 reviewers. A paired benchmark remains required before downsizing it.

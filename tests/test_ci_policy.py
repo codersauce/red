@@ -95,7 +95,7 @@ def event(
     }
 
 
-FAST = {"fast_intel": True, "fast_windows": True}
+FAST = {"fast_intel": True, "fast_windows": True, "use_warpbuild": True}
 # Runs that never use WarpBuild.
 OUTSIDERS = {
     "unlisted author": event(author="someone", labels=("ci-fast",)),
@@ -116,6 +116,12 @@ PEOPLE = {
     "listed author in other case": event(author="Also-Listed"),
     "someone else pushes to a listed author's PR": event(actor="someone"),
     "manual run": event("workflow_dispatch"),
+}
+FAST_PEOPLE = {
+    "listed author with label": event(labels=("ci-fast",)),
+    "listed author in other case with label": event(author="Also-Listed", labels=("ci-fast",)),
+    "someone else pushes to labeled PR": event(actor="someone", labels=("ci-fast",)),
+    "manual paid opt-in": event("workflow_dispatch", inputs={"use_warpbuild": True}),
 }
 PUSH = {"push": event("push"), "push by someone else": event("push", actor="someone")}
 SCHEDULE = {"schedule": event("schedule", actor="someone")}
@@ -210,27 +216,27 @@ class CiMatrixTest(unittest.TestCase):
 
 class RunnerPolicyTest(unittest.TestCase):
     LINUX = "warp-ubuntu-latest-x64-8x"
-    # Workflow, job, matrix key, GitHub's runner, WarpBuild's runner, and whether pushes
-    # and scheduled runs use it too.
+    # Workflow, job, matrix key, GitHub's runner and opt-in WarpBuild runner.
     JOBS = [
-        ("plugin-check.yml", "rpc-json-workbench", "os", "macos-latest", None, True),
-        ("plugin-check.yml", "lua-author-tools", "os", "macos-latest", None, True),
-        ("plugin-check.yml", "bundled-plugins", "os", "ubuntu-latest", LINUX, False),
-        ("installers.yml", "unix-fixture", "os", "macos-latest", None, True),
-        ("installers.yml", "release-smoke", "os", "macos-15", None, True),
-        ("performance.yml", "navigation", "os", "macos-latest", None, True),
-        ("performance.yml", "navigation", "os", "ubuntu-latest", LINUX, False),
-        ("nix-package.yml", "build", "runner", "macos-15", None, True),
-        ("felix-conformance.yml", "compare", "os", "ubuntu-24.04", LINUX, False),
-        ("felix-conformance.yml", "cm6-cases", "os", "ubuntu-24.04", LINUX, False),
+        ("plugin-check.yml", "rpc-json-workbench", "os", "macos-latest", None),
+        ("plugin-check.yml", "lua-author-tools", "os", "macos-latest", None),
+        ("plugin-check.yml", "bundled-plugins", "os", "ubuntu-latest", LINUX),
+        ("installers.yml", "unix-fixture", "os", "macos-latest", None),
+        ("installers.yml", "release-smoke", "os", "macos-15", None),
+        ("performance.yml", "navigation", "os", "macos-latest", None),
+        ("performance.yml", "navigation", "os", "ubuntu-latest", LINUX),
+        ("nix-package.yml", "build", "runner", "macos-15", None),
+        ("felix-conformance.yml", "compare", "os", "ubuntu-24.04", LINUX),
+        ("felix-conformance.yml", "cm6-cases", "os", "ubuntu-24.04", LINUX),
     ]
 
     def test_test_suite_runners_depend_on_event_and_person(self) -> None:
         everything = set(RUNNERS)
         for contexts, expected in [
-            (PEOPLE, everything),
+            (FAST_PEOPLE, everything),
+            (PEOPLE, set()),
             (PUSH, set()),
-            (SCHEDULE, {"macos-latest"}),
+            (SCHEDULE, set()),
             (OUTSIDERS, set()),
         ]:
             for name, context in contexts.items():
@@ -244,6 +250,7 @@ class RunnerPolicyTest(unittest.TestCase):
                             users=json.loads(context["vars"].get("WARP_USERS") or "[]"),
                             person=pull.get("user", {}).get("login") or github["actor"],
                             in_repository=head == REPOSITORY,
+                            fast_requested=bool(context["inputs"].get("use_warpbuild") or any(label["name"] == "ci-fast" for label in pull.get("labels", []))),
                         ),
                         expected,
                     )
@@ -254,17 +261,20 @@ class RunnerPolicyTest(unittest.TestCase):
         self.assertIn("runs-on: ${{ matrix.runner }}\n", suite)
         with tempfile.TemporaryDirectory() as directory:
             for name, context, expected_runners in [
-                ("listed author", event(), [RUNNERS["ubuntu-latest"], RUNNERS["macos-latest"]]),
-                ("fork", event(repository="listed/red"), ["ubuntu-latest", "macos-latest"]),
-                ("no list", event(users=None), ["ubuntu-latest", "macos-latest"]),
-                ("manual run", event("workflow_dispatch"), list(RUNNERS.values())),
-                ("schedule", event("schedule"), ["ubuntu-latest", RUNNERS["macos-latest"]]),
+                ("listed author default free", event(), ["ubuntu-latest", "macos-latest"]),
+                ("listed author paid opt-in", event(labels=("ci-fast",)), [RUNNERS["ubuntu-latest"], RUNNERS["macos-latest"]]),
+                ("fork with label", event(repository="listed/red", labels=("ci-fast",)), ["ubuntu-latest", "macos-latest"]),
+                ("no list with label", event(users=None, labels=("ci-fast",)), ["ubuntu-latest", "macos-latest"]),
+                ("manual default run", event("workflow_dispatch"), list(RUNNERS)),
+                ("manual paid run", event("workflow_dispatch", inputs={"use_warpbuild": True}), list(RUNNERS.values())),
+                ("schedule", event("schedule"), ["ubuntu-latest", "macos-latest"]),
             ]:
                 with self.subTest(name):
                     settings = {}
-                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY"):
+                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY", "FAST_REQUESTED"):
                         value = re.search(rf" {key}: \$\{{\{{(.*?)\}}\}}", workflow)[1]
-                        settings[key] = evaluate(value, context) or ""
+                        evaluated = evaluate(value, context)
+                        settings[key] = str(evaluated).lower() if isinstance(evaluated, bool) else evaluated or ""
                     output = Path(directory) / "output"
                     output.write_text("")
                     subprocess.run(
@@ -284,12 +294,11 @@ class RunnerPolicyTest(unittest.TestCase):
                     self.assertEqual([entry["runner"] for entry in matrix["include"]], expected_runners)
 
     def test_other_jobs_follow_the_same_rule(self) -> None:
-        for workflow, job, key, system, warp, always in self.JOBS:
+        for workflow, job, key, system, warp in self.JOBS:
             warp = warp or f"warp-{system}-arm64-6x"
             for contexts, expected in [
-                (PEOPLE, warp),
-                ({**PUSH, **SCHEDULE}, warp if always else system),
-                (OUTSIDERS, system),
+                (FAST_PEOPLE, warp),
+                ({**PEOPLE, **PUSH, **SCHEDULE, **OUTSIDERS}, system),
             ]:
                 for name, context in contexts.items():
                     if (workflow, name.split()[0]) == ("performance.yml", "push"):
@@ -307,7 +316,7 @@ class RunnerPolicyTest(unittest.TestCase):
             for system in ("ubuntu-24.04-arm", "macos-15-intel", "windows-latest"):
                 with self.subTest(workflow=workflow, job=job, system=system):
                     self.assertEqual(
-                        runner(workflow, job, event(), **{key: system}), system
+                        runner(workflow, job, event(labels=("ci-fast",)), **{key: system}), system
                     )
 
     def test_normal_pull_requests_do_not_wait_for_an_intel_mac(self) -> None:
@@ -382,7 +391,7 @@ class RunnerPolicyTest(unittest.TestCase):
                 if "'warp-" not in expression:
                     continue
                 found += 1
-                for name, context in OUTSIDERS.items():
+                for name, context in {**OUTSIDERS, **PEOPLE, **PUSH, **SCHEDULE}.items():
                     for matrix in matrices:
                         with self.subTest(workflow=path.name, event=name):
                             label = evaluate(expression, {**context, "matrix": matrix})

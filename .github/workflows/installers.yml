@@ -17,6 +17,11 @@ on:
       - "docs/RELEASING.md"
       - ".github/workflows/release.yml"
   workflow_dispatch:
+    inputs:
+      use_warpbuild:
+        description: Use paid WarpBuild runners (allowlisted users only)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -47,10 +52,11 @@ jobs:
     name: Unix fixture (${{ matrix.os }})
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           contains(fromJSON(vars.WARP_USERS || '[]'),
-             github.event_name == 'workflow_dispatch' && github.actor ||
-             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+      ${{ ((github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor)) ||
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+           contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
           matrix.os == 'macos-latest' && 'warp-macos-latest-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false
@@ -64,10 +70,11 @@ jobs:
     name: Latest release (${{ matrix.os }})
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ (contains(fromJSON('["push","schedule"]'), github.event_name) && fromJSON(vars.WARP_USERS || '[]')[0] ||
-           contains(fromJSON(vars.WARP_USERS || '[]'),
-             github.event_name == 'workflow_dispatch' && github.actor ||
-             github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login)) &&
+      ${{ ((github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor)) ||
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+           contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
           matrix.os == 'macos-15' && 'warp-macos-15-arm64-6x' || matrix.os }}
     strategy:
       fail-fast: false

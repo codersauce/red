@@ -94,23 +94,19 @@ def select_mode(
 
 
 def warpbuild_platforms(
-    event: str, *, users: list[str], person: str, in_repository: bool
+    event: str, *, users: list[str], person: str, in_repository: bool,
+    fast_requested: bool = False,
 ) -> set[str]:
-    """Return the platforms whose tests run on WarpBuild instead of GitHub.
+    """Paid runners are opt-in and only available to allowlisted authors.
 
-    The other workflows repeat this rule for their own jobs, because an expression
-    can't call a script. See docs/CI_COST_CONTROLS.md.
+    Manual dispatch must request paid runners explicitly too. Background and
+    post-merge checks run on GitHub, never WarpBuild.
     """
     listed = person.lower() in (user.lower() for user in users)
-    if event == "pull_request" and listed and in_repository:
-        return set(RUNNERS)
-    if event == "workflow_dispatch" and listed:
-        return set(RUNNERS)
-    # Nobody waits for these runs, but GitHub often has no Mac.
-    if event == "push" and users:
+    if not fast_requested or not listed:
         return set()
-    if event == "schedule" and users:
-        return {"macos-latest"}
+    if event == "pull_request" and in_repository or event == "workflow_dispatch":
+        return set(RUNNERS)
     return set()
 
 
@@ -172,6 +168,7 @@ def main() -> int:
         users=json.loads(os.environ.get("WARP_USERS") or "[]"),
         person=person,
         in_repository=in_repository,
+        fast_requested=os.environ.get("FAST_REQUESTED") == "true",
     )
     matrix = matrix_for(mode, warpbuild)
     if args.github_output is not None:

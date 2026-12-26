@@ -11,13 +11,17 @@ on:
   workflow_dispatch:
     inputs:
       validation_scope:
-        description: Paid test coverage to run
+        description: Test coverage to run
         required: true
         default: full
         type: choice
         options:
           - full
           - smoke
+      use_warpbuild:
+        description: Use paid WarpBuild test runners (allowlisted users only)
+        type: boolean
+        default: false
       fast_intel:
         description: Cross-compile the Intel binary on a paid WarpBuild Mac (12x)
         type: boolean
@@ -83,6 +87,7 @@ jobs:
           PERSON: ${{ github.event.pull_request.user.login || github.actor }}
           HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
           FORCE_STANDARD: ${{ contains(github.event.pull_request.labels.*.name, 'ci-wide') }}
+          FAST_REQUESTED: ${{ contains(github.event.pull_request.labels.*.name, 'ci-fast') || inputs.use_warpbuild }}
         run: >-
           python3 scripts/ci_matrix.py
           --event "$GITHUB_EVENT_NAME"

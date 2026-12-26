@@ -17,6 +17,11 @@ on:
   schedule:
     - cron: '47 6 * * *'
   workflow_dispatch:
+    inputs:
+      use_warpbuild:
+        description: Use paid WarpBuild runners (allowlisted users only)
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -63,10 +68,11 @@ jobs:
     name: Native navigation replay (${{ matrix.os }})
     # Who gets WarpBuild: docs/CI_COST_CONTROLS.md
     runs-on: >-
-      ${{ matrix.os == 'macos-latest' && github.event_name == 'schedule' && fromJSON(vars.WARP_USERS || '[]')[0] && 'warp-macos-latest-arm64-6x' ||
-          contains(fromJSON(vars.WARP_USERS || '[]'),
-            github.event_name == 'workflow_dispatch' && github.actor ||
-            github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login) &&
+      ${{ ((github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor)) ||
+          (github.event.pull_request.head.repo.full_name == github.repository &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.event.pull_request.user.login) &&
+           contains(github.event.pull_request.labels.*.name, 'ci-fast'))) &&
           (matrix.os == 'macos-latest' && 'warp-macos-latest-arm64-6x' ||
            matrix.os == 'ubuntu-latest' && 'warp-ubuntu-latest-x64-8x') || matrix.os }}
     strategy:

@@ -116,12 +116,11 @@ operating system; release builds use separate target-specific caches [@ci].
 | `build` | Builds Linux and Mac release binaries on schedule/dispatch, plus Windows on release PRs and full manual dispatch [@ci]. |
 | `docs` | Builds workspace API documentation, discovers packages with runnable Rust examples before doctesting them without default features, and validates Markdown links; skips lean mode [@ci]. |
 
-`scripts/ci_matrix.py` also gives each paid test job its runner. Pull requests from
-this repository use WarpBuild if their author is in the repository variable
-`WARP_USERS`, and manual runs do if the person who starts them is. While the list is
-not empty, scheduled runs use WarpBuild only for macOS. Post-merge Linux smoke
-runs on GitHub. Everything else, including forks and bots, runs on GitHub's runners
-[@ci-matrix]. The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
+`scripts/ci_matrix.py` also gives each selected test job its runner. GitHub
+standard runners are the default, including routine pulls, pushes and scheduled
+runs. Paid WarpBuild requires a same-repository PR by an author in the repository
+variable `WARP_USERS` with `ci-fast`, or an allowlisted manual run with
+`use_warpbuild`. Forks and other users stay on GitHub [@ci-matrix]. The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
 `warp-macos-latest-arm64-6x`, and `warp-windows-latest-x64-32x`; the labels on GitHub
 are `ubuntu-latest`, `macos-latest`, and `windows-latest` [@ci-matrix]. Jobs of Felix
 conformance, Plugin Check, Installers, Performance, and Nix package follow the same
