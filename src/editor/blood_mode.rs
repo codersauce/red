@@ -26,7 +26,7 @@ use crate::{
     ui::{render_buffer::RenderBuffer, ScreenRect},
     unicode_utils::display_width,
 };
-pub use flow::{Bleeding, Blood, Moment};
+pub use flow::{Bleeding, Blood, Moment, Pane};
 use fluid::smooth;
 pub use fluid::Field;
 use moments::Watch;

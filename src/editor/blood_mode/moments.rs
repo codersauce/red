@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
-    flow::{Bleeding, Blood, Moment, MAX_LETTERS},
+    flow::{Bleeding, Blood, Moment, Pane, MAX_LETTERS},
     Motion,
 };
 use crate::{
@@ -93,6 +93,10 @@ fn news(before: &[Known], now: &[Known]) -> (Vec<TextPosition>, Vec<TextPosition
     (new, gone.iter().map(|error| error.at).collect())
 }
 
+fn pane(area: ScreenRect) -> Pane {
+    (area.x, area.y, area.width, area.height)
+}
+
 impl Editor {
     fn moments_bleed(&self) -> bool {
         self.wears_blood()
@@ -115,6 +119,11 @@ impl Editor {
         }
     }
 
+    /// Where a window may show moments now, as a column, a row, a width and a height.
+    pub(in crate::editor) fn bleeds_in(&self) -> Option<Pane> {
+        self.moments_bleed().then(|| pane(self.moment_area()))
+    }
+
     /// A spill covers everything. Moments end when their window moves or is covered.
     pub(super) fn shows_moments(&self, motion: &Motion) -> bool {
         motion
@@ -129,7 +138,7 @@ impl Editor {
             if self.blood.passed_on.len() < MAX_PASSED_ON {
                 self.blood.passed_on.push(Bleeding::Moment {
                     moment,
-                    pane: (area.x, area.y, area.width, area.height),
+                    pane: pane(area),
                 });
             }
             return;

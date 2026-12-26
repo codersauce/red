@@ -627,6 +627,7 @@ impl eframe::App for App {
                         })
                         .map(|(_, old)| (old.clone(), self.lines.clone()));
                     if let Some(scene) = frame.scene {
+                        self.bleed.stay_in(scene.bleeds_in);
                         self.input.wheel_lines = scene.wheel_lines;
                         self.lines.resize_with(scene.grid_size.1, || None);
                         self.scene.update(

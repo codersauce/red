@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::*;
 use red::{
     color::Color,
-    editor::native::blood::{Bleeding, Blood, Field, Moment},
+    editor::native::blood::{Bleeding, Blood, Field, Moment, Pane},
     headless::LinePatch,
     theme::Style,
 };
@@ -113,7 +113,7 @@ struct Motion {
     /// The page in the old theme. It stays until blood reaches it.
     before: Option<Page>,
     /// Moments stay in the pane that they happened in.
-    pane: Option<Rect>,
+    pane: Option<Pane>,
 }
 
 pub struct Bleed {
@@ -153,6 +153,12 @@ impl Bleed {
                 }
             )
         })
+    }
+
+    /// Ends moments when their pane has moved or is covered. A spill goes on.
+    pub fn stay_in(&mut self, pane: Option<Pane>) {
+        self.motion
+            .take_if(|motion| motion.pane.is_some() && motion.pane != pane);
     }
 
     pub fn is_moving(&self) -> bool {
@@ -199,15 +205,14 @@ impl Bleed {
                     self.motion = Some(motion(blood, page(self.motion.as_ref()), None));
                 }
                 Bleeding::Moment { moment, pane } => {
-                    let (x, y, w, h) = pane;
-                    let pane = cells(grid, x..x + w, y..y + h);
                     let running = self.motion.take().filter(|motion| {
                         motion.size == size
                             && !motion.blood.is_over(at)
                             && motion.pane.is_none_or(|running| running == pane)
                     });
                     let mut running = running.unwrap_or_else(|| {
-                        motion(Blood::moments(width, height, y + h, at), None, Some(pane))
+                        let floor = pane.1 + pane.3;
+                        motion(Blood::moments(width, height, floor, at), None, Some(pane))
                     });
                     // A spill is already the bigger event.
                     if running.blood.takes_moments() {
@@ -240,12 +245,10 @@ impl Bleed {
         motion.solid = solid(grid, lines);
         motion.blood.advance(&motion.solid, at, &mut motion.field);
         motion.paint_page(p, grid);
-        let pane = p.with_clip_rect(
-            motion
-                .pane
-                .unwrap_or(p.clip_rect())
-                .intersect(p.clip_rect()),
-        );
+        let area = motion.pane.map_or(p.clip_rect(), |(x, y, width, height)| {
+            cells(grid, x..x + width, y..y + height).intersect(p.clip_rect())
+        });
+        let pane = p.with_clip_rect(area);
         motion.paint_letters(&pane, grid);
         if let Some(format) = format {
             pane.add(liquid::shape(&motion.blood, grid, pane.clip_rect(), format));

@@ -6,7 +6,7 @@ pub use super::image_frame::NativeImage;
 
 /// Blood mode, without the characters that a terminal paints it with.
 pub mod blood {
-    pub use crate::editor::blood_mode::{Bleeding, Blood, Field, Moment};
+    pub use crate::editor::blood_mode::{Bleeding, Blood, Field, Moment, Pane};
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +46,8 @@ pub struct Presentation {
     pub background: Option<Color>,
     pub viewport: Option<Viewport>,
     pub images: Vec<NativeImage>,
+    /// Where blood mode may show moments now.
+    pub bleeds_in: Option<blood::Pane>,
 }
 
 impl DetachedEditorCore {
@@ -190,6 +192,7 @@ impl DetachedEditorCore {
             background: e.theme.style.bg,
             viewport,
             images,
+            bleeds_in: e.bleeds_in(),
         }
     }
 }

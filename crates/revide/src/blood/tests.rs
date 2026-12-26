@@ -99,13 +99,42 @@ fn moments_stay_in_their_pane_and_end() {
         bleed.start(vec![moment], grid, &lines, Color32::BLACK, 0.);
         let motion = bleed.motion.as_ref().unwrap();
         assert!(motion.before.is_none());
-        assert_eq!(motion.pane, Some(cells(grid, 0..12, 0..6)));
+        assert_eq!(motion.pane, Some((0, 0, 12, 6)));
         assert!(!motion.is_dry(0, 0));
         let painter = ctx.layer_painter(LayerId::background());
         for frame in 1..1200 {
             bleed.paint(&painter, grid, &lines, None, f64::from(frame) / 60.);
         }
         assert!(!bleed.is_moving());
+    });
+}
+
+#[test]
+fn a_moment_ends_when_its_pane_moves_and_a_spill_goes_on() {
+    with_grid(|_, grid| {
+        let lines = page(&["text"]);
+        let pane = (0, 0, 12, 6);
+        let start = |event| {
+            let mut bleed = Bleed::default();
+            bleed.start(vec![event], grid, &lines, Color32::BLACK, 0.);
+            bleed
+        };
+        let moment = Bleeding::Moment {
+            moment: Moment::Saved(1, 1),
+            pane,
+        };
+        // The divider moved, or a dialog covers the pane.
+        for now in [Some((0, 0, 9, 6)), None] {
+            let mut bleed = start(moment.clone());
+            bleed.stay_in(Some(pane));
+            assert!(bleed.is_moving());
+            bleed.stay_in(now);
+            assert!(!bleed.is_moving());
+
+            let mut spill = start(Bleeding::Spill((1, 1)));
+            spill.stay_in(now);
+            assert!(spill.is_moving());
+        }
     });
 }
 

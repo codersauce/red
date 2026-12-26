@@ -624,6 +624,10 @@ fn a_window_gets_told_what_bleeds() {
     }
     let waiting = editor.take_bleeding();
     assert_eq!(waiting.len(), 16);
+    let Some(Bleeding::Moment { pane, .. }) = waiting.first() else {
+        panic!("{waiting:?}");
+    };
+    assert_eq!(editor.bleeds_in(), Some(*pane));
     assert!(waiting.iter().all(|event| matches!(
         event,
         Bleeding::Moment {
@@ -637,6 +641,7 @@ fn a_window_gets_told_what_bleeds() {
         editor.take_bleeding().as_slice(),
         [Bleeding::Drain(_)]
     ));
+    assert_eq!(editor.bleeds_in(), None);
     editor.bleed_saved();
     editor.config.agent.reduced_motion = true;
     editor.toggle_blood_mode().unwrap();

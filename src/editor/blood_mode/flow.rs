@@ -34,6 +34,9 @@ pub enum Moment {
     Saved(usize, usize),
 }
 
+/// A column, a row, a width and a height.
+pub type Pane = (usize, usize, usize, usize);
+
 /// What a window has to paint itself. Places are cells on the screen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Bleeding {
@@ -41,10 +44,9 @@ pub enum Bleeding {
     Spill((usize, usize)),
     /// `:blood` turned it off again.
     Drain((usize, usize)),
-    /// The pane is a column, a row, a width and a height.
     Moment {
         moment: Moment,
-        pane: (usize, usize, usize, usize),
+        pane: Pane,
     },
 }
 
