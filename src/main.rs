@@ -1057,12 +1057,18 @@ async fn attach_session(session: &str) -> anyhow::Result<()> {
                         }
                     }
                 }
+                if client.stopped() {
+                    return Ok(());
+                }
                 if last_heartbeat.elapsed() >= DETACHED_RENDER_POLL_INTERVAL {
                     let delta = client.heartbeat().await?;
                     let delta =
                         deliver_detached_clipboard(&mut client, &mut clipboard, &mut output, delta)
                             .await?;
                     paint_detached_if_changed(&mut output, &mut rows, &delta, &mut last_revision)?;
+                    if client.stopped() {
+                        return Ok(());
+                    }
                     last_heartbeat = Instant::now();
                 }
             }
@@ -1107,7 +1113,7 @@ async fn deliver_detached_clipboard(
 ) -> anyhow::Result<red::headless::RenderDelta> {
     if let Some(text) = client.take_clipboard_write() {
         let outcome = clipboard.copy(&text, output);
-        if outcome.is_ok() {
+        if outcome.is_ok() || client.stopped() {
             return Ok(delta);
         }
         let message = SessionClipboard::report(outcome);
@@ -1252,7 +1258,7 @@ where
                 final_chunk,
             })
             .await?;
-        if final_chunk {
+        if final_chunk || client.stopped() {
             return Ok(delta);
         }
         start = end;
