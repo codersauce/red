@@ -835,9 +835,16 @@ impl Buffer {
     }
 
     /// Drops the backing identity when a removed file becomes an unnamed scratch buffer.
+    /// Its text is unsaved from now on, even after an undo to what the file contained.
     pub(crate) fn detach_backing_file(&mut self) {
         self.backing_file = None;
         self.external_file_change = None;
+        self.dirty |= !self.is_blank();
+        self.saved_content = Some(if self.is_blank() {
+            self.content.clone()
+        } else {
+            Rope::new()
+        });
     }
 
     /// Saves the buffer contents to its associated file
