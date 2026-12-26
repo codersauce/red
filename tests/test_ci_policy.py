@@ -202,6 +202,17 @@ class CiMatrixTest(unittest.TestCase):
         self.assertEqual(matrix_for("lean", set(RUNNERS))["include"], [{"name": "ubuntu-latest", "runner": RUNNERS["ubuntu-latest"]}])
         self.assertEqual([entry["name"] for entry in matrix_for("standard", set(RUNNERS))["include"]], ["ubuntu-latest", "macos-latest"])
 
+    def test_core_editor_dispatch_and_persistence_stay_standard(self) -> None:
+        owner = {"person": "fcoury", "in_repository": True}
+        for path in ("src/editor.rs", "src/editor/save.rs", "src/editor/edit_batch.rs"):
+            with self.subTest(path=path):
+                mode = select_mode("pull_request", [path], "full", **owner)
+                self.assertEqual(mode, "standard")
+                self.assertEqual(
+                    [entry["runner"] for entry in matrix_for(mode, set())["include"]],
+                    ["ubuntu-latest", "macos-latest"],
+                )
+
     def test_pushes_use_one_linux_smoke_runner(self) -> None:
         self.assertEqual(select_mode("push", [], "full"), "smoke")
         self.assertEqual(
