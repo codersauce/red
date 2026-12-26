@@ -54,7 +54,14 @@ fn a_spill_only_ever_draws_the_text_of_the_editor() {
         let mut most = 0;
         for frame in 1..1200 {
             let letters = drawn(&ctx, &grid, |painter| {
-                bleed.paint(painter, &grid, &page(&[new]), None, f64::from(frame) / 60.);
+                bleed.paint(
+                    painter,
+                    &grid,
+                    &page(&[new]),
+                    Color32::BLACK,
+                    None,
+                    f64::from(frame) / 60.,
+                );
             });
             for (column, letter) in &letters {
                 assert_eq!(new.get(*column..column + 1), Some(letter.as_str()));
@@ -82,8 +89,105 @@ fn changed_text_gets_the_plain_colors_of_the_old_page() {
         assert_eq!(page.style(1, "x"), &page.plain);
         // Dark letters on white paper.
         assert!(rgb(page.plain.fg, Color32::WHITE).intensity() < 0.3);
-        assert_eq!(page.background(0), Color32::WHITE);
+        assert_eq!(page.cells[0].background, Color32::WHITE);
     });
+}
+
+#[test]
+fn blanks_keep_the_background_of_their_line() {
+    with_grid(|_, grid| {
+        let mut lines = page(&["a b  "]);
+        lines[0].as_mut().unwrap().spans[0].style.bg = Some(RED);
+        let page = Page::new(grid, &lines, Color32::WHITE);
+        let red = rgb(Some(RED), Color32::WHITE);
+        let colors: Vec<_> = page.cells[..6].iter().map(|cell| cell.background).collect();
+        assert_eq!(colors, [red, red, red, red, red, Color32::WHITE]);
+    });
+}
+
+#[test]
+fn the_page_and_its_margin_change_together_and_without_an_edge() {
+    let (paper, ink) = (
+        Color32::from_rgb(250, 249, 247),
+        Color32::from_rgb(10, 9, 9),
+    );
+    let ctx = Context::default();
+    ctx.begin_pass(Default::default());
+    let window = Rect::from_min_size(Pos2::ZERO, vec2(420., 320.));
+    let grid = Grid::new(&ctx, window.shrink(10.), 16.);
+    let _ = ctx.end_pass();
+    let lines = page(&["text"]);
+    for (event, old, new) in [
+        (Bleeding::Spill((9, 4)), paper, ink),
+        (Bleeding::Drain((9, 4)), ink, paper),
+    ] {
+        let mut bleed = Bleed::default();
+        bleed.start(vec![event], &grid, &lines, old, 0.);
+        let (mut started, mut finished) = (false, false);
+        for frame in 1..1200 {
+            ctx.begin_pass(Default::default());
+            let painter = ctx
+                .layer_painter(LayerId::background())
+                .with_clip_rect(window);
+            let now = f64::from(frame) / 60.;
+            bleed.paint(&painter, &grid, &lines, new, None, now);
+            let shapes = ctx.end_pass().shapes;
+            let Some(motion) = &bleed.motion else {
+                finished = true;
+                break;
+            };
+            // The last cell and its margin are far away from the cursor.
+            let dry = motion.blood.since(motion.cells() - 1) < 0.;
+            let mesh = shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            });
+            let Some(mesh) = mesh else {
+                continue;
+            };
+            let mut places = std::collections::HashMap::new();
+            let mut corner = None;
+            for vertex in &mesh.vertices {
+                assert!(vertex.color.is_opaque());
+                assert!(window.expand(0.1).contains(vertex.pos));
+                // Neighbors agree on the color of the corner that they share.
+                let place = (vertex.pos.x.to_bits(), vertex.pos.y.to_bits());
+                let color = *places.entry(place).or_insert(vertex.color);
+                assert_eq!(color, vertex.color, "{:?}", vertex.pos);
+                if vertex.pos == window.max {
+                    corner = Some(color);
+                }
+            }
+            if dry {
+                // Up to the edge of the window.
+                assert_eq!(corner, Some(old));
+                started = true;
+            }
+        }
+        assert!(started && finished);
+    }
+}
+
+#[test]
+fn letters_stay_readable_while_the_page_changes() {
+    let light = Color32::from_rgb(250, 249, 247);
+    let dark = Color32::from_rgb(10, 9, 9);
+    let comment = Color::Rgb {
+        r: 130,
+        g: 128,
+        b: 135,
+    };
+    for (old, new) in [(light, dark), (dark, light), (dark, dark)] {
+        for step in 0..120 {
+            let tide = Tide::after(step as f32 / 100., false);
+            let papers = [tide.paper(old, new); 4];
+            for (own, plain) in [(comment, old), (comment, new)] {
+                let ink = readable(own, plain, &papers);
+                let ratio = contrast(ink, color(papers[0].to_array()));
+                assert!(ratio >= 3., "{ratio} at {step} from {old:?} to {new:?}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -100,10 +204,16 @@ fn moments_stay_in_their_pane_and_end() {
         let motion = bleed.motion.as_ref().unwrap();
         assert!(motion.before.is_none());
         assert_eq!(motion.pane, Some((0, 0, 12, 6)));
-        assert!(!motion.is_dry(0, 0));
         let painter = ctx.layer_painter(LayerId::background());
         for frame in 1..1200 {
-            bleed.paint(&painter, grid, &lines, None, f64::from(frame) / 60.);
+            bleed.paint(
+                &painter,
+                grid,
+                &lines,
+                Color32::BLACK,
+                None,
+                f64::from(frame) / 60.,
+            );
         }
         assert!(!bleed.is_moving());
     });
@@ -160,7 +270,7 @@ fn nothing_is_drawn_when_nothing_moves() {
             now,
         );
         let painter = ctx.layer_painter(LayerId::background());
-        bleed.paint(&painter, &grid, &lines, None, now);
+        bleed.paint(&painter, &grid, &lines, Color32::BLACK, None, now);
         let output = ctx.end_pass();
         (
             output.shapes.len(),
@@ -187,7 +297,14 @@ fn a_second_blood_starts_from_what_the_window_shows() {
         bleed.start(spill, grid, &lines, Color32::WHITE, 0.);
         let painter = ctx.layer_painter(LayerId::background());
         for frame in 1..40 {
-            bleed.paint(&painter, grid, &lines, None, f64::from(frame) / 60.);
+            bleed.paint(
+                &painter,
+                grid,
+                &lines,
+                Color32::BLACK,
+                None,
+                f64::from(frame) / 60.,
+            );
         }
         let motion = bleed.motion.as_ref().unwrap();
         let shown: Vec<_> = (0..motion.cells())
@@ -205,7 +322,7 @@ fn a_second_blood_starts_from_what_the_window_shows() {
         bleed.start(drain, grid, &lines, Color32::BLACK, 0.65);
         let before = bleed.motion.as_ref().unwrap().before.as_ref().unwrap();
         for (cell, color) in shown.into_iter().enumerate() {
-            assert_eq!(before.background(cell), color);
+            assert_eq!(before.cells[cell].background, color);
         }
     });
 }
@@ -219,7 +336,7 @@ fn a_new_size_ends_the_blood() {
         bleed.start(spill, grid, &lines, Color32::BLACK, 0.);
         let small = Grid::new(ctx, Rect::from_min_size(Pos2::ZERO, vec2(200., 90.)), 16.);
         let painter = ctx.layer_painter(LayerId::background());
-        bleed.paint(&painter, &small, &lines, None, 0.1);
+        bleed.paint(&painter, &small, &lines, Color32::BLACK, None, 0.1);
         assert!(!bleed.is_moving());
     });
 }

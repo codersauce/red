@@ -879,8 +879,14 @@ impl eframe::App for App {
             }
         }
         self.scene.accessibility(ctx, &grid, &self.lines);
-        self.bleed
-            .paint(&painter, &grid, &self.lines, surface, ctx.input(|i| i.time));
+        self.bleed.paint(
+            &painter,
+            &grid,
+            &self.lines,
+            self.scene.fill(),
+            surface,
+            ctx.input(|i| i.time),
+        );
         if bleeding {
             // Blood flows behind pictures.
             self.scene.paint_images(&painter, &grid);

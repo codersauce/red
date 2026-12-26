@@ -9,7 +9,7 @@ use crate::{
 use eframe::egui::*;
 use red::{
     color::Color,
-    editor::native::blood::{Bleeding, Blood, Field, Moment, Pane},
+    editor::native::blood::{contrast, Bleeding, Blood, Field, Moment, Pane},
     headless::LinePatch,
     theme::Style,
 };
@@ -33,6 +33,9 @@ const CREAM: Color = Color::Rgb {
 };
 
 const EDGE: Color = Color::Rgb { r: 40, g: 0, b: 8 };
+/// Soaks white paper. It is close to the liquid, and dark paper only gets a clot.
+const SOAKED: Color32 = Color32::from_rgb(198, 18, 42);
+const READABLE: f32 = 4.5;
 
 /// The colors of a page. Its text always comes from the editor, so it is never old.
 struct Page {
@@ -45,6 +48,8 @@ struct Cell {
     glyph: String,
     style: Style,
     background: Color32,
+    /// The plain page around the text, which goes on in the margin.
+    fill: Color32,
 }
 
 impl Page {
@@ -54,16 +59,20 @@ impl Page {
             glyph: String::new(),
             style: Style::default(),
             background: fill,
+            fill,
         };
         let mut cells = vec![blank; width * height];
         for line in lines.iter().flatten().filter(|line| line.row < height) {
+            let row = &mut cells[line.row * width..(line.row + 1) * width];
+            grid.visit_papers(line, |columns, paper| {
+                for cell in row.iter_mut().take(columns.end).skip(columns.start) {
+                    cell.background = rgb(paper, fill);
+                }
+            });
             grid.visit_line(line, |columns, glyph, style| {
-                for column in columns.start..columns.end.min(width) {
-                    cells[line.row * width + column] = Cell {
-                        glyph: glyph.to_owned(),
-                        style: style.clone(),
-                        background: rgb(style.bg, fill),
-                    };
+                for cell in row.iter_mut().take(columns.end).skip(columns.start) {
+                    glyph.clone_into(&mut cell.glyph);
+                    cell.style = style.clone();
                 }
             });
         }
@@ -99,10 +108,48 @@ impl Page {
             _ => &self.plain,
         }
     }
+}
 
-    fn background(&self, cell: usize) -> Color32 {
-        self.cells[cell].background
+/// How far a corner of a cell has changed: the share of the new page, and how much
+/// blood soaks it. Cells share their corners, so nothing has a hard edge.
+#[derive(Clone, Copy, Default)]
+struct Tide {
+    new: f32,
+    soaked: f32,
+}
+
+impl Tide {
+    /// The old page turns red first. The new one comes up under the red.
+    fn after(since: f32, returning: bool) -> Self {
+        if since < 0. {
+            return Self::default();
+        }
+        let since = if returning { since / 0.45 } else { since };
+        Self {
+            new: smooth(0.12, 0.45, since),
+            soaked: smooth(0., 0.12, since) * (1. - smooth(0.35, 1., since)),
+        }
     }
+
+    fn paper(self, old: Color32, new: Color32) -> Color32 {
+        let white = old.intensity().max(new.intensity());
+        let blood = CLOT.lerp_to_gamma(SOAKED, white * 0.9);
+        old.lerp_to_gamma(new, self.new)
+            .lerp_to_gamma(blood, self.soaked * (0.7 + 0.3 * white))
+    }
+
+    fn is_over(self) -> bool {
+        self.new >= 1. && self.soaked <= 0.
+    }
+}
+
+fn smooth(low: f32, high: f32, value: f32) -> f32 {
+    let t = ((value - low) / (high - low)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn color([r, g, b, _]: [u8; 4]) -> Color {
+    Color::Rgb { r, g, b }
 }
 
 struct Motion {
@@ -112,6 +159,10 @@ struct Motion {
     size: (usize, usize),
     /// The page in the old theme. It stays until blood reaches it.
     before: Option<Page>,
+    /// One for each corner of a cell. Empty without an old page.
+    tide: Vec<Tide>,
+    /// The new page, only its colors.
+    papers: Vec<Color32>,
     /// Moments stay in the pane that they happened in.
     pane: Option<Pane>,
 }
@@ -187,6 +238,8 @@ impl Bleed {
             solid: Vec::new(),
             size,
             before,
+            tide: Vec::new(),
+            papers: Vec::new(),
             pane,
         };
         for event in events {
@@ -229,6 +282,7 @@ impl Bleed {
         p: &Painter,
         grid: &Grid,
         lines: &[Option<LinePatch>],
+        fill: Color32,
         format: Option<TextureFormat>,
         now: f64,
     ) {
@@ -244,7 +298,8 @@ impl Bleed {
         };
         motion.solid = solid(grid, lines);
         motion.blood.advance(&motion.solid, at, &mut motion.field);
-        motion.paint_page(p, grid);
+        motion.rise();
+        motion.paint_page(p, grid, lines, fill);
         let area = motion.pane.map_or(p.clip_rect(), |(x, y, width, height)| {
             cells(grid, x..x + width, y..y + height).intersect(p.clip_rect())
         });
@@ -255,6 +310,29 @@ impl Bleed {
         }
         motion.paint_words(&pane, grid, lines);
         pacing::animate(p.ctx());
+    }
+}
+
+/// The ink that belongs to a letter, or the one that is easiest to read on all of
+/// `papers`. Letters that are faint on their plain page may stay as faint.
+fn readable(own: Color, plain: Color32, papers: &[Color32]) -> Color {
+    let worst = |ink| {
+        papers
+            .iter()
+            .map(|paper| contrast(ink, color(paper.to_array())))
+            .fold(f32::INFINITY, f32::min)
+    };
+    if papers.iter().all(|paper| *paper == plain) {
+        return own;
+    }
+    let enough = contrast(own, color(plain.to_array())).min(READABLE);
+    let (good, dark, light) = (worst(own), worst(EDGE), worst(CREAM));
+    if good >= enough * 0.95 || good >= dark.max(light) {
+        own
+    } else if dark > light {
+        EDGE
+    } else {
+        CREAM
     }
 }
 
@@ -278,86 +356,118 @@ impl Motion {
         self.size.0 * self.size.1
     }
 
-    fn is_dry(&self, column: usize, row: usize) -> bool {
-        self.before.is_some() && self.blood.since(row * self.size.0 + column) < 0.
+    fn rise(&mut self) {
+        if self.before.is_none() {
+            return;
+        }
+        let (width, height) = self.size;
+        let returning = self.blood.returns();
+        self.tide.clear();
+        for row in 0..=height {
+            for column in 0..=width {
+                let (mut sum, mut count) = (Tide::default(), 0.);
+                for row in row.saturating_sub(1)..(row + 1).min(height) {
+                    for column in column.saturating_sub(1)..(column + 1).min(width) {
+                        let since = self.blood.since(row * width + column);
+                        let tide = Tide::after(since, returning);
+                        sum.new += tide.new;
+                        sum.soaked += tide.soaked;
+                        count += 1.;
+                    }
+                }
+                self.tide.push(Tide {
+                    new: sum.new / count,
+                    soaked: sum.soaked / count,
+                });
+            }
+        }
     }
 
-    /// The old paper where blood has not been yet, and a stain where it just arrived.
-    fn paint_page(&self, p: &Painter, grid: &Grid) {
+    /// The upper left, upper right, lower left and lower right corner.
+    fn corners(&self, column: usize, row: usize) -> [Tide; 4] {
+        let above = row * (self.size.0 + 1) + column;
+        let below = above + self.size.0 + 1;
+        [above, above + 1, below, below + 1].map(|corner| self.tide[corner])
+    }
+
+    /// Everything that is not the new page yet, from the old one over red to the new one.
+    /// The margin around the grid changes together with the cells beside it.
+    fn paint_page(&mut self, p: &Painter, grid: &Grid, lines: &[Option<LinePatch>], fill: Color32) {
         let Some(before) = &self.before else {
             return;
         };
         let (width, height) = self.size;
-        let mut dry = Mesh::default();
-        for row in 0..height {
-            let mut column = 0;
-            while column < width {
-                let index = row * width + column;
-                if !self.is_dry(column, row) {
-                    column += 1;
-                    continue;
-                }
-                let color = before.background(index);
-                let same = (column..width)
-                    .take_while(|c| {
-                        self.is_dry(*c, row) && before.background(row * width + c) == color
-                    })
-                    .count();
-                dry.add_colored_rect(cells(grid, column..column + same, row..row + 1), color);
-                column += same;
+        self.papers.clear();
+        self.papers.resize(width * height, fill);
+        for line in lines.iter().flatten().filter(|line| line.row < height) {
+            let row = &mut self.papers[line.row * width..(line.row + 1) * width];
+            grid.visit_papers(line, |columns, paper| {
+                let columns = columns.start.min(width)..columns.end.min(width);
+                row[columns].fill(rgb(paper, fill));
+            });
+        }
+        let mut page = Mesh::default();
+        let mut quad = |area: Rect, corners: [Tide; 4], old, new| {
+            if !area.is_positive() || corners.iter().all(|tide| tide.is_over()) {
+                return;
             }
-        }
-        if !dry.is_empty() {
-            p.add(dry);
-        }
-        let mut stains = Mesh::default();
-        for row in 0..=height {
-            for column in 0..=width {
-                let color = CLOT.gamma_multiply(0.7 * self.stain(column, row));
-                stains.colored_vertex(grid.pos(column, row), color);
+            let first = page.vertices.len() as u32;
+            let places = [
+                area.left_top(),
+                area.right_top(),
+                area.left_bottom(),
+                area.right_bottom(),
+            ];
+            for (place, tide) in places.into_iter().zip(corners) {
+                page.colored_vertex(place, tide.paper(old, new));
             }
-        }
+            page.add_triangle(first, first + 1, first + 2);
+            page.add_triangle(first + 1, first + 2, first + 3);
+        };
+        let (window, text) = (p.clip_rect(), cells(grid, 0..width, 0..height));
         for row in 0..height {
             for column in 0..width {
-                if self.stain_in(column, row) > 0. {
-                    let corner = (row * (width + 1) + column) as u32;
-                    let below = corner + width as u32 + 1;
-                    stains.add_triangle(corner, corner + 1, below);
-                    stains.add_triangle(corner + 1, below, below + 1);
+                let area = cells(grid, column..column + 1, row..row + 1);
+                let [a, b, c, d] = self.corners(column, row);
+                let index = row * width + column;
+                let cell = &before.cells[index];
+                quad(area, [a, b, c, d], cell.background, self.papers[index]);
+
+                let mut margin = |area, corners| quad(area, corners, cell.fill, fill);
+                let mut beside = area;
+                if column == 0 {
+                    beside.min.x = window.min.x;
+                    beside.max.x = text.min.x;
+                    margin(beside, [a, a, c, c]);
+                }
+                let left = if column == 0 {
+                    window.min.x
+                } else {
+                    area.min.x
+                };
+                if column + 1 == width {
+                    beside.min.x = text.max.x;
+                    beside.max.x = window.max.x;
+                    margin(beside, [b, b, d, d]);
+                }
+                let right = if column + 1 == width {
+                    window.max.x
+                } else {
+                    area.max.x
+                };
+                if row == 0 {
+                    let above = Rect::from_x_y_ranges(left..=right, window.min.y..=text.min.y);
+                    margin(above, [a, b, a, b]);
+                }
+                if row + 1 == height {
+                    let below = Rect::from_x_y_ranges(left..=right, text.max.y..=window.max.y);
+                    margin(below, [c, d, c, d]);
                 }
             }
         }
-        if !stains.indices.is_empty() {
-            p.add(stains);
+        if !page.is_empty() {
+            p.add(page);
         }
-    }
-
-    /// How fresh the stain is at the upper left corner of a cell, from 0 to 1.
-    fn stain(&self, column: usize, row: usize) -> f32 {
-        if self.before.is_none() {
-            return 0.;
-        }
-        let (width, height) = self.size;
-        let heat = |column: usize, row: usize| {
-            if column >= width || row >= height {
-                return 0.;
-            }
-            let since = self.blood.since(row * width + column);
-            if since < 0. {
-                0.
-            } else {
-                1. - (since / 0.8).min(1.)
-            }
-        };
-        let (left, above) = (column.wrapping_sub(1), row.wrapping_sub(1));
-        (heat(column, row) + heat(left, row) + heat(column, above) + heat(left, above)) / 4.
-    }
-
-    fn stain_in(&self, column: usize, row: usize) -> f32 {
-        [(0, 0), (1, 0), (0, 1), (1, 1)]
-            .into_iter()
-            .map(|(dx, dy)| self.stain(column + dx, row + dy))
-            .fold(0., f32::max)
     }
 
     /// Cut letters tumble behind the page and keep away from the words.
@@ -400,12 +510,11 @@ impl Motion {
     fn paint_words(&self, p: &Painter, grid: &Grid, lines: &[Option<LinePatch>]) {
         let mut words = Vec::new();
         let mut paint = |columns: Range<usize>, row: usize, glyph, style: &Style| {
-            let dry = self
-                .before
-                .as_ref()
-                .filter(|_| self.is_dry(columns.start, row));
-            let style = dry.map_or(style, |page| {
-                page.style(row * self.size.0 + columns.start, glyph)
+            let index = row * self.size.0 + columns.start;
+            // `None` where the letter is on the new page already.
+            let changing = self.before.as_ref().and_then(|page| {
+                let corners = self.corners(columns.start, row);
+                (!corners.iter().all(|tide| tide.is_over())).then_some((page, corners))
             });
             let (x, y) = (columns.start as isize * 2, row as isize * 2);
             let amount = [(0, 0), (1, 0), (0, 1), (1, 1)]
@@ -413,7 +522,6 @@ impl Motion {
                 .into_iter()
                 .fold(0., f32::max);
             let cover = ((amount - 0.25) / 0.2).clamp(0., 1.);
-            let stain = self.stain_in(columns.start, row);
             let bounds = cells(grid, columns, row..row + 1);
             let mut add = |bounds, color, opacity| {
                 let style = Style {
@@ -423,14 +531,29 @@ impl Motion {
                 };
                 words.push((bounds, glyph, style, opacity));
             };
-            if (dry.is_some() || stain > 0.02) && cover < 1. {
-                let ink = rgb(style.fg, Color32::LIGHT_GRAY);
-                let [r, g, b, _] = ink.lerp_to_gamma(rgb(Some(CREAM), ink), stain).to_array();
-                add(bounds, Color::Rgb { r, g, b }, 1.);
+            let mut bright = false;
+            if let Some((page, corners)) = changing {
+                let old = corners.iter().map(|tide| tide.new).sum::<f32>() < 2.;
+                let (own, plain) = if old {
+                    (page.style(index, glyph), page.cells[index].background)
+                } else {
+                    (style, self.papers[index])
+                };
+                let papers = corners
+                    .map(|tide| tide.paper(page.cells[index].background, self.papers[index]));
+                bright = papers.iter().any(|paper| paper.intensity() > 0.35);
+                if cover < 1. {
+                    let own = color(rgb(own.fg, Color32::LIGHT_GRAY).to_array());
+                    add(bounds, readable(own, plain, &papers), 1.);
+                }
             }
             if cover > 0. {
-                // The dark edge separates the word from bright reflections.
-                add(bounds.translate(vec2(0.8, 0.8)), EDGE, 0.8 * cover);
+                // The dark edge separates the word from bright reflections, and from
+                // white paper where a drop covers only a part of the letter.
+                let edges = [(0.8, 0.8), (-0.8, -0.8), (0.8, -0.8), (-0.8, 0.8)];
+                for (x, y) in edges.into_iter().take(if bright { 4 } else { 1 }) {
+                    add(bounds.translate(vec2(x, y)), EDGE, 0.8 * cover);
+                }
                 add(bounds, CREAM, cover);
             }
         };

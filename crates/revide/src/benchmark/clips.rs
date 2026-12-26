@@ -135,6 +135,7 @@ fn film_effects() {
                 .unwrap();
             for (name, effect, script) in [
                 ("liquid", Effect::None, BLEEDS),
+                ("liquid-light", Effect::None, BLEEDS),
                 ("blood", Effect::Blood, BEATS),
                 ("portal", Effect::Portal, TOUR),
                 ("tesla", Effect::Tesla, TOUR),
@@ -223,7 +224,13 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
         &[],
     )?;
     let root = tempfile::tempdir()?;
-    let theme = red::theme::load(&config.theme, root.path())?;
+    let light = path.to_string_lossy().ends_with("-light.mp4");
+    let name = if light {
+        "red-light.json"
+    } else {
+        &config.theme
+    };
+    let theme = red::theme::load(name, root.path())?;
     let (file, source) = if matches!(effect, Effect::Blood | Effect::None) {
         ("heart.blood", BLOOD)
     } else {
@@ -292,7 +299,7 @@ async fn film(effect: Effect, script: Script, path: &Path) -> anyhow::Result<()>
             let painter = ctx.layer_painter(egui::LayerId::background());
             scene.images_later = bleed.is_moving();
             let clear = scene.paint(&painter, &grid, &lines, Some(format));
-            bleed.paint(&painter, &grid, &lines, Some(format), now);
+            bleed.paint(&painter, &grid, &lines, scene.fill(), Some(format), now);
             if scene.images_later {
                 scene.paint_images(&painter, &grid);
             }
