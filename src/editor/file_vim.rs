@@ -27,6 +27,8 @@ use vimlet::{
 };
 
 pub(super) const REPEAT_HOST_CHANGE: u64 = 1;
+/// Like the one above, but a count before `.` does not matter, as in Neovim.
+const REPEAT_VISUAL_JOIN: u64 = 3;
 
 #[derive(Default)]
 pub(super) struct FileVim {
@@ -492,7 +494,7 @@ impl Editor {
         self.end_register_use(&mut vim, command);
         self.file_vim = vim;
         if let Some((_, join)) = join.filter(|(before, _)| *before != self.file_version()) {
-            self.file_vim.session.record_host_change(REPEAT_HOST_CHANGE);
+            self.file_vim.session.record_host_change(REPEAT_VISUAL_JOIN);
             self.last_semantic_change =
                 Some(SemanticChange::Recipe(vec![SemanticChangeStep::Action(
                     Action::VimletInput(join),

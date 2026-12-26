@@ -8338,6 +8338,13 @@ async fn dot_joins_as_many_lines_as_the_selection_had() {
                 h.assert_buffer_contents(repeated);
                 type_normal_keys(&mut h, "qu").await;
                 h.assert_buffer_contents(joined);
+                // Nor does the count of the repeat matter, or change the next one.
+                for again in ["3.", "."] {
+                    type_normal_keys(&mut h, again).await;
+                    h.assert_buffer_contents(repeated);
+                    type_normal_keys(&mut h, "u").await;
+                    h.assert_buffer_contents(joined);
+                }
                 type_normal_keys(&mut h, "u").await;
                 h.assert_buffer_contents(text);
                 type_normal_keys(&mut h, "gg0@a").await;

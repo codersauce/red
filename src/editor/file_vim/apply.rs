@@ -1,6 +1,6 @@
 //! Apply revision-checked operations to Red's native transaction, history and plugin services.
 
-use super::REPEAT_HOST_CHANGE;
+use super::{REPEAT_HOST_CHANGE, REPEAT_VISUAL_JOIN};
 use crate::editor::{
     set_line_ending, Action, Editor, KeyAction, Mode, RenderBuffer, Runtime, TextRange,
 };
@@ -38,9 +38,14 @@ impl Editor {
             let Some(change) = self
                 .last_semantic_change
                 .clone()
-                .filter(|_| command.id == REPEAT_HOST_CHANGE)
+                .filter(|_| [REPEAT_HOST_CHANGE, REPEAT_VISUAL_JOIN].contains(&command.id))
             else {
                 return Ok(HostOutcome::Rejected);
+            };
+            let count = if command.id == REPEAT_VISUAL_JOIN {
+                1
+            } else {
+                count
             };
             for n in 0..count {
                 let checkpoint = self.rpc_command_checkpoint();
