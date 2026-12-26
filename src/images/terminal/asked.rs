@@ -56,10 +56,18 @@ impl Detection {
         if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
             return;
         }
-        let asked = Detector::new().ask_terminal(&mut self.report, ASKING_LIMIT);
-        give_back(&asked);
-        self.behind_console = asked.reaction(Question::KittyGraphics) == Reaction::Intercepted;
+        if self.has_questions() {
+            let asked = Detector::new().ask_terminal(&mut self.report, ASKING_LIMIT);
+            give_back(&asked);
+            self.behind_console = asked.reaction(Question::KittyGraphics) == Reaction::Intercepted;
+        }
         self.ask_viewers();
+    }
+
+    /// tmux takes the questions about Kitty images for a new title of the pane. Red has no
+    /// use for its answers: it asks tmux with commands, and the system for the cell size.
+    fn has_questions(&self) -> bool {
+        !self.in_tmux()
     }
 
     /// The size of a cell in pixels.
@@ -291,6 +299,18 @@ mod tests {
         assert_eq!(colors(true), (false, Some(GraphicsProtocol::Kitty)));
         // Somebody attached with another terminal.
         assert_eq!(colors(false), (true, None));
+    }
+
+    #[test]
+    fn tmux_is_not_asked_because_it_would_change_its_title() {
+        let is_asked = |variables: &[_]| Detection::for_test(variables).has_questions();
+        assert!(!is_asked(&[("TMUX", "/tmp/tmux,1,0")]));
+        // Over ssh from a tmux.
+        let ssh = ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22");
+        assert!(!is_asked(&[ssh, ("TERM", "tmux-256color")]));
+        assert!(is_asked(&[ssh]));
+        assert!(is_asked(&[]));
+        assert!(is_asked(&[("HERDR_ENV", "1")]));
     }
 
     #[test]
