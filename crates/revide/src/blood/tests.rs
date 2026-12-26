@@ -48,7 +48,8 @@ fn a_spill_only_ever_draws_the_text_of_the_editor() {
     let area = Rect::from_min_size(Pos2::ZERO, vec2(400., 300.));
     let grid = Grid::new(&ctx, area, 16.);
     let _ = ctx.end_pass();
-    for event in [Bleeding::Spill((30, 4)), Bleeding::Drain((30, 4))] {
+    for event in [Bleeding::Spill, Bleeding::Drain, Bleeding::Visit] {
+        let event = event((30, 4));
         let mut bleed = Bleed::default();
         bleed.start(vec![event], &grid, &page(&[old]), Color32::BLACK, 0.);
         let mut most = 0;
@@ -417,9 +418,17 @@ fn the_look_comes_from_the_editor() {
                 ..Default::default()
             };
             let spill = vec![Bleeding::Spill((3, 3))];
-            bleed.start(spill, grid, &page(&["fn main() {}"]), Color32::BLACK, 0.);
-            let motion = bleed.motion.as_ref().unwrap();
-            assert_eq!(motion.blood.drying().is_some(), calm);
+            let page = page(&["fn main() {}"]);
+            bleed.start(spill, grid, &page, Color32::BLACK, 0.);
+            let is_calm = |bleed: &Bleed| {
+                let motion = bleed.motion.as_ref().unwrap();
+                motion.blood.drying().is_some()
+            };
+            assert_eq!(is_calm(&bleed), calm);
+            // Nobody asked for a visit, so it doesn't follow the setting.
+            let visit = vec![Bleeding::Visit((3, 3))];
+            bleed.start(visit, grid, &page, Color32::BLACK, 0.);
+            assert!(is_calm(&bleed));
         }
     });
 }

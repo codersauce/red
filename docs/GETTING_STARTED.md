@@ -825,6 +825,10 @@ Letters that you delete one by one while typing don't bleed, and errors wait
 until you leave insert mode. Red skips these moments over SSH, and pauses them
 for a few seconds when the terminal can't keep up.
 
+The first `.blood` file that you open bleeds once by itself, without `:blood`. The
+blood is always calm there and flows back on its own. Your theme stays. This
+doesn't happen when motion is turned off, or in a terminal over SSH.
+
 **Flashing red:** by default, blood mode flashes red quickly over large parts of
 the window. That can be dangerous for people with photosensitive epilepsy. This
 setting makes it calmer, in Red and in Revide, after a restart:

@@ -454,6 +454,31 @@ impl PreferencesStore {
         self.save()
     }
 
+    /// Returns true only once for `name`, however many windows ask. An empty file
+    /// remembers it, because an older Red would drop a new entry in the preferences.
+    /// Without a place to remember it, this is never true.
+    pub(crate) fn claim_once(&self, name: &str) -> bool {
+        let Some(path) = &self.path else {
+            return false;
+        };
+        let create = || {
+            path.parent().map_or(Ok(()), fs::create_dir_all)?;
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path.with_file_name(name))
+        };
+        match create() {
+            Ok(_) => true,
+            Err(error) => {
+                if error.kind() != io::ErrorKind::AlreadyExists {
+                    log_if_configured(&format!("could not remember {name}: {error}"));
+                }
+                false
+            }
+        }
+    }
+
     /// Notes the first thing the guide did. Returns true only that one time.
     pub(crate) fn greet_from_guide(&mut self) -> bool {
         if self.preferences.guide_greeted {

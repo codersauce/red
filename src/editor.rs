@@ -2489,10 +2489,12 @@ impl DetachedEditorCore {
         &mut self,
         action: Action,
     ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
+        let shown = self.editor.current_buffer().id();
         self.stopped |= self
             .editor
             .execute(&action, &mut self.render_buffer, &mut self.runtime)
             .await?;
+        self.editor.user_opened_file(Some(shown));
         if !self.stopped {
             self.editor.render(&mut self.render_buffer)?;
         }
@@ -12219,9 +12221,11 @@ impl Editor {
             let action_span = perf::PerfSpan::start("event:handle_action");
             let was_deferring = self.defer_motion_render;
             self.defer_motion_render |= navigation_deferred;
+            let shown = self.current_buffer().id();
             let result = self
                 .handle_resolved_key_action(&ev, &action, buffer, runtime)
                 .await;
+            self.user_opened_file(Some(shown));
             self.defer_motion_render = was_deferring;
             let should_quit = match result {
                 Err(error) if error.is::<crate::lsp::LspError>() => {

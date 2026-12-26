@@ -167,6 +167,31 @@ struct Motion {
     pane: Option<Pane>,
 }
 
+impl Motion {
+    fn new(
+        blood: Blood,
+        calm: bool,
+        size: (usize, usize),
+        before: Option<Page>,
+        pane: Option<Pane>,
+    ) -> Self {
+        Self {
+            blood: if calm {
+                blood.calm_with_round_drops()
+            } else {
+                blood
+            },
+            field: Field::new(size.0, size.1),
+            solid: Vec::new(),
+            size,
+            before,
+            tide: Vec::new(),
+            papers: Vec::new(),
+            pane,
+        }
+    }
+}
+
 pub struct Bleed {
     /// Whether the user chose the calm look.
     pub calm: bool,
@@ -235,35 +260,17 @@ impl Bleed {
         let at = self.at(now);
         let size = (usize::from(grid.size.0), usize::from(grid.size.1));
         let (width, height) = size;
-        let calm = self.calm;
-        let motion = |blood: Blood, before, pane| Motion {
-            blood: if calm {
-                blood.calm_with_round_drops()
-            } else {
-                blood
-            },
-            field: Field::new(width, height),
-            solid: Vec::new(),
-            size,
-            before,
-            tide: Vec::new(),
-            papers: Vec::new(),
-            pane,
-        };
         for event in events {
             // A second `:blood` can come before the first spill is over.
             let page = |running: Option<&Motion>| {
                 let running = running.filter(|motion| !motion.blood.is_over(at));
                 Some(Page::new(grid, lines, fill).under(running))
             };
-            match event {
-                Bleeding::Spill(wound) => {
-                    let blood = Blood::spill(width, height, wound, at);
-                    self.motion = Some(motion(blood, page(self.motion.as_ref()), None));
-                }
+            let blood = match event {
+                Bleeding::Spill(wound) => Blood::spill(width, height, wound, at),
+                Bleeding::Visit(wound) => Blood::visit(width, height, wound, at),
                 Bleeding::Drain(wound) => {
-                    let blood = Blood::drain(width, height, &solid(grid, lines), wound, at);
-                    self.motion = Some(motion(blood, page(self.motion.as_ref()), None));
+                    Blood::drain(width, height, &solid(grid, lines), wound, at)
                 }
                 Bleeding::Moment { moment, pane } => {
                     let running = self.motion.take().filter(|motion| {
@@ -273,15 +280,21 @@ impl Bleed {
                     });
                     let mut running = running.unwrap_or_else(|| {
                         let floor = pane.1 + pane.3;
-                        motion(Blood::moments(width, height, floor, at), None, Some(pane))
+                        let blood = Blood::moments(width, height, floor, at);
+                        Motion::new(blood, self.calm, size, None, Some(pane))
                     });
                     // A spill is already the bigger event.
                     if running.blood.takes_moments() {
                         running.blood.add(moment, at);
                     }
                     self.motion = Some(running);
+                    continue;
                 }
-            }
+            };
+            let before = page(self.motion.as_ref());
+            // Nobody asked for a visit, so it is always calm.
+            let calm = self.calm || blood.is_visit();
+            self.motion = Some(Motion::new(blood, calm, size, before, None));
         }
     }
 
@@ -296,6 +309,13 @@ impl Bleed {
     ) {
         let at = self.at(now);
         let size = (usize::from(grid.size.0), usize::from(grid.size.1));
+        if let Some(motion) = &mut self.motion {
+            if motion.size == size && motion.blood.turns_back() {
+                let blood = motion.blood.way_back(&solid(grid, lines), at);
+                let page = Page::new(grid, lines, fill);
+                *motion = Motion::new(blood, true, size, Some(page), None);
+            }
+        }
         let Some(motion) = self
             .motion
             .as_mut()

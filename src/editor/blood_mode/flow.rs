@@ -48,6 +48,8 @@ pub enum Bleeding {
     Spill((usize, usize)),
     /// `:blood` turned it off again.
     Drain((usize, usize)),
+    /// Spills and flows back by itself. The theme stays.
+    Visit((usize, usize)),
     Moment {
         moment: Moment,
         pane: Pane,
@@ -135,6 +137,8 @@ pub struct Blood {
     shown: f32,
     /// Only the calm look dries. Otherwise each picture shows the drops of its moment.
     drying: Option<Drying>,
+    /// A visit flows back by itself, into the cell where it came from.
+    turns_back: Option<(usize, usize)>,
     ends_at: f32,
     poured: usize,
     dice: Dice,
@@ -174,6 +178,7 @@ impl Blood {
             elapsed: 0.0,
             shown: 1.0,
             drying: None,
+            turns_back: None,
             ends_at: 0.0,
             poured: 0,
             dice: Dice::new(0x5eed),
@@ -196,6 +201,28 @@ impl Blood {
             .map(|_| blood.dice.between(0.02, 1.0).powi(2) * 0.42 + 0.03)
             .collect();
         blood
+    }
+
+    /// A spill that is followed by its way back. The page stays the same.
+    pub fn visit(width: usize, height: usize, wound: (usize, usize), now: Instant) -> Self {
+        Self {
+            turns_back: Some(wound),
+            ..Self::spill(width, height, wound, now)
+        }
+    }
+
+    pub fn is_visit(&self) -> bool {
+        self.turns_back.is_some()
+    }
+
+    /// Whether `way_back` has to follow now.
+    pub fn turns_back(&self) -> bool {
+        self.is_visit() && self.clock >= self.ends_at
+    }
+
+    pub fn way_back(&self, solid: &[bool], now: Instant) -> Self {
+        let wound = self.turns_back.unwrap_or_default();
+        Self::drain(self.width, self.height, solid, wound, now)
     }
 
     /// The opposite of `spill`. `solid` marks the cells with text, where most drops start.
@@ -425,7 +452,12 @@ impl Blood {
     /// many of them crossed one place, so most of the drops that fly are left out.
     pub fn calm_with_round_drops(mut self) -> Self {
         // In a tall window drops fall faster, and more of them cross each place.
-        self.shown = (4.6 / self.fluid.floor.max(1) as f32).min(0.095);
+        let floor = self.fluid.floor.max(1) as f32;
+        self.shown = (4.6 / floor).min(0.095);
+        if matches!(self.flow, Flow::Spill) {
+            // From the first lines, all drops fly through a narrow band under the edge.
+            self.shown *= 0.5 + 0.5 * smooth(0.0, 0.3, self.heart.1 / floor);
+        }
         self.dries(Drying::QUICK)
     }
 

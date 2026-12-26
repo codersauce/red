@@ -62,6 +62,11 @@ impl DetachedEditorCore {
         self.editor.take_bleeding()
     }
 
+    /// Whether the window would paint blood now. Until it says so, it doesn't.
+    pub fn set_shows_blood(&mut self, shows: bool) {
+        self.editor.set_window_shows_blood(shows);
+    }
+
     pub fn take_update_check(&mut self) -> bool {
         std::mem::take(&mut self.editor.update.desktop_check)
     }

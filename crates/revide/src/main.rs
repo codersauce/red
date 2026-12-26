@@ -247,6 +247,7 @@ fn main() -> eframe::Result {
                 motion: settings.motion && !settings::reduced_motion(),
                 cursor: cursor::Cursor::new(settings.cursor.clone()),
                 bleed: Default::default(),
+                shows_blood: false,
                 settings,
 
                 ..Default::default()
@@ -281,6 +282,8 @@ struct App {
     lines: Vec<Option<LinePatch>>,
     cursor: cursor::Cursor,
     bleed: blood::Bleed,
+    /// What the editor was told last about blood.
+    shows_blood: bool,
 
     dims: (u16, u16),
     motion: bool,
@@ -548,7 +551,10 @@ impl eframe::App for App {
         if let Some(launch) = self.launch.take_if(|_| self.chooser.is_none()) {
             self.dims = grid.size;
             match Bridge::start(launch, ctx.clone(), grid.size) {
-                Ok(b) => self.bridge = Some(b),
+                Ok(b) => {
+                    self.bridge = Some(b);
+                    self.shows_blood = false;
+                }
                 Err(e) => self.error = Some(dialog::Problem::editor(ctx, e.to_string(), None)),
             }
         }
@@ -754,6 +760,11 @@ impl eframe::App for App {
         if self.bridge.is_some() && reserve != self.updates.reserved {
             self.updates.reserved = reserve;
             self.pending.push_back(Request::UpdateHint(reserve));
+        }
+        let shows_blood = self.motion && !self.embedded() && !self.lines.is_empty();
+        if self.bridge.is_some() && shows_blood != self.shows_blood {
+            self.shows_blood = shows_blood;
+            self.pending.push_back(Request::ShowsBlood(shows_blood));
         }
         let mut notices = if self.dialog.is_none() && !self.done {
             self.updates.show(

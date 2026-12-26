@@ -120,6 +120,9 @@ impl Fluid {
             };
             let dies_at = end - self.dice.unit().powf(1.3) * 1.7;
             let size = 1.55 + 0.95 * self.dice.unit().powi(3);
+            // The jet falls back into a few columns. They would flicker if as many of its
+            // drops were shown as of those that spread over the page.
+            let rank = (rank(flight) * if jet { 3.0 } else { 1.0 }).min(1.0);
             self.beads.push(Bead {
                 x: x + angle.cos() * spread,
                 y: y + angle.sin() * spread,
@@ -128,7 +131,7 @@ impl Fluid {
                 lands_at: now + flight,
                 dies_at,
                 size,
-                rank: rank(flight),
+                rank,
             });
         }
     }

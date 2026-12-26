@@ -131,6 +131,9 @@ pub async fn prepare_configured_editor(
     } else {
         Editor::new_with_preferences(lsp, loaded.config, theme, buffers, preferences)?
     };
+    if !args.files.is_empty() && !restored_session {
+        editor.user_opened_file(None);
+    }
     editor.enable_first_launch_welcome(first_launch && !restored_session);
     editor.set_language_reload_source(config_file, args.config_overrides.clone());
     editor.set_config_diagnostics(diagnostics, recovery);

@@ -28,6 +28,8 @@ pub enum Exit {
 pub enum Request {
     CloseProject,
     UpdateHint(bool),
+    /// Whether the window would paint blood now.
+    ShowsBlood(bool),
     Restart,
     Input(InputEvent),
     Resize(u16, u16),
@@ -340,6 +342,10 @@ async fn run(
                     publish(&mut core, None, false);
                     continue;
                 }
+                Some(Request::ShowsBlood(shows)) => {
+                    core.set_shows_blood(shows);
+                    continue;
+                }
                 Some(Request::UpdateHint(show)) => core.reserve_update_hint(show)?,
                 Some(Request::Restart) => {
                     if !core.can_restart_for_update() {
@@ -425,18 +431,19 @@ mod tests {
     }
 
     fn session(folder: &std::path::Path, requests: Vec<Request>) -> Exit {
-        session_into(folder, requests, &Mutex::default())
+        session_into(folder, "file.txt", requests, &Mutex::default())
     }
 
     fn session_into(
         folder: &std::path::Path,
+        file: &str,
         requests: Vec<Request>,
         frame: &Mutex<Frame>,
     ) -> Exit {
         use crate::settings::Source;
         let source = Source::new(Default::default());
         let launch = Launch {
-            args: Args::parse_from(["revide", "-r", folder.to_str().unwrap(), "file.txt"]),
+            args: Args::parse_from(["revide", "-r", folder.to_str().unwrap(), file]),
             config: Box::new(source.load().unwrap()),
             source,
             remember_workspace: true,
@@ -519,7 +526,7 @@ mod tests {
         // Nobody takes a frame in between, like a window that is slow to draw.
         let frame = Mutex::default();
         assert!(matches!(
-            session_into(&folder, requests, &frame),
+            session_into(&folder, "file.txt", requests, &frame),
             Exit::Quit
         ));
         let bled = frame.into_inner().unwrap().bleeding.take(Instant::now());
@@ -531,6 +538,39 @@ mod tests {
         };
         let text: String = letters.iter().map(|letter| letter.2.as_str()).collect();
         assert_eq!(text, "one");
+    }
+
+    #[test]
+    fn a_window_bleeds_for_the_first_blood_file_once_it_can() {
+        let test = "bridge::tests::a_window_bleeds_for_the_first_blood_file_once_it_can";
+        if std::env::var_os("REVIDE_TEST_CHILD").is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            drive(dir.path(), test, "first");
+            return;
+        }
+        let folder = std::env::current_dir().unwrap();
+        std::fs::create_dir_all(folder.join("red")).unwrap();
+        std::fs::write(
+            folder.join("red/config.toml"),
+            "show_whats_new=false\ndisable_ai=true\n[lsp]\nenabled=false",
+        )
+        .unwrap();
+        std::fs::write(folder.join("heart.blood"), "fn main() {}\n").unwrap();
+        // Three windows, one after the other. The first one has motion turned off.
+        for (shows, bleeds) in [(false, false), (true, true), (true, false)] {
+            let keys = "l:q!\r".chars().map(|key| match key {
+                '\r' => KeyCode::Enter,
+                key => KeyCode::Character(key),
+            });
+            let requests = std::iter::once(Request::ShowsBlood(shows))
+                .chain(keys.map(|code| Request::Input(press(code))))
+                .collect();
+            let frame = Mutex::default();
+            session_into(&folder, "heart.blood", requests, &frame);
+            let bled = frame.into_inner().unwrap().bleeding.take(Instant::now());
+            assert_eq!(matches!(bled.as_slice(), [Bleeding::Visit(_)]), bleeds);
+            assert_eq!(bled.is_empty(), !bleeds);
+        }
     }
 
     #[test]
