@@ -12,17 +12,18 @@ use eframe::{
 use red::editor::native::blood::{Blood, Drying};
 use wgpu::*;
 
-const HEIGHT: TextureFormat = TextureFormat::R16Float;
-/// The height, its age and the slower height that the light falls on.
+/// The height of drops that fly, that of slow blood, and the trail in alpha.
+const HEIGHT: TextureFormat = TextureFormat::Rgba16Float;
+/// The trail, its age, the height of slow blood and that of drops that fly.
 const FILM: TextureFormat = TextureFormat::Rgba16Float;
 /// How many numbers the shader gets.
-const SETTINGS: u64 = 16;
-const DROP: u64 = 6;
+const SETTINGS: u64 = 14;
+const DROP: u64 = 7;
 /// The surface is smooth, so a height map with a quarter of the pixels is enough.
 const DETAIL: u32 = 2;
 
 struct Liquid {
-    /// Position, radius, strength and path of each drop, in cells.
+    /// Position, radius, strength and path of each drop, in cells, and whether it flies.
     drops: Vec<f32>,
     /// Upper left corner of the grid and the size of a cell, in points.
     origin: [f32; 2],
@@ -30,13 +31,14 @@ struct Liquid {
     format: TextureFormat,
     /// When this is, in seconds since the motion started.
     clock: f32,
+    drying: Drying,
 }
 
 pub(super) fn shape(blood: &Blood, grid: &Grid, area: Rect, format: TextureFormat) -> Shape {
     let mut drops = Vec::new();
     blood.drops(|drop| {
         let (x, y) = drop.path;
-        drops.extend([drop.x, drop.y, drop.radius, drop.strength, x, y]);
+        drops.extend([drop.x, drop.y, drop.radius, drop.strength, x, y, drop.fast]);
     });
     let origin = grid.pos(0, 0);
     Shape::Callback(Callback::new_paint_callback(
@@ -47,6 +49,7 @@ pub(super) fn shape(blood: &Blood, grid: &Grid, area: Rect, format: TextureForma
             cell: grid.cell.into(),
             format,
             clock: blood.clock(),
+            drying: blood.drying(),
         },
     ))
 }
@@ -99,7 +102,7 @@ impl Gpu {
         let drop = VertexBufferLayout {
             array_stride: DROP * 4,
             step_mode: VertexStepMode::Instance,
-            attributes: &vertex_attr_array![0 => Float32x4, 1 => Float32x2],
+            attributes: &vertex_attr_array![0 => Float32x4, 1 => Float32x3],
         };
         let pipeline = |entry: &str, buffers: &[_], format, blend| {
             device.create_render_pipeline(&RenderPipelineDescriptor {
@@ -139,7 +142,11 @@ impl Gpu {
             HEIGHT,
             Some(BlendState {
                 color: sum,
-                alpha: sum,
+                // Trails that cross stay as flat as a single one.
+                alpha: BlendComponent {
+                    operation: BlendOperation::Max,
+                    ..sum
+                },
             }),
         );
         let dry = pipeline("dry", &[], FILM, None);
@@ -274,11 +281,9 @@ impl CallbackTrait for Liquid {
                 scale,
                 elapsed,
                 f32::from(u8::from(running)),
-                Drying::HOLD,
-                Drying::RATE,
+                self.drying.hold,
+                self.drying.rate,
                 Drying::FULL,
-                Drying::follow(elapsed),
-                0.,
                 0.,
             ]),
         );

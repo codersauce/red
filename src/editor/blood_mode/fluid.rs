@@ -47,6 +47,7 @@ pub(super) struct Bead {
     pub dies_at: f32,
     /// Radius of the soft disk this drop adds to the painted surface.
     pub size: f32,
+    pub rank: f32,
 }
 
 /// A soft disk of blood, and the way that it came since the last picture.
@@ -55,8 +56,12 @@ pub struct Drop {
     pub x: f32,
     pub y: f32,
     pub path: (f32, f32),
+    /// From 0 for blood that lies or creeps to 1 for a drop that flies.
+    pub fast: f32,
     pub radius: f32,
     pub strength: f32,
+    /// From 0 to 1, and the same for the whole life of a drop.
+    pub(super) rank: f32,
 }
 
 pub(super) struct Fluid {
@@ -71,6 +76,11 @@ pub(super) struct Fluid {
     heads: Vec<u32>,
     order: Vec<u32>,
     near: Vec<(u32, f32, f32, f32)>,
+}
+
+/// Spreads values that are close together evenly from 0 to 1.
+pub(super) fn rank(value: f32) -> f32 {
+    (value * 997.0).fract()
 }
 
 impl Fluid {
@@ -118,6 +128,7 @@ impl Fluid {
                 lands_at: now + flight,
                 dies_at,
                 size,
+                rank: rank(flight),
             });
         }
     }
@@ -136,7 +147,14 @@ impl Fluid {
             lands_at: opens_at,
             dies_at: opens_at + life,
             size: self.dice.between(1.0, 1.6),
+            rank: 0.0,
         });
+    }
+
+    /// Whether something flies at this speed, from 0 to 1.
+    pub(super) fn fast(&self, x: f32, y: f32) -> f32 {
+        let slow = 0.36 * self.floor as f32;
+        smooth(slow, slow * 2.5, (x * x + y * y).sqrt())
     }
 
     pub(super) fn drops(&self, now: f32, elapsed: f32, mut put: impl FnMut(Drop)) {
@@ -147,8 +165,10 @@ impl Fluid {
                 x: bead.x,
                 y: bead.y,
                 path: (bead.vx * elapsed, bead.vy * elapsed),
+                fast: self.fast(bead.vx, bead.vy),
                 radius: bead.size * left,
                 strength: 0.62,
+                rank: bead.rank,
             });
         }
     }
@@ -260,22 +280,37 @@ impl Fluid {
 
 /// How a wet place dries. A drop that runs on leaves a trail, so many drops in a row
 /// are one change on the screen and not a flicker. Revide does the same for each pixel.
-pub struct Drying;
+#[derive(Clone, Copy)]
+pub struct Drying {
+    /// Seconds that a place stays as wet as it was.
+    pub hold: f32,
+    /// How much blood dries in a second after that.
+    pub rate: f32,
+}
 
 impl Drying {
-    /// Seconds that a place stays as wet as it was.
-    pub const HOLD: f32 = 0.5;
-    /// How much blood dries in a second after that.
-    pub const RATE: f32 = 1.8;
+    /// Joins a stream of drops into one surface.
+    pub(super) const SLOW: Self = Self {
+        hold: 0.5,
+        rate: 1.8,
+    };
+    /// Gives a single drop a short tail.
+    pub(super) const QUICK: Self = Self {
+        hold: 0.1,
+        rate: 3.0,
+    };
     /// More blood than this looks the same, and would take too long to dry.
     pub const FULL: f32 = 2.0;
     /// Seconds that the light takes to follow the surface.
-    pub const CALM: f32 = 0.25;
+    const CALM: f32 = 0.25;
+
     /// After this time nothing is left of the last drop.
-    pub(super) const TIME: f32 = Self::HOLD + Self::FULL / Self::RATE;
+    pub(super) const fn time(self) -> f32 {
+        self.hold + Self::FULL / self.rate
+    }
 
     /// The share of the way that the light follows in `elapsed` seconds.
-    pub fn follow(elapsed: f32) -> f32 {
+    pub(super) fn follow(elapsed: f32) -> f32 {
         1.0 - (-elapsed / Self::CALM).exp()
     }
 }
@@ -350,7 +385,7 @@ impl Field {
 
     /// Lets the drops since the last call wet the page, and dries what is older.
     /// Returns whether everything is dry.
-    pub(super) fn settle(&mut self, elapsed: f32) -> bool {
+    pub(super) fn settle(&mut self, elapsed: f32, drying: Drying) -> bool {
         let Some((left, top, right, bottom)) = self.wet else {
             return true;
         };
@@ -363,8 +398,8 @@ impl Field {
                 if amount >= sample.film {
                     sample.film = amount;
                     sample.age = 0.0;
-                } else if sample.age > Drying::HOLD {
-                    sample.film = (sample.film - Drying::RATE * elapsed).max(amount);
+                } else if sample.age > drying.hold {
+                    sample.film = (sample.film - drying.rate * elapsed).max(amount);
                 }
                 sample.relief += (sample.film - sample.relief) * follow;
                 dry &= sample.film <= 0.0;

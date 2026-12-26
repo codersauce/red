@@ -11,8 +11,7 @@ struct Settings {
     hold: f32,
     rate: f32,
     full: f32,
-    follow: f32,
-    unused: vec2f,
+    unused: f32,
 }
 
 @group(0) @binding(0) var<uniform> view: Settings;
@@ -25,7 +24,7 @@ struct Drop {
     // In radiuses.
     @location(0) from_center: vec2f,
     @location(1) path: vec2f,
-    @location(2) strength: f32,
+    @location(2) strength: vec3f,
 }
 
 // A drop is measured like a cell: one unit is a column wide and half a row tall.
@@ -34,25 +33,28 @@ struct Drop {
 fn add_vertex(
     @builtin(vertex_index) index: u32,
     @location(0) drop: vec4f,
-    @location(1) path: vec2f,
+    // The path, and 1 for a drop that flies.
+    @location(1) motion: vec3f,
 ) -> Drop {
     var corners = array<vec2f, 6>(
         vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
         vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0),
     );
-    let way = path / drop.z;
+    let way = motion.xy / drop.z;
     let place = mix(min(-way, vec2f(0.0)) - 1.0, max(-way, vec2f(0.0)) + 1.0, corners[index]);
     let pixel = view.origin + (drop.xy + place * drop.z) * view.cell * vec2f(1.0, 0.5);
     let clip = pixel / view.screen * 2.0 - 1.0;
-    return Drop(vec4f(clip.x, -clip.y, 0.0, 1.0), place, way, drop.w);
+    let strength = drop.w * vec3f(1.7 * motion.z, 1.0 - motion.z, 1.0);
+    return Drop(vec4f(clip.x, -clip.y, 0.0, 1.0), place, way, strength);
 }
 
+// Drops that fly, slow blood, and the trail of both in alpha.
 @fragment
 fn add_fragment(drop: Drop) -> @location(0) vec4f {
     let back = clamp(-dot(drop.from_center, drop.path) / max(dot(drop.path, drop.path), 1e-6), 0.0, 1.0);
     let away = drop.from_center + drop.path * back;
     let falloff = max(1.0 - dot(away, away), 0.0);
-    return vec4f(drop.strength * falloff * falloff, 0.0, 0.0, 1.0);
+    return vec4f(drop.strength.xy, 0.0, drop.strength.z) * falloff * falloff;
 }
 
 fn everywhere(index: u32) -> vec4f {
@@ -65,11 +67,18 @@ fn dry_vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return everywhere(index);
 }
 
-// The same rules as `Field::settle`: wet at once, wet for a while, then slowly dry.
+// Seconds in which slow blood rises and sinks. A wave that comes back soon finds the
+// surface still up.
+const RISE: f32 = 0.08;
+const FALL: f32 = 0.5;
+
+// The trail follows the rules of `Field::settle`: wet at once, wet for a while, then
+// slowly dry. Red: its height. Green: its age. Blue: slow blood. Alpha: fast drops.
 @fragment
 fn dry_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let place = vec2i(position.xy);
-    let height = min(textureLoad(surface, place, 0).r, view.full);
+    let drops = textureLoad(surface, place, 0);
+    let height = min(drops.a, view.full);
     let old = textureLoad(before, place, 0) * view.running;
     var film = old.r;
     var age = min(old.g + view.elapsed, 60.0);
@@ -79,7 +88,11 @@ fn dry_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     } else if age > view.hold {
         film = max(film - view.rate * view.elapsed, height);
     }
-    return vec4f(film, age, mix(old.b, film, view.follow), 1.0);
+    // Without a limit, deep blood would still be there when the words are dry.
+    let deep = min(drops.g, view.full);
+    let time = select(FALL, RISE, deep > old.b);
+    let slow = mix(old.b, deep, 1.0 - exp(-view.elapsed / time));
+    return vec4f(film, age, slow, drops.r);
 }
 
 @vertex
@@ -91,20 +104,38 @@ fn film(pixel: vec2f) -> vec4f {
     return textureSampleLevel(surface, smooth_sampler, pixel / view.screen, 0.0);
 }
 
+// Fast drops disappear in slow blood instead of making waves in it.
+fn amount(pixel: vec2f) -> f32 {
+    let here = film(pixel);
+    return max(here.a * (1.0 - smoothstep(0.1, 0.45, here.b)), here.b);
+}
+
+// The trail, without the steps of its smaller texture.
+fn trail(pixel: vec2f) -> f32 {
+    let near = 1.8 * view.screen / vec2f(textureDimensions(surface));
+    let far = near * 2.0;
+    let beside = film(pixel + vec2f(near.x, 0.0)).r + film(pixel - vec2f(near.x, 0.0)).r
+        + film(pixel + vec2f(0.0, near.y)).r + film(pixel - vec2f(0.0, near.y)).r;
+    let corners = film(pixel + far).r + film(pixel - far).r
+        + film(pixel + vec2f(far.x, -far.y)).r + film(pixel - vec2f(far.x, -far.y)).r;
+    return 0.2 * film(pixel).r + 0.12 * beside + 0.08 * corners;
+}
+
 // Deep blood gets flat on top, so only its edges are round.
 fn rise(pixel: vec2f) -> f32 {
-    return 1.0 - exp(-1.5 * film(pixel).b);
+    return 1.0 - exp(-1.5 * amount(pixel));
 }
 
 const EDGE: f32 = 0.46;
+// Drops have almost the color of the trail. Light makes them round, and a drop that
+// crosses a trail changes little.
+const TRAIL = vec3f(0.60, 0.02, 0.07);
+const BODY = vec3f(0.63, 0.02, 0.07);
 
 @fragment
 fn shade_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let at = position.xy;
-    let here = film(at);
-    // Edges follow the drops, and the light follows slowly.
-    let depth = here.r;
-    let calm = here.b;
+    let depth = amount(at);
     let reach = view.cell.x * 0.28;
     let slope = vec2f(
         rise(at + vec2f(reach, 0.0)) - rise(at - vec2f(reach, 0.0)),
@@ -119,12 +150,7 @@ fn shade_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let facing = max(dot(normal, light), 0.0);
     let glance = max(dot(normal, halfway), 0.0);
 
-    let fresh = vec3f(0.80, 0.07, 0.16);
-    let deep = vec3f(0.36, 0.015, 0.06);
-    var color = mix(fresh, deep, smoothstep(0.7, view.full, calm) * 0.75);
-    color *= 0.50 + 0.75 * facing;
-    // Thin edges let the light through, and the lower side lies in shadow.
-    color += vec3f(0.30, 0.03, 0.05) * (1.0 - smoothstep(EDGE, EDGE + 0.5, depth));
+    var color = BODY * (0.5 + 0.8 * facing);
     // A wide sheen, the reflection of a window above, and a sharp spark.
     let mirror = reflect(vec3f(0.0, 0.0, -1.0), normal);
     let window = smoothstep(0.42, 0.50, -mirror.y) * (1.0 - smoothstep(0.80, 0.90, -mirror.y))
@@ -132,12 +158,16 @@ fn shade_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     color += vec3f(1.0, 0.80, 0.78) * (0.16 * pow(glance, 10.0) + 0.38 * window);
     color += vec3f(1.0, 0.95, 0.92) * 0.85 * pow(glance, 90.0) * smoothstep(0.02, 0.10, length(slope));
 
-    // The liquid lies on the page and throws a small shadow.
-    let above = film(at - vec2f(1.5, 3.0) * view.scale).r;
-    let shadow = 0.42 * smoothstep(0.42, 0.85, above) * (1.0 - cover);
-    var shown = clamp(color, vec3f(0.0), vec3f(1.0));
+    // The liquid lies on its trail and throws a small shadow. Words are only painted
+    // again where `Field` is wet, so the trail has to be gone before that.
+    let above = amount(at - vec2f(1.5, 3.0) * view.scale);
+    let shadow = 0.3 * smoothstep(0.25, 0.75, above);
+    let wet = smoothstep(0.38, 0.6, trail(at));
+    let under = wet + shadow * (1.0 - wet);
+    let alpha = mix(under, 1.0, cover);
+    var shown = mix(TRAIL * (1.0 - shadow) * wet, clamp(color, vec3f(0.0), vec3f(1.0)), cover);
     if view.linear > 0.5 {
-        shown = pow(shown, vec3f(2.2));
+        shown = alpha * pow(shown / max(alpha, 0.001), vec3f(2.2));
     }
-    return vec4f(shown * cover, cover + shadow);
+    return vec4f(shown, alpha);
 }

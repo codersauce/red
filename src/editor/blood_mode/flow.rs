@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::fluid::{smooth, Dice, Drop, Drying, Field, Fluid, STEP};
+use super::fluid::{rank, smooth, Dice, Drop, Drying, Field, Fluid, STEP};
 
 /// A slow screen gets slower blood instead of large jumps, but only for so long.
 const MAX_STEPS_PER_FRAME: usize = 6;
@@ -128,6 +128,9 @@ pub struct Blood {
     clock: f32,
     /// Seconds between the last two pictures.
     elapsed: f32,
+    /// Flying drops with a higher rank than this are left out.
+    shown: f32,
+    drying: Drying,
     ends_at: f32,
     poured: usize,
     dice: Dice,
@@ -165,6 +168,8 @@ impl Blood {
             heart: (0.0, 0.0),
             clock: 0.0,
             elapsed: 0.0,
+            shown: 1.0,
+            drying: Drying::SLOW,
             ends_at: 0.0,
             poured: 0,
             dice: Dice::new(0x5eed),
@@ -181,7 +186,7 @@ impl Blood {
         blood
             .swells
             .extend(beats(blood.heart.0, blood.heart.1, 0.0));
-        blood.ends_at = SPILL_END + Drying::TIME;
+        blood.ends_at = SPILL_END + Drying::SLOW.time();
         blood.reached = vec![f32::INFINITY; width * height];
         blood.absorbs = (0..width * height)
             .map(|_| blood.dice.between(0.02, 1.0).powi(2) * 0.42 + 0.03)
@@ -200,7 +205,7 @@ impl Blood {
         let mut blood = Self::new(width, height, height, Flow::Return, now);
         let heart = middle(wound.0, wound.1);
         blood.heart = heart;
-        blood.ends_at = RETURN_END + Drying::TIME;
+        blood.ends_at = RETURN_END + Drying::SLOW.time();
         let far = (width as f32).hypot(height as f32 * 2.0);
         for (index, solid) in solid.iter().enumerate() {
             let (x, y) = middle(index % width, index / width);
@@ -309,7 +314,7 @@ impl Blood {
                 0.8
             }
         };
-        self.ends_at = self.ends_at.max(clock + lasts + Drying::TIME);
+        self.ends_at = self.ends_at.max(clock + lasts + Drying::SLOW.time());
     }
 
     fn cut(&mut self, letters: Vec<(usize, usize, String)>) -> f32 {
@@ -360,7 +365,7 @@ impl Blood {
         }
         self.elapsed = self.clock - before;
         self.drops(|drop| field.splat(drop));
-        let dry = field.settle(self.elapsed);
+        let dry = field.settle(self.elapsed, self.drying);
         let waits = self.fluid.len() + self.threads.len() + self.letters.len() > 0
             || (self.swells.iter()).any(|swell| self.clock < swell.at + swell.width * 3.0);
         if self.takes_moments() && dry && !waits {
@@ -401,10 +406,33 @@ impl Blood {
             .retain(|thread| clock < thread.leaves_at + thread.takes);
     }
 
+    /// For a painter that shows single round drops. They would flicker if many of them
+    /// crossed one place, so most of the drops that fly are left out.
+    pub fn with_round_drops(mut self) -> Self {
+        // In a tall window drops fall faster, and more of them cross each place.
+        self.shown = (4.6 / self.fluid.floor.max(1) as f32).min(0.095);
+        self.drying = Drying::QUICK;
+        self.ends_at -= Drying::SLOW.time() - Drying::QUICK.time();
+        self
+    }
+
+    pub fn drying(&self) -> Drying {
+        self.drying
+    }
+
     /// Every drop at this moment. Drops whose soft disks overlap are one surface.
     pub fn drops(&self, mut put: impl FnMut(Drop)) {
         let clock = self.clock;
+        let mut put = |mut drop: Drop| {
+            if drop.rank > self.shown {
+                drop.strength *= 1.0 - drop.fast;
+            }
+            if drop.strength > 0.0 {
+                put(drop);
+            }
+        };
         self.fluid.drops(clock, self.elapsed, &mut put);
+        let elapsed = self.elapsed.max(STEP);
         for thread in &self.threads {
             let t = (clock - thread.leaves_at) / thread.takes;
             if !(0.0..1.0).contains(&t) {
@@ -412,12 +440,15 @@ impl Blood {
             }
             let (x, y) = thread.at(t);
             let before = thread.at((t - self.elapsed / thread.takes).max(0.0));
+            let path = (x - before.0, y - before.1);
             put(Drop {
                 x,
                 y,
-                path: (x - before.0, y - before.1),
+                path,
+                fast: self.fluid.fast(path.0 / elapsed, path.1 / elapsed),
                 radius: 1.6 - 0.35 * t,
                 strength: 0.75,
+                rank: rank(thread.takes),
             });
         }
         let mut swell = |x: f32, y: f32, size: f32| {
@@ -426,8 +457,10 @@ impl Blood {
                     x,
                     y,
                     path: (0.0, 0.0),
+                    fast: 0.0,
                     radius: size + 1.0,
                     strength: 1.6,
+                    rank: 0.0,
                 });
             }
         };

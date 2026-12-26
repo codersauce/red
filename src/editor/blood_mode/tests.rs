@@ -833,24 +833,57 @@ fn a_wet_place_stays_wet_and_then_dries_slowly() {
         x: 2.0,
         y: 4.0,
         path: (0.0, 0.0),
+        fast: 0.0,
         radius: 2.0,
         strength: 9.0,
+        rank: 0.0,
     };
     field.splat(drop);
-    field.settle(0.1);
+    field.settle(0.1, Drying::SLOW);
     assert_eq!(field.at(4, 4), Drying::FULL);
     for _ in 0..4 {
-        field.settle(0.1);
+        field.settle(0.1, Drying::SLOW);
     }
     assert_eq!(field.at(4, 4), Drying::FULL);
     let mut last = Drying::FULL;
     for _ in 0..3 {
-        field.settle(0.1);
-        field.settle(0.1);
+        field.settle(0.1, Drying::SLOW);
+        field.settle(0.1, Drying::SLOW);
         assert!(field.at(4, 4) < last && field.at(4, 4) > 0.0);
         last = field.at(4, 4);
     }
-    field.settle(1.0);
+    field.settle(1.0, Drying::SLOW);
     assert_eq!(field.at(4, 4), 0.0);
     assert_eq!(field.wet(), (0..0, 0..0));
+}
+
+#[test]
+fn round_drops_are_few_and_leave_the_slow_blood_alone() {
+    let start = Instant::now();
+    let mut all = Blood::spill(100, 40, (30, 12), start);
+    let mut round = Blood::spill(100, 40, (30, 12), start).with_round_drops();
+    let mut fields = [Field::new(100, 40), Field::new(100, 40)];
+    let count = |blood: &Blood| {
+        let (mut flying, mut slow) = (0, 0);
+        blood.drops(|drop| {
+            flying += usize::from(drop.fast == 1.0);
+            slow += usize::from(drop.fast == 0.0);
+        });
+        (flying, slow)
+    };
+    let (mut most, mut frame) = (0, 0);
+    while !all.is_over(start + FRAME * frame) {
+        let now = start + FRAME * frame;
+        all.advance(&[], now, &mut fields[0]);
+        round.advance(&[], now, &mut fields[1]);
+        if !round.is_over(now) {
+            let (all, round) = (count(&all), count(&round));
+            assert_eq!(all.1, round.1);
+            assert!(round.0 * 4 <= all.0 + 40, "{} of {}", round.0, all.0);
+            most = most.max(round.0);
+        }
+        frame += 1;
+    }
+    assert!(most > 5, "{most}");
+    assert!(round.is_over(start + FRAME * frame));
 }
