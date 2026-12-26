@@ -153,10 +153,12 @@ pub async fn prepare_configured_editor(
         editor.enable_update_checks(Config::path("cache/updates"));
     }
     editor.set_session_store(session_store);
+    let unsaved_work = crate::session::cleanup::start(session_root);
     if left_unsaved_work {
-        editor.report_unsaved_detached_work();
+        editor.report_unsaved_work();
+    } else if !args.resume {
+        editor.unsaved_work = Some(unsaved_work);
     }
-    crate::session::cleanup::start(session_root);
 
     Ok(editor)
 }

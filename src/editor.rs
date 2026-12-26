@@ -1759,6 +1759,8 @@ pub struct Editor {
 
     /// Domain sub-controller managing session recovery and snapshots
     session_manager: session_manager::SessionManager,
+    /// The background check for text that a crashed session left behind.
+    pub(crate) unsaved_work: Option<std::sync::mpsc::Receiver<()>>,
     workspace_session: Option<crate::session::WorkspaceSession>,
 
     /// Domain sub-controller coordinating LSP document state and notifications
@@ -2668,6 +2670,10 @@ impl DetachedEditorCore {
 
     pub async fn shutdown(&mut self) {
         self.editor.shutdown_services(&mut self.runtime).await;
+        // Without a quit, nobody has agreed to lose what is unsaved.
+        if self.stopped {
+            self.editor.end_recovery_session();
+        }
     }
 
     fn finish_render(&mut self) -> anyhow::Result<crate::session_ipc::RenderDelta> {
@@ -3894,6 +3900,7 @@ impl Editor {
             tree_paths: Default::default(),
             file_picker_cache: Arc::default(),
             session_manager,
+            unsaved_work: None,
             workspace_session: None,
             lsp_coordinator,
             agent_pane: agent_pane_host::AgentPaneHost::new(config.agent.backend),
@@ -9590,6 +9597,9 @@ impl Editor {
         let mut runtime = self.create_plugin_runtime()?;
         let result = self.run_interactive(&mut runtime).await;
         self.finish_interactive(&mut runtime).await?;
+        if result.is_ok() && !crate::termination::requested() {
+            self.end_recovery_session();
+        }
         result
     }
 
@@ -10009,7 +10019,7 @@ impl Editor {
         if images_ready || resumed_workspace || detected {
             self.render(buffer)?;
         }
-        if self.poll_statusline_git_changes() {
+        if self.poll_statusline_git_changes() || self.poll_unsaved_work() {
             self.render(buffer)?;
         }
         self.service_terminals(buffer).await?;
@@ -27897,6 +27907,12 @@ impl Editor {
 
     pub fn set_session_store(&mut self, store: SessionStore) {
         self.session_manager.set_store(store);
+    }
+
+    fn end_recovery_session(&self) {
+        if let Some(store) = self.session_manager.store() {
+            store.mark_ended();
+        }
     }
 
     /// Enables provisional, workspace-scoped diagnostics recovery across editor launches.
