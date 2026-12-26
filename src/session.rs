@@ -496,8 +496,8 @@ impl SessionStore {
 
     /// Loads the preferred recoverable snapshot from the root and owner stores.
     ///
-    /// Recoverable dirty snapshots rank ahead of clean snapshots. Those of an
-    /// editor that crashed rank ahead of those that the user left by quitting.
+    /// Recoverable dirty snapshots rank ahead of clean snapshots. Text of an
+    /// editor that crashed ranks ahead of what the user left by quitting.
     /// Then capture time and generation break ties.
     pub fn load_latest(directory: impl AsRef<Path>) -> anyhow::Result<SessionSnapshot> {
         Self::load_latest_with_store(directory).map(|(_, snapshot)| snapshot)
@@ -555,7 +555,7 @@ impl SessionStore {
                     let recoverable = has_unsaved_work(&snapshot);
                     let rank = (
                         recoverable,
-                        recoverable && store.is_marked_open(),
+                        store.is_marked_open() && abandoned::has_text_to_miss(&snapshot),
                         snapshot.saved_at_ms,
                         snapshot.generation,
                     );

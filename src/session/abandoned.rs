@@ -3,7 +3,7 @@
 use std::{fs, path::Path};
 
 use super::{
-    generation, read_current_session_disk_contents, Creation, SessionBufferSnapshot, SessionStore,
+    generation, read_current_session_disk_contents, Creation, SessionSnapshot, SessionStore,
     SnapshotWriteDirectory, EDITOR_LOCK,
 };
 use crate::private_storage::WorkspaceLock;
@@ -33,22 +33,29 @@ fn left_unsaved_work(store: &SessionStore) -> anyhow::Result<bool> {
     let latest = generation::select(generation::Access::Recover, |name| {
         directory.open_file(name)
     })?;
-    Ok(latest.is_some_and(|latest| latest.snapshot.buffers.iter().any(is_missing_on_disk)))
+    Ok(latest.is_some_and(|latest| has_text_to_miss(&latest.snapshot)))
 }
 
-/// The last snapshot can be older than the last save.
-fn is_missing_on_disk(buffer: &SessionBufferSnapshot) -> bool {
-    let on_disk = || {
-        let path = Path::new(buffer.path.as_deref()?);
-        read_current_session_disk_contents(path).ok()?
-    };
-    buffer.dirty && on_disk().as_ref() != Some(&buffer.contents)
+/// Whether anything in the snapshot would be lost without `red --resume`.
+pub(super) fn has_text_to_miss(snapshot: &SessionSnapshot) -> bool {
+    snapshot.buffers.iter().any(|buffer| {
+        buffer.dirty
+            && match &buffer.path {
+                // The last snapshot can be older than the last save.
+                Some(path) => !matches!(
+                    read_current_session_disk_contents(Path::new(path)),
+                    Ok(Some(saved)) if saved == buffer.contents
+                ),
+                // Typed and deleted again.
+                None => !buffer.contents.trim().is_empty(),
+            }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{tests::snapshot, SessionSnapshot};
+    use crate::session::tests::snapshot;
 
     fn root() -> (tempfile::TempDir, std::path::PathBuf) {
         let directory = tempfile::tempdir().unwrap();
@@ -102,6 +109,37 @@ mod tests {
             fs::write(session.unwrap().path().join(EDITOR_LOCK), "").unwrap();
         }
         assert!(!has_unsaved_work(&root), "nothing shows how it ended");
+    }
+
+    #[test]
+    fn an_empty_buffer_without_a_name_does_not_count() {
+        let (_directory, root) = root();
+        for (contents, counts) in [("", false), ("\n \n", false), ("a\n", true)] {
+            drop(editor(&root, snapshot(contents)));
+            assert_eq!(has_unsaved_work(&root), counts, "{contents:?}");
+        }
+        // Emptying a file is a change of its own.
+        let (directory, root) = self::root();
+        let path = directory.path().canonicalize().unwrap().join("a.txt");
+        fs::write(&path, "text\n").unwrap();
+        let mut emptied = snapshot("");
+        emptied.buffers[0].path = Some(path.to_string_lossy().into_owned());
+        drop(editor(&root, emptied));
+        assert!(has_unsaved_work(&root));
+    }
+
+    #[test]
+    fn resume_opens_the_text_that_was_reported_and_not_a_later_empty_crash() {
+        let (_directory, root) = root();
+        drop(editor(&root, snapshot("lost\n")));
+        let mut later = snapshot("");
+        later.saved_at_ms = 2;
+        drop(editor(&root, later));
+
+        assert!(has_unsaved_work(&root));
+        let (_resumed, first) = SessionStore::resume_for_editor(&root).unwrap();
+        assert_eq!(first.buffers[0].contents, "lost\n");
+        assert!(!has_unsaved_work(&root));
     }
 
     #[test]
