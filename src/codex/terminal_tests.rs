@@ -241,6 +241,8 @@ fn checker(root: &Path, answer: &str, rules: &str) -> RuleChecker {
         command: codex,
         environment: HashMap::from([("CODEX_HOME".into(), home.into())]),
         root: root.to_path_buf(),
+        command_timeout: COMMAND_CHECK_TIMEOUT,
+        line_timeout: LINE_CHECK_TIMEOUT,
     }
 }
 
@@ -248,6 +250,14 @@ fn checker(root: &Path, answer: &str, rules: &str) -> RuleChecker {
 #[tokio::test]
 async fn rules_are_checked_for_every_command_and_doubt_is_reported() {
     let forbid_curl = r#"case "$*" in *curl*) echo '{"decision":"forbidden"}';; *) echo '{"matchedRules":[]}';; esac"#;
+    // Fails for any other command.
+    let some_fail = r#"case "$*" in
+        *"-- curl "*) echo '{"decision":"forbidden"}';;
+        *"-- git "*) echo '{"decision":"prompt"}';;
+        *"-- make "*) echo oops;;
+        *"-- hang "*) exec sleep 60;;
+        *) exit 1;;
+    esac"#;
     let blocking = r#"prefix_rule(pattern=["curl"], decision="forbidden")"#;
     let allowing = r#"prefix_rule(pattern=["cargo"], decision="allow")"#;
     for (answer, rules, script, expected) in [
@@ -282,6 +292,38 @@ async fn rules_are_checked_for_every_command_and_doubt_is_reported() {
             "cargo test",
             Verdict::Prompt,
         ),
+        // A failed check never hides what the rules say about another command.
+        (
+            some_fail,
+            blocking,
+            "curl x && cargo test",
+            Verdict::Forbidden,
+        ),
+        (
+            some_fail,
+            blocking,
+            "cargo test && curl x",
+            Verdict::Forbidden,
+        ),
+        (some_fail, blocking, "make x; curl x", Verdict::Forbidden),
+        (
+            some_fail,
+            blocking,
+            "git push && cargo test",
+            Verdict::Prompt,
+        ),
+        (
+            some_fail,
+            blocking,
+            "cargo test | git push",
+            Verdict::Prompt,
+        ),
+        (
+            some_fail,
+            blocking,
+            "git push && curl x",
+            Verdict::Forbidden,
+        ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let verdict = checker(root.path(), answer, rules).check(script).await;
@@ -296,6 +338,39 @@ async fn rules_are_checked_for_every_command_and_doubt_is_reported() {
     assert_eq!(checker.check("curl x").await, Verdict::Forbidden);
     let asked = std::fs::read_to_string(root.path().join("asked")).unwrap();
     assert!(asked.contains("team.rules -- curl x"), "{asked}");
+    // After a refusal, nothing else is asked.
+    let verdict = checker.check("curl x && cargo test").await;
+    assert_eq!(verdict, Verdict::Forbidden);
+    let asked = std::fs::read_to_string(root.path().join("asked")).unwrap();
+    assert!(!asked.contains("cargo"), "{asked}");
+
+    // A hanging check hides nothing either, until the time for the whole line is up.
+    let (one, line) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let limit = Duration::from_secs(5);
+    let one_hangs = RuleChecker {
+        command_timeout: limit,
+        ..self::checker(one.path(), some_fail, blocking)
+    };
+    let line_hangs = RuleChecker {
+        command_timeout: limit * 100,
+        line_timeout: limit,
+        ..self::checker(line.path(), some_fail, blocking)
+    };
+    let started = Instant::now();
+    let verdicts = tokio::join!(
+        one_hangs.check("hang x && curl x"),
+        line_hangs.check("git push && hang x && curl x")
+    );
+    assert_eq!(verdicts, (Verdict::Forbidden, Verdict::Prompt));
+    assert!(started.elapsed() < limit * 8, "{:?}", started.elapsed());
+    let asked = std::fs::read_to_string(line.path().join("asked")).unwrap();
+    assert!(!asked.contains("curl"), "{asked}");
+    // What nobody had time to check is a doubt.
+    let no_time = RuleChecker {
+        line_timeout: Duration::ZERO,
+        ..self::checker(one.path(), forbid_curl, blocking)
+    };
+    assert_eq!(no_time.check("cargo test").await, Verdict::Unknown);
 }
 
 fn thread(settings: Settings, root: &Path) -> HashMap<String, Session> {
@@ -304,6 +379,8 @@ fn thread(settings: Settings, root: &Path) -> HashMap<String, Session> {
             command: "/nonexistent".into(),
             environment: HashMap::from([("CODEX_HOME".into(), root.join("none").into())]),
             root: root.to_path_buf(),
+            command_timeout: COMMAND_CHECK_TIMEOUT,
+            line_timeout: LINE_CHECK_TIMEOUT,
         }),
         settings,
         running: HashMap::new(),

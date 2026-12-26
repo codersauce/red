@@ -13,7 +13,10 @@ use crate::{
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 
-const RULE_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// For one command of a line.
+const COMMAND_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+/// For all of them, so that a hanging Codex does not hold up a long line for minutes.
+const LINE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const OWN_SHELL: &str =
     "Run it with your own shell instead, which applies Codex's approval settings.";
 
@@ -24,6 +27,8 @@ pub(super) struct RuleChecker {
     environment: HashMap<OsString, OsString>,
     /// Codex anchors the sandbox here, whatever directory a command starts in.
     root: PathBuf,
+    command_timeout: Duration,
+    line_timeout: Duration,
 }
 
 impl RuleChecker {
@@ -37,6 +42,8 @@ impl RuleChecker {
             command: spec.command.clone(),
             environment: spec.environment.clone(),
             root: spec.current_dir.clone(),
+            command_timeout: COMMAND_CHECK_TIMEOUT,
+            line_timeout: LINE_CHECK_TIMEOUT,
         })
     }
 
@@ -81,20 +88,19 @@ impl RuleChecker {
         Ok(files)
     }
 
+    /// The strictest answer for any command of the line. One that cannot be checked is a
+    /// doubt about that command, and never hides what the rules say about another.
     async fn check(&self, script: &str) -> Verdict {
-        match self.try_check(script).await {
-            Ok(verdict) => verdict,
-            Err(error) => {
-                crate::log!("Could not check Codex's command rules: {error:#}");
-                Verdict::Unknown
-            }
-        }
-    }
-
-    async fn try_check(&self, script: &str) -> Result<Verdict> {
-        let files = self.files()?;
+        let doubt = |error: anyhow::Error| {
+            crate::log!("Could not check Codex's command rules: {error:#}");
+            Verdict::Unknown
+        };
+        let files = match self.files() {
+            Ok(files) => files,
+            Err(error) => return doubt(error.into()),
+        };
         if files.is_empty() {
-            return Ok(Verdict::Clear);
+            return Verdict::Clear;
         }
         let mut verdict = Verdict::Clear;
         let commands = plain_commands(script).unwrap_or_else(|| {
@@ -109,35 +115,49 @@ impl RuleChecker {
             }
             vec![shell_command(script)]
         });
+        let end = Instant::now() + self.line_timeout;
         for command in commands {
-            let mut check = Command::new(&self.command);
-            check.args(["execpolicy", "check", "--resolve-host-executables"]);
-            for file in &files {
-                check.arg("--rules").arg(file);
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                let error = anyhow::anyhow!("no time was left for the rest of the line");
+                verdict = verdict.max(doubt(error));
+                break;
             }
-            let output = timeout(
-                RULE_CHECK_TIMEOUT,
-                check
-                    .arg("--")
-                    .args(command)
-                    .envs(&self.environment)
-                    .current_dir(&self.root)
-                    .stdin(Stdio::null())
-                    .kill_on_drop(true)
-                    .output(),
-            )
-            .await
-            .context("the check took too long")??;
-            anyhow::ensure!(output.status.success(), "it failed with {}", output.status);
-            let answer: Value = serde_json::from_slice(&output.stdout)?;
-            verdict = verdict.max(match answer.get("decision").map(Value::as_str) {
-                None | Some(Some("allow")) => Verdict::Clear,
-                Some(Some("prompt")) => Verdict::Prompt,
-                Some(Some("forbidden")) => Verdict::Forbidden,
-                Some(_) => Verdict::Unknown,
-            });
+            let check = self.check_command(&files, command);
+            let answer = timeout(left.min(self.command_timeout), check)
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the check took too long")));
+            verdict = verdict.max(answer.unwrap_or_else(doubt));
+            if verdict == Verdict::Forbidden {
+                break;
+            }
         }
-        Ok(verdict)
+        verdict
+    }
+
+    async fn check_command(&self, files: &[PathBuf], command: Vec<String>) -> Result<Verdict> {
+        let mut check = Command::new(&self.command);
+        check.args(["execpolicy", "check", "--resolve-host-executables"]);
+        for file in files {
+            check.arg("--rules").arg(file);
+        }
+        let output = check
+            .arg("--")
+            .args(command)
+            .envs(&self.environment)
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        anyhow::ensure!(output.status.success(), "it failed with {}", output.status);
+        let answer: Value = serde_json::from_slice(&output.stdout)?;
+        Ok(match answer.get("decision").map(Value::as_str) {
+            None | Some(Some("allow")) => Verdict::Clear,
+            Some(Some("prompt")) => Verdict::Prompt,
+            Some(Some("forbidden")) => Verdict::Forbidden,
+            Some(_) => Verdict::Unknown,
+        })
     }
 }
 
