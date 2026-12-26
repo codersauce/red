@@ -278,6 +278,7 @@ fn assistive_technology_sees_the_active_grapheme_selection() {
         background: None,
         images: vec![],
         bleeds_in: None,
+        calm_blood: false,
         viewport: None,
         grid_size: (5, 1),
         wheel_lines: 3,

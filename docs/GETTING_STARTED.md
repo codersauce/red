@@ -825,9 +825,20 @@ Letters that you delete one by one while typing don't bleed, and errors wait
 until you leave insert mode. Red skips these moments over SSH, and pauses them
 for a few seconds when the terminal can't keep up.
 
-Revide paints all of this as a glossy liquid. With `reduced_motion = true` under
-`[agent]`, with animations turned off in Revide, and in detached sessions, only
-the theme changes.
+**Flashing red:** by default, blood mode flashes red quickly over large parts of
+the window. That can be dangerous for people with photosensitive epilepsy. This
+setting makes it calmer, in Red and in Revide, after a restart:
+
+```toml
+calm_blood = true
+```
+
+Calm blood shows fewer drops, and leaves trails that dry slowly. It flashes much
+less, but it is still a lot of red and a lot of movement. For no movement, set
+`reduced_motion = true` under `[agent]` or turn off animations in Revide. Then
+only the theme changes. Detached sessions never show the movement.
+
+Revide paints all of this as a glossy liquid.
 
 ## Plugins and themes
 

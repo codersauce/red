@@ -5,7 +5,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::fluid::{smooth, Dice, Field, Fluid, STEP};
+use super::fluid::{rank, smooth, Dice, Drop, Drying, Field, Fluid, STEP};
 
 /// A slow screen gets slower blood instead of large jumps, but only for so long.
 const MAX_STEPS_PER_FRAME: usize = 6;
@@ -23,6 +23,10 @@ pub const MAX_LETTERS: usize = 240;
 const MAX_WOUND: usize = 420;
 /// Holding `dd` adds to the same puddle instead of slowing the editor down.
 const MAX_DROPS: usize = 900;
+/// In the calm look, drops leave trails, so few of them cover a lot, and the text in a
+/// small window has to stay the main thing.
+const CALM_DROPS: std::ops::RangeInclusive<usize> = 60..=200;
+const CELLS_PER_DROP: usize = 12;
 
 /// Something in the editor that bleeds. Places are cells on the screen.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +73,20 @@ struct Thread {
     bend: f32,
 }
 
+impl Thread {
+    /// The place after the share `t` of the way home.
+    fn at(&self, t: f32) -> (f32, f32) {
+        let away = 1.0 - t * t * (1.6 - 0.6 * t);
+        let (x, y) = self.home;
+        let (dx, dy) = (self.x - x, self.y - y);
+        let (sin, cos) = (self.bend * (t * 2.4).min(1.0)).sin_cos();
+        (
+            x + (dx * cos - dy * sin) * away,
+            y + (dx * sin + dy * cos) * away,
+        )
+    }
+}
+
 /// A wound that swells and closes again.
 struct Swell {
     x: f32,
@@ -111,6 +129,12 @@ pub struct Blood {
     /// Center of the cursor's cell when the motion started.
     heart: (f32, f32),
     clock: f32,
+    /// Seconds between the last two pictures.
+    elapsed: f32,
+    /// Flying drops with a higher rank than this are left out.
+    shown: f32,
+    /// Only the calm look dries. Otherwise each picture shows the drops of its moment.
+    drying: Option<Drying>,
     ends_at: f32,
     poured: usize,
     dice: Dice,
@@ -147,6 +171,9 @@ impl Blood {
             absorbs: Vec::new(),
             heart: (0.0, 0.0),
             clock: 0.0,
+            elapsed: 0.0,
+            shown: 1.0,
+            drying: None,
             ends_at: 0.0,
             poured: 0,
             dice: Dice::new(0x5eed),
@@ -291,17 +318,25 @@ impl Blood {
                 0.8
             }
         };
-        self.ends_at = self.ends_at.max(clock + lasts);
+        let dries = self.drying.map_or(0.0, |_| Drying::SLOW.time());
+        self.ends_at = self.ends_at.max(clock + lasts + dries);
     }
 
     fn cut(&mut self, letters: Vec<(usize, usize, String)>) -> f32 {
         let clock = self.clock;
-        let room = MAX_DROPS.saturating_sub(self.fluid.len()).min(MAX_WOUND);
-        let drops = (room / letters.len().max(1)).min(5);
         let free = MAX_LETTERS.saturating_sub(self.letters.len());
-        for (column, row, glyph) in letters.into_iter().take(free) {
+        let count = letters.len().min(free);
+        let drops = if self.drying.is_some() {
+            let cells = self.width * self.fluid.floor / 2;
+            let most = (cells / CELLS_PER_DROP).clamp(*CALM_DROPS.start(), *CALM_DROPS.end());
+            most.saturating_sub(self.fluid.len()).min(count * 5)
+        } else {
+            let room = MAX_DROPS.saturating_sub(self.fluid.len()).min(MAX_WOUND);
+            (room / letters.len().max(1)).min(5) * count
+        };
+        for (index, (column, row, glyph)) in letters.into_iter().take(free).enumerate() {
             let (x, y) = middle(column, row);
-            for _ in 0..drops {
+            for _ in index * drops / count..(index + 1) * drops / count {
                 let speed = (self.dice.between(-4.0, 4.0), self.dice.between(-7.0, 3.0));
                 let wait = self.dice.between(0.0, 0.28);
                 let life = self.dice.between(0.7, 1.4);
@@ -334,11 +369,18 @@ impl Blood {
         } else {
             self.last_step + Duration::from_secs_f32(due as f32 * STEP)
         };
+        let before = self.clock;
         for _ in 0..due.min(MAX_STEPS_PER_FRAME) {
             self.step(solid);
         }
-        field.clear();
-        self.drops(|x, y, radius, strength| field.splat(x, y, radius, strength));
+        self.elapsed = self.clock - before;
+        self.drops(|drop| field.splat(drop));
+        let dry = field.settle(self.elapsed, self.drying);
+        let waits = self.fluid.len() + self.threads.len() + self.letters.len() > 0
+            || (self.swells.iter()).any(|swell| self.clock < swell.at + swell.width * 3.0);
+        if self.drying.is_some() && self.takes_moments() && dry && !waits {
+            self.ends_at = self.clock;
+        }
         if matches!(self.flow, Flow::Spill) {
             self.soak(field);
         }
@@ -374,31 +416,75 @@ impl Blood {
             .retain(|thread| clock < thread.leaves_at + thread.takes);
     }
 
-    /// Every drop at this moment, as a position, a radius and a strength. Drops
-    /// whose soft disks overlap are one surface.
-    pub fn drops(&self, mut put: impl FnMut(f32, f32, f32, f32)) {
+    /// The calm look: every drop leaves a trail that dries slowly.
+    pub fn calm(self) -> Self {
+        self.dries(Drying::SLOW)
+    }
+
+    /// The calm look for a painter that shows single round drops. They would flicker if
+    /// many of them crossed one place, so most of the drops that fly are left out.
+    pub fn calm_with_round_drops(mut self) -> Self {
+        // In a tall window drops fall faster, and more of them cross each place.
+        self.shown = (4.6 / self.fluid.floor.max(1) as f32).min(0.095);
+        self.dries(Drying::QUICK)
+    }
+
+    fn dries(mut self, drying: Drying) -> Self {
+        self.ends_at += drying.time();
+        self.drying = Some(drying);
+        self
+    }
+
+    /// `None` when this isn't the calm look.
+    pub fn drying(&self) -> Option<Drying> {
+        self.drying
+    }
+
+    /// Every drop at this moment. Drops whose soft disks overlap are one surface.
+    pub fn drops(&self, mut put: impl FnMut(Drop)) {
         let clock = self.clock;
-        self.fluid.drops(clock, &mut put);
+        let calm = self.drying.is_some();
+        let mut put = |mut drop: Drop| {
+            if !calm {
+                (drop.path, drop.fast) = ((0.0, 0.0), 0.0);
+            } else if drop.rank > self.shown {
+                drop.strength *= 1.0 - drop.fast;
+            }
+            if drop.strength > 0.0 {
+                put(drop);
+            }
+        };
+        self.fluid.drops(clock, self.elapsed, !calm, &mut put);
+        let elapsed = self.elapsed.max(STEP);
         for thread in &self.threads {
             let t = (clock - thread.leaves_at) / thread.takes;
             if !(0.0..1.0).contains(&t) {
                 continue;
             }
-            let pull = t * t * (1.6 - 0.6 * t);
-            let (x, y) = thread.home;
-            let (dx, dy) = (thread.x - x, thread.y - y);
-            let (sin, cos) = (thread.bend * (t * 2.4).min(1.0)).sin_cos();
-            let away = 1.0 - pull;
-            put(
-                x + (dx * cos - dy * sin) * away,
-                y + (dx * sin + dy * cos) * away,
-                1.6 - 0.35 * t,
-                0.75,
-            );
+            let (x, y) = thread.at(t);
+            let before = thread.at((t - self.elapsed / thread.takes).max(0.0));
+            let path = (x - before.0, y - before.1);
+            put(Drop {
+                x,
+                y,
+                path,
+                fast: self.fluid.fast(path.0 / elapsed, path.1 / elapsed),
+                radius: 1.6 - 0.35 * t,
+                strength: 0.75,
+                rank: rank(thread.takes),
+            });
         }
         let mut swell = |x: f32, y: f32, size: f32| {
             if size > 0.3 {
-                put(x, y, size + 1.0, 1.6);
+                put(Drop {
+                    x,
+                    y,
+                    path: (0.0, 0.0),
+                    fast: 0.0,
+                    radius: size + 1.0,
+                    strength: 1.6,
+                    rank: 0.0,
+                });
             }
         };
         for beat in &self.swells {

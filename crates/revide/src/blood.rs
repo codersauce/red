@@ -168,6 +168,8 @@ struct Motion {
 }
 
 pub struct Bleed {
+    /// Whether the user chose the calm look.
+    pub calm: bool,
     motion: Option<Motion>,
     epoch: Instant,
 }
@@ -175,6 +177,7 @@ pub struct Bleed {
 impl Default for Bleed {
     fn default() -> Self {
         Self {
+            calm: false,
             motion: None,
             epoch: Instant::now(),
         }
@@ -232,8 +235,13 @@ impl Bleed {
         let at = self.at(now);
         let size = (usize::from(grid.size.0), usize::from(grid.size.1));
         let (width, height) = size;
-        let motion = |blood, before, pane| Motion {
-            blood,
+        let calm = self.calm;
+        let motion = |blood: Blood, before, pane| Motion {
+            blood: if calm {
+                blood.calm_with_round_drops()
+            } else {
+                blood
+            },
             field: Field::new(width, height),
             solid: Vec::new(),
             size,
@@ -521,7 +529,10 @@ impl Motion {
                 .map(|(dx, dy)| self.field.at(x + dx, y + dy))
                 .into_iter()
                 .fold(0., f32::max);
-            let cover = ((amount - 0.25) / 0.2).clamp(0., 1.);
+            let calm = self.blood.drying().is_some();
+            // A single drop that only touches a cell is far from the middle of its samples.
+            let (touched, wet) = if calm { (0.06, 0.18) } else { (0.25, 0.45) };
+            let cover = ((amount - touched) / (wet - touched)).clamp(0., 1.);
             let bounds = cells(grid, columns, row..row + 1);
             let mut add = |bounds, color, opacity| {
                 let style = Style {
@@ -531,7 +542,8 @@ impl Motion {
                 };
                 words.push((bounds, glyph, style, opacity));
             };
-            let mut bright = false;
+            let light = |paper: &Color32| paper.intensity() > 0.35;
+            let mut bright = calm && self.papers.get(index).is_some_and(light);
             if let Some((page, corners)) = changing {
                 let old = corners.iter().map(|tide| tide.new).sum::<f32>() < 2.;
                 let (own, plain) = if old {
@@ -541,7 +553,7 @@ impl Motion {
                 };
                 let papers = corners
                     .map(|tide| tide.paper(page.cells[index].background, self.papers[index]));
-                bright = papers.iter().any(|paper| paper.intensity() > 0.35);
+                bright |= papers.iter().any(light);
                 if cover < 1. {
                     let own = color(rgb(own.fg, Color32::LIGHT_GRAY).to_array());
                     add(bounds, readable(own, plain, &papers), 1.);

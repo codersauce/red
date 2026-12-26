@@ -6,7 +6,7 @@ pub use super::image_frame::NativeImage;
 
 /// Blood mode, without the characters that a terminal paints it with.
 pub mod blood {
-    pub use crate::editor::blood_mode::{Bleeding, Blood, Field, Moment, Pane};
+    pub use crate::editor::blood_mode::{Bleeding, Blood, Drying, Field, Moment, Pane};
 
     /// How well a letter can be read, from 1 to 21.
     pub fn contrast(ink: crate::color::Color, paper: crate::color::Color) -> f32 {
@@ -53,6 +53,7 @@ pub struct Presentation {
     pub images: Vec<NativeImage>,
     /// Where blood mode may show moments now.
     pub bleeds_in: Option<blood::Pane>,
+    pub calm_blood: bool,
 }
 
 impl DetachedEditorCore {
@@ -198,6 +199,7 @@ impl DetachedEditorCore {
             viewport,
             images,
             bleeds_in: e.bleeds_in(),
+            calm_blood: e.config.calm_blood,
         }
     }
 }

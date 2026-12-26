@@ -407,3 +407,19 @@ async fn a_picture_is_drawn_once_and_in_front_of_the_blood() {
         assert_eq!(pictures[0] > drop, bleeding);
     }
 }
+
+#[test]
+fn the_look_comes_from_the_editor() {
+    with_grid(|_, grid| {
+        for calm in [false, true] {
+            let mut bleed = Bleed {
+                calm,
+                ..Default::default()
+            };
+            let spill = vec![Bleeding::Spill((3, 3))];
+            bleed.start(spill, grid, &page(&["fn main() {}"]), Color32::BLACK, 0.);
+            let motion = bleed.motion.as_ref().unwrap();
+            assert_eq!(motion.blood.drying().is_some(), calm);
+        }
+    });
+}
