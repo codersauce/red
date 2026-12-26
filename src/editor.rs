@@ -2560,6 +2560,11 @@ impl DetachedEditorCore {
         self.finish_render().map(Some)
     }
 
+    /// Ends the editor as a quit command does. The next render tells the client.
+    pub fn stop(&mut self) {
+        self.stopped = true;
+    }
+
     #[must_use]
     pub fn stopped(&self) -> bool {
         self.stopped

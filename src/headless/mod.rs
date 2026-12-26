@@ -31,6 +31,10 @@ const ATTACHED_CLIENT_GRACE: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const LEAVING_CLIENT_LIMIT: Duration = Duration::from_secs(3);
 
+/// How long an attached client may take to hear that another one has stopped the session.
+#[cfg(unix)]
+const STOPPED_CLIENT_LIMIT: Duration = Duration::from_secs(1);
+
 #[cfg(unix)]
 enum Attachment {
     Free,
@@ -117,6 +121,15 @@ pub async fn serve_editor_session(
                 tokio::select! {
                     biased;
                     Some(()) = stop_receiver.recv() => {
+                        core.lock().await.stop();
+                        // An attached client leaves once it has received its next render.
+                        _ = tokio::time::timeout(
+                            STOPPED_CLIENT_LIMIT,
+                            attachment
+                                .subscribe()
+                                .wait_for(|attachment| matches!(attachment, Attachment::Free)),
+                        )
+                        .await;
                         core.lock().await.shutdown().await;
                         return Ok(());
                     }
