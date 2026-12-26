@@ -49,6 +49,16 @@ pub(super) struct Bead {
     pub size: f32,
 }
 
+/// A soft disk of blood, and the way that it came since the last picture.
+#[derive(Clone, Copy)]
+pub struct Drop {
+    pub x: f32,
+    pub y: f32,
+    pub path: (f32, f32),
+    pub radius: f32,
+    pub strength: f32,
+}
+
 pub(super) struct Fluid {
     pub width: usize,
     /// Pixels above the status line. The floor is the last of them.
@@ -129,22 +139,17 @@ impl Fluid {
         });
     }
 
-    /// Fast drops leave a short tail, so sprays look like threads and not like dust.
-    pub(super) fn drops(&self, now: f32, mut put: impl FnMut(f32, f32, f32, f32)) {
+    pub(super) fn drops(&self, now: f32, elapsed: f32, mut put: impl FnMut(Drop)) {
         for bead in &self.beads {
             // The last moments shrink a drop instead of removing it at once.
             let left = ((bead.dies_at - now) * 4.0).clamp(0.3, 1.0);
-            put(bead.x, bead.y, bead.size * left, 0.62);
-            if now < bead.lands_at {
-                for (behind, thin) in [(0.012, 0.85), (0.026, 0.65)] {
-                    put(
-                        bead.x - bead.vx * behind,
-                        bead.y - bead.vy * behind,
-                        bead.size * thin,
-                        0.5,
-                    );
-                }
-            }
+            put(Drop {
+                x: bead.x,
+                y: bead.y,
+                path: (bead.vx * elapsed, bead.vy * elapsed),
+                radius: bead.size * left,
+                strength: 0.62,
+            });
         }
     }
 
@@ -253,13 +258,46 @@ impl Fluid {
     }
 }
 
+/// How a wet place dries. A drop that runs on leaves a trail, so many drops in a row
+/// are one change on the screen and not a flicker. Revide does the same for each pixel.
+pub struct Drying;
+
+impl Drying {
+    /// Seconds that a place stays as wet as it was.
+    pub const HOLD: f32 = 0.5;
+    /// How much blood dries in a second after that.
+    pub const RATE: f32 = 1.8;
+    /// More blood than this looks the same, and would take too long to dry.
+    pub const FULL: f32 = 2.0;
+    /// Seconds that the light takes to follow the surface.
+    pub const CALM: f32 = 0.25;
+    /// After this time nothing is left of the last drop.
+    pub(super) const TIME: f32 = Self::HOLD + Self::FULL / Self::RATE;
+
+    /// The share of the way that the light follows in `elapsed` seconds.
+    pub fn follow(elapsed: f32) -> f32 {
+        1.0 - (-elapsed / Self::CALM).exp()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sample {
+    /// The drops that are here now.
+    amount: f32,
+    /// The drops that are or were here.
+    film: f32,
+    /// Seconds since the film was that thick.
+    age: f32,
+    relief: f32,
+}
+
 /// How much blood covers each quarter of a cell. Overlapping drops join into one
 /// surface. Positions are in pixels, and every pixel has two samples side by side.
 pub struct Field {
     width: usize,
     height: usize,
-    amount: Vec<f32>,
-    /// Where drops were painted, as the first and last sample in each direction.
+    samples: Vec<Sample>,
+    /// Where blood is or was, as the first and last sample in each direction.
     wet: Option<(usize, usize, usize, usize)>,
 }
 
@@ -269,14 +307,9 @@ impl Field {
         Self {
             width,
             height,
-            amount: vec![0.0; width * height],
+            samples: vec![Sample::default(); width * height],
             wet: None,
         }
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.amount.fill(0.0);
-        self.wet = None;
     }
 
     /// The columns and rows of the cells that can have blood in them.
@@ -286,32 +319,77 @@ impl Field {
         })
     }
 
-    pub(super) fn splat(&mut self, x: f32, y: f32, radius: f32, strength: f32) {
-        let left = ((x - radius) * 2.0).floor().max(0.0) as usize;
-        let top = (y - radius).floor().max(0.0) as usize;
-        let right = (((x + radius) * 2.0).ceil().max(0.0) as usize).min(self.width);
-        let bottom = ((y + radius).ceil().max(0.0) as usize).min(self.height);
+    pub(super) fn splat(&mut self, drop: Drop) {
+        let Drop { x, y, path, .. } = drop;
+        let radius = drop.radius;
+        let left = ((x.min(x - path.0) - radius) * 2.0).floor().max(0.0) as usize;
+        let top = (y.min(y - path.1) - radius).floor().max(0.0) as usize;
+        let right = ((x.max(x - path.0) + radius) * 2.0).ceil().max(0.0) as usize;
+        let bottom = (y.max(y - path.1) + radius).ceil().max(0.0) as usize;
+        let (right, bottom) = (right.min(self.width), bottom.min(self.height));
         if left >= right || top >= bottom {
             return;
         }
         let (l, t, r, b) = self.wet.unwrap_or((left, top, right, bottom));
         self.wet = Some((l.min(left), t.min(top), r.max(right), b.max(bottom)));
+        let length = (path.0 * path.0 + path.1 * path.1).max(1e-6);
         for sy in top..bottom {
             for sx in left..right {
                 let dx = (sx as f32 + 0.5) / 2.0 - x;
                 let dy = sy as f32 + 0.5 - y;
+                // The closest point on the way.
+                let back = (-(dx * path.0 + dy * path.1) / length).clamp(0.0, 1.0);
+                let (dx, dy) = (dx + path.0 * back, dy + path.1 * back);
                 let falloff = 1.0 - (dx * dx + dy * dy) / (radius * radius);
                 if falloff > 0.0 {
-                    self.amount[sy * self.width + sx] += strength * falloff * falloff;
+                    self.samples[sy * self.width + sx].amount += drop.strength * falloff * falloff;
                 }
             }
         }
     }
 
-    pub fn at(&self, x: isize, y: isize) -> f32 {
+    /// Lets the drops since the last call wet the page, and dries what is older.
+    /// Returns whether everything is dry.
+    pub(super) fn settle(&mut self, elapsed: f32) -> bool {
+        let Some((left, top, right, bottom)) = self.wet else {
+            return true;
+        };
+        let follow = Drying::follow(elapsed);
+        let mut dry = true;
+        for row in top..bottom {
+            for sample in &mut self.samples[row * self.width + left..row * self.width + right] {
+                let amount = std::mem::take(&mut sample.amount).min(Drying::FULL);
+                sample.age += elapsed;
+                if amount >= sample.film {
+                    sample.film = amount;
+                    sample.age = 0.0;
+                } else if sample.age > Drying::HOLD {
+                    sample.film = (sample.film - Drying::RATE * elapsed).max(amount);
+                }
+                sample.relief += (sample.film - sample.relief) * follow;
+                dry &= sample.film <= 0.0;
+            }
+        }
+        if dry {
+            self.samples.fill(Sample::default());
+            self.wet = None;
+        }
+        dry
+    }
+
+    fn sample(&self, x: isize, y: isize) -> &Sample {
         let x = x.clamp(0, self.width as isize - 1) as usize;
         let y = y.clamp(0, self.height as isize - 1) as usize;
-        self.amount[y * self.width + x]
+        &self.samples[y * self.width + x]
+    }
+
+    pub fn at(&self, x: isize, y: isize) -> f32 {
+        self.sample(x, y).film
+    }
+
+    /// The surface that the light falls on. It follows `at` slowly.
+    pub(super) fn relief(&self, x: isize, y: isize) -> f32 {
+        self.sample(x, y).relief
     }
 }
 

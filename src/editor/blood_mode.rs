@@ -7,6 +7,8 @@
 //!
 //! While blood mode is on, small moments bleed too: see `moments`.
 
+#[cfg(test)]
+mod flashes;
 mod flow;
 mod fluid;
 mod moments;
@@ -28,7 +30,7 @@ use crate::{
 };
 pub use flow::{Bleeding, Blood, Moment, Pane};
 use fluid::smooth;
-pub use fluid::Field;
+pub use fluid::{Drying, Field};
 use moments::Watch;
 
 const THEME: &str = "blood.json";
@@ -134,13 +136,13 @@ impl Motion {
             return None;
         }
         let lift = |value: f32| value.min(2.2);
-        let slope_x = lift(self.field.at(x - 2, y)) - lift(self.field.at(x + 2, y));
-        let slope_y = lift(self.field.at(x, y - 1)) - lift(self.field.at(x, y + 1));
+        let slope_x = lift(self.field.relief(x - 2, y)) - lift(self.field.relief(x + 2, y));
+        let slope_y = lift(self.field.relief(x, y - 1)) - lift(self.field.relief(x, y + 1));
         let steep = slope_x.hypot(slope_y);
         // How well the surface faces the light, from -1 to 1.
         let facing = -(0.6 * slope_x + 0.8 * slope_y) / steep.max(0.35);
         let steep = steep.min(1.6) / 1.6;
-        let depth = smooth(1.2, 3.6, amount);
+        let depth = smooth(0.9, Drying::FULL, self.field.relief(x, y));
         let mut color = mix_color(BLOOD, CLOT, 0.1 + 0.4 * depth);
         if facing > 0.0 {
             color = mix_color(color, FRESH, (facing * steep * 1.1).min(1.0));
@@ -219,7 +221,9 @@ impl Motion {
             if self.solid[index] || !painted {
                 let cover = shades.iter().flatten().map(|shade| shade.0).sum::<f32>() / 4.0;
                 let page = coarse(average(&colors, 0b1111));
-                let ink = coarse(mix_color(fg, INK, smooth(0.3, 0.75, cover)));
+                // Dark letters disappear in deep blood.
+                let under = if brightness(page) < 0.42 { GLINT } else { INK };
+                let ink = coarse(mix_color(fg, under, smooth(0.3, 0.75, cover)));
                 target.style.bg = Some(page);
                 target.style.fg = Some(if self.area.is_some() {
                     // The user is working. Every word has to stay easy to read.

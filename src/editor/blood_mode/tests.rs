@@ -1,4 +1,4 @@
-use super::*;
+use super::{fluid::Drop, *};
 use crate::{
     buffer::Buffer,
     config::{Config, MarkdownImagesMode},
@@ -96,7 +96,7 @@ fn blood_reaches_every_cell_and_then_leaves() {
         assert!((0..cells).all(|cell| motion.blood.since(cell) > 0.0));
         // Almost everything has dried up by then.
         let mut left = 0;
-        motion.blood.drops(|_, _, _, _| left += 1);
+        motion.blood.drops(|_| left += 1);
         assert!(left < 40, "returning {returning}: {left}");
     }
 }
@@ -451,9 +451,12 @@ fn a_deleted_line_falls_apart_without_covering_the_text() {
             }
         }
         frames += 1;
-        assert!(frames < 100);
+        assert!(frames < 220);
     }
     assert!(letters > 20 && stains > 100, "{letters} {stains}");
+    // Drawing ends together with the blood.
+    let blood = &editor.blood;
+    assert!(blood.motion.is_none() && blood.passed_on.is_empty());
     // Nothing is left behind.
     let shown = editor.previous_render_buffer.as_ref().unwrap();
     assert!(shown.cells == buffer.cells);
@@ -572,8 +575,8 @@ fn holding_a_delete_key_keeps_one_small_puddle() {
         let blood = &editor.blood.motion.as_ref().unwrap().blood;
         assert!(blood.letters().len() <= flow::MAX_LETTERS);
         let mut drops = 0;
-        blood.drops(|_, _, _, _| drops += 1);
-        assert!(drops <= 900, "{drops}");
+        blood.drops(|_| drops += 1);
+        assert!(drops <= 200, "{drops}");
         assert_eq!(editor.current_buffer().len(), left - 1);
     }
 }
@@ -715,4 +718,139 @@ async fn an_idle_window_hears_of_blood_once() {
         };
         assert_eq!(expected, step);
     }
+}
+
+const WHITE_PAGE: Style = Style {
+    fg: Some(rgb(40, 38, 40)),
+    bg: Some(rgb(251, 248, 247)),
+    bold: false,
+    italic: false,
+    underline: false,
+};
+
+/// The composed frame with a color for each quarter of a cell.
+fn picture(frame: &RenderBuffer, style: &Style) -> Vec<[u8; 3]> {
+    let mut picture = vec![[0; 3]; frame.cells.len() * 4];
+    for (index, cell) in frame.cells.iter().enumerate() {
+        let (ink, paper) = resolve_cell_colors(&cell.style, style);
+        let filled = BLOCKS.iter().position(|block| *block == cell.c);
+        for quarter in 0..4 {
+            let x = index % frame.width * 2 + quarter % 2;
+            let y = index / frame.width * 2 + quarter / 2;
+            let color = match filled {
+                Some(filled) if filled & (1 << quarter) != 0 => ink,
+                _ => paper,
+            };
+            picture[y * frame.width * 2 + x] = channels(color).map(|channel| channel as u8);
+        }
+    }
+    picture
+}
+
+/// Counts the flashes of a whole motion. `cuts` are the pictures at which `rows` lines
+/// of text are deleted.
+fn flashes(mut motion: Motion, live: &RenderBuffer, style: &Style, cuts: &[usize], rows: usize) {
+    let start = Instant::now();
+    let mut meter = flashes::Flashes::new(live.width * 2, live.height * 2);
+    meter.frame(&picture(&motion.before, &motion.before_style));
+    for frame in 0.. {
+        let now = start + Duration::from_secs_f32(frame as f32 / flashes::RATE as f32);
+        if cuts.contains(&frame) {
+            let cells = (0..rows).flat_map(|row| (4..44).map(move |column| (column, 6 + row)));
+            let letters = cells.map(|(column, row)| (column, row, "x".to_string()));
+            motion.blood.add(Moment::Cut(letters.collect()), now);
+        }
+        if motion.blood.is_over(now) && frame > 0 {
+            break;
+        }
+        motion.advance(live, now);
+        motion.compose(live, style, &[]);
+        meter.frame(&picture(&motion.frame, style));
+    }
+    meter.frame(&picture(live, style));
+    let worst = meter.worst;
+    assert!(worst.flashes >= 1.0, "nothing happened");
+    // A quarter is what WCAG 2.2 allows.
+    assert!(worst.share < 0.15, "{worst:?}");
+}
+
+/// Text in `style` on a screen of this size.
+fn screen((width, height): (usize, usize), style: &Style) -> RenderBuffer {
+    let mut buffer = RenderBuffer::new(width, height, style);
+    for row in (0..height - 2).filter(|row| row % 5 != 4) {
+        buffer.set_text(4 + row % 3 * 4, row, LINE, style);
+    }
+    buffer
+}
+
+#[test]
+fn a_spill_and_the_way_back_do_not_flicker() {
+    std::thread::scope(|scope| {
+        for size in [(60, 20), (110, 36)] {
+            for paper in [&PAGE, &WHITE_PAGE] {
+                let (old, blood) = (screen(size, paper), screen(size, &BLOOD_PAGE));
+                let wound = (size.0 / 4, size.1 / 3);
+                let mut solid = Vec::new();
+                glyphs(&old, &mut solid);
+                let now = Instant::now();
+                let drain = Blood::drain(size.0, size.1, &solid, wound, now);
+                let drain = Motion::new(drain, blood.clone(), BLOOD_PAGE);
+                let spill = Blood::spill(size.0, size.1, wound, now);
+                let spill = Motion::new(spill, old.clone(), paper.clone());
+                scope.spawn(move || flashes(drain, &old, paper, &[], 0));
+                scope.spawn(move || flashes(spill, &blood, &BLOOD_PAGE, &[], 0));
+            }
+        }
+    });
+}
+
+#[test]
+fn deleting_again_and_again_does_not_flicker() {
+    let held: Vec<_> = (0..80).step_by(4).collect();
+    let paragraphs = [0, 20, 40, 60, 80, 100];
+    std::thread::scope(|scope| {
+        for size in [(60, 20), (110, 36)] {
+            for (cuts, rows) in [(&held[..], 1), (&paragraphs[..], 8)] {
+                let live = screen(size, &BLOOD_PAGE);
+                let blood = Blood::moments(size.0, size.1, size.1 - 2, Instant::now());
+                let mut motion = Motion::new(blood, live.clone(), BLOOD_PAGE);
+                motion.area = Some(ScreenRect {
+                    x: 0,
+                    y: 0,
+                    width: size.0,
+                    height: size.1 - 2,
+                });
+                scope.spawn(move || flashes(motion, &live, &BLOOD_PAGE, cuts, rows));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_wet_place_stays_wet_and_then_dries_slowly() {
+    let mut field = Field::new(4, 4);
+    let drop = Drop {
+        x: 2.0,
+        y: 4.0,
+        path: (0.0, 0.0),
+        radius: 2.0,
+        strength: 9.0,
+    };
+    field.splat(drop);
+    field.settle(0.1);
+    assert_eq!(field.at(4, 4), Drying::FULL);
+    for _ in 0..4 {
+        field.settle(0.1);
+    }
+    assert_eq!(field.at(4, 4), Drying::FULL);
+    let mut last = Drying::FULL;
+    for _ in 0..3 {
+        field.settle(0.1);
+        field.settle(0.1);
+        assert!(field.at(4, 4) < last && field.at(4, 4) > 0.0);
+        last = field.at(4, 4);
+    }
+    field.settle(1.0);
+    assert_eq!(field.at(4, 4), 0.0);
+    assert_eq!(field.wet(), (0..0, 0..0));
 }
