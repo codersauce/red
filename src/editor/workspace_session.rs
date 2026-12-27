@@ -392,4 +392,66 @@ mod tests {
         assert_eq!(saved.buffers[0].contents, "primary scratch\n");
         assert_eq!(saved.buffers[1].contents, "secondary scratch\n");
     }
+
+    #[tokio::test]
+    async fn a_resumed_editor_replaces_only_the_scratchpads_that_it_had_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let file = workspace.join("a.txt");
+        std::fs::write(&file, "file\n").unwrap();
+        let file = Some(file.to_string_lossy().into_owned());
+        let session = || WorkspaceSession::new(temp.path(), workspace.clone());
+        let saved_scratchpads = || {
+            let saved = session().claim_and_load().unwrap().unwrap();
+            let scratchpads = saved.buffers.into_iter().filter(|it| it.path.is_none());
+            scratchpads.map(|it| it.contents).collect::<Vec<_>>()
+        };
+        async fn resume_and_quit(mut session: WorkspaceSession, lost: &SessionSnapshot) {
+            session.claim_for_resume(lost).unwrap();
+            let mut resumed = editor(Editor::buffers_from_session_snapshot(lost));
+            resumed.set_workspace_session(session, None);
+            assert!(quit(&mut resumed, true).await);
+        }
+
+        let mut first_session = session();
+        first_session.claim_and_load().unwrap();
+        let mut first = editor(vec![Buffer::new(None, "kept\n".into())]);
+        first.set_workspace_session(first_session, None);
+        assert!(quit(&mut first, false).await);
+        drop(first);
+
+        // Started with a file, so it never showed the scratchpad.
+        let mut lost = editor(vec![
+            Buffer::new(file, "file\n".into()),
+            Buffer::new(None, "new\n".into()),
+        ]);
+        lost.current_buffer_mut().insert(0, 0, 'X');
+        lost.set_workspace_session(session(), None);
+        let snapshot = lost.test_session_snapshot();
+        drop(lost);
+        // The text also stays if the resumed editor is lost in turn, and it comes only once.
+        let mut again = session();
+        again.claim_for_resume(&snapshot).unwrap();
+        let mut resumed = editor(Editor::buffers_from_session_snapshot(&snapshot));
+        resumed.set_workspace_session(again, None);
+        let snapshot = resumed.test_session_snapshot();
+        drop(resumed);
+        for _ in 0..2 {
+            resume_and_quit(session(), &snapshot).await;
+            assert_eq!(saved_scratchpads(), ["new\n", "kept\n"]);
+        }
+
+        // This one opened both and changed them, so only its own texts count.
+        let mut opened = session();
+        let saved = opened.claim_and_load().unwrap().unwrap();
+        let mut lost = editor(Editor::buffers_from_session_snapshot(&saved));
+        lost.set_workspace_session(opened, Some(&saved));
+        for index in 0..lost.buffer_manager.len() {
+            lost.buffer_manager[index].insert(0, 0, '!');
+        }
+        let snapshot = lost.test_session_snapshot();
+        drop(lost);
+        resume_and_quit(session(), &snapshot).await;
+        assert_eq!(saved_scratchpads(), ["!new\n", "!kept\n"]);
+    }
 }

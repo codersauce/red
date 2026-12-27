@@ -83,6 +83,10 @@ pub struct SessionSnapshot {
     pub generation: u64,
     /// Working directory in effect when the snapshot was captured.
     pub cwd: String,
+    /// Generation of the folder's saved session that this editor had opened, or 0 if the
+    /// folder had none. `None` if quitting must not simply replace the saved session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_generation: Option<u64>,
     /// Wall-clock capture time, in Unix epoch milliseconds.
     pub saved_at_ms: u64,
     /// Buffers in editor index order.
@@ -159,6 +163,7 @@ impl SessionSnapshot {
         Self {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,
+            workspace_generation: None,
             cwd,
             saved_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2196,6 +2201,7 @@ mod tests {
         SessionSnapshot {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,
+            workspace_generation: None,
             cwd: "/workspace".to_string(),
             saved_at_ms: 1,
             buffers: vec![SessionBufferSnapshot {
