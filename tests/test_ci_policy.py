@@ -75,6 +75,7 @@ def event(
     actor: str = "listed",
     users: str | None = '["listed","also-listed"]',
     inputs: dict[str, bool] | None = None,
+    head_ref: str = "feat/test",
 ) -> dict[str, object]:
     payload: dict[str, object] = {}
     if name == "pull_request":
@@ -86,6 +87,7 @@ def event(
     return {
         "github": {
             "event_name": name,
+            "head_ref": head_ref if name == "pull_request" else "",
             "repository": REPOSITORY,
             "actor": actor,
             "event": payload,
@@ -276,13 +278,15 @@ class RunnerPolicyTest(unittest.TestCase):
                 ("listed author paid opt-in", event(labels=("ci-fast",)), [RUNNERS["ubuntu-latest"], RUNNERS["macos-latest"]]),
                 ("fork with label", event(repository="listed/red", labels=("ci-fast",)), ["ubuntu-latest", "macos-latest"]),
                 ("no list with label", event(users=None, labels=("ci-fast",)), ["ubuntu-latest", "macos-latest"]),
+                ("release default free", event(head_ref="release/v1.0.0"), list(RUNNERS)),
+                ("release paid opt-in", event(head_ref="release/v1.0.0", labels=("ci-fast",)), list(RUNNERS.values())),
                 ("manual default run", event("workflow_dispatch"), list(RUNNERS)),
                 ("manual paid run", event("workflow_dispatch", inputs={"use_warpbuild": True}), list(RUNNERS.values())),
                 ("schedule", event("schedule"), ["ubuntu-latest", "macos-latest"]),
             ]:
                 with self.subTest(name):
                     settings = {}
-                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY", "FAST_REQUESTED"):
+                    for key in ("WARP_USERS", "PERSON", "HEAD_REPOSITORY", "FAST_REQUESTED", "FORCE_STANDARD"):
                         value = re.search(rf" {key}: \$\{{\{{(.*?)\}}\}}", workflow)[1]
                         evaluated = evaluate(value, context)
                         settings[key] = str(evaluated).lower() if isinstance(evaluated, bool) else evaluated or ""
@@ -298,7 +302,12 @@ class RunnerPolicyTest(unittest.TestCase):
                             str(output),
                         ],
                         cwd=REPOSITORY_ROOT,
-                        env={**os.environ, **settings, "GITHUB_REPOSITORY": REPOSITORY},
+                        env={
+                            **os.environ,
+                            **settings,
+                            "GITHUB_REPOSITORY": REPOSITORY,
+                            "GITHUB_HEAD_REF": context["github"]["head_ref"],
+                        },
                         check=True,
                     )
                     matrix = json.loads(output.read_text().split("matrix=", 1)[1])
