@@ -12,8 +12,10 @@ use super::{drawing::Pointer, keys::Away, places::Places, refused, CLOSE, CLOSE_
 use crate::{
     command_palette::Effect,
     editor::{
-        render_buffer::RenderBuffer, shared_terminals::replace_mentions,
-        terminal_windows::default_shell, Action, Editor, Mode, PluginRequest,
+        render_buffer::RenderBuffer,
+        shared_terminals::{replace_mentions, without_mentions},
+        terminal_windows::default_shell,
+        Action, Editor, Mode, PluginRequest,
     },
     guide::{
         reach::{Command, FOCUS, GO_TO, NEW_TERMINAL},
@@ -654,17 +656,16 @@ impl Editor {
         }
         // A mention lets the agent read that terminal. Only what the user hands over now
         // may do that, not what they or the model said before.
-        let quoted = |text: &str| replace_mentions(text, str::to_string);
         for (asked, answered) in earlier {
-            prompt.push_str(&format!("Me: {}\n", quoted(asked)));
+            prompt.push_str(&format!("Me: {}\n", without_mentions(asked)));
             if !answered.is_empty() {
-                prompt.push_str(&format!("{NAME}: {}\n", quoted(answered)));
+                prompt.push_str(&format!("{NAME}: {}\n", without_mentions(answered)));
             }
         }
         let (asked, answered) = &current;
         prompt.push_str(&format!("Me: {}\n", self.with_terminal_names(asked)));
         if !answered.is_empty() {
-            prompt.push_str(&format!("{NAME}: {}\n", quoted(answered)));
+            prompt.push_str(&format!("{NAME}: {}\n", without_mentions(answered)));
         }
         prompt.push_str("\nPlease take it from here. ");
         prompt
