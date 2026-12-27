@@ -372,6 +372,7 @@ fn a_rule_about_files_leads_to_a_question_for_lines_with_a_file() {
         "cp a/b c",
         "tool --config=a.toml",
         "nice cat notes",
+        "cat n[o]tes",
         "X=a; cat $X",
     ];
     verdicts(&rules, &lines, |verdict| *verdict == Verdict::Unknown);
@@ -388,6 +389,15 @@ fn a_rule_about_files_leads_to_a_question_for_lines_with_a_file() {
     let all = super::tests::rules(&["Read(**)"], &[]);
     assert_eq!(all.check("cat a", None), Verdict::Unknown);
     assert_eq!(all.check("ls -l", None), Verdict::Clear);
+    for rule in [
+        "Read(~/**)",
+        "Read(./*)",
+        "Read(~/*key*)",
+        "Read(~/a/*key*)",
+    ] {
+        let verdict = super::tests::rules(&[rule], &[]).check("cat mykey", None);
+        assert_eq!(verdict, Verdict::Unknown, "{rule}");
+    }
 }
 
 #[test]
@@ -436,6 +446,11 @@ fn a_line_that_runs_in_a_protected_folder_is_a_doubt() {
         ("Read(~/secrets)", "/home/me/secrets"),
         ("Read(//srv/a/*/keys/k*)", "/srv/a/b/keys"),
         ("Edit(config/*)", "/work/config"),
+        ("Read(~/sec*/**)", "/home/me/secrets"),
+        ("Read(~/a/sec*/**)", "/home/me/a/Secrets/deep"),
+        ("Read(~/a/s?crets/*)", "/home/me/a/secrets"),
+        ("Read(~/a/[rs]ecrets)", "/home/me/a/secrets"),
+        ("Read(~/My\\ Keys/**)", "/home/me/My Keys"),
         ("Read(~/secrets/**)", ""),
     ] {
         assert_eq!(folders(rule, folder), Verdict::Unknown, "{rule} {folder}");
@@ -443,6 +458,7 @@ fn a_line_that_runs_in_a_protected_folder_is_a_doubt() {
     for (rule, folder) in [
         ("Read(~/secrets/**)", "/home/me"),
         ("Read(//srv/a/keys/**)", "/srv/a/b"),
+        ("Read(~/a/sec*/**)", "/home/me/a/other"),
         ("Read(.env)", "/work"),
         ("Read(.env)", ""),
         ("Bash(rm *)", ""),

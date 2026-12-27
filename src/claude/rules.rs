@@ -70,23 +70,43 @@ impl Rule {
     /// Whether `git p*` could become a command that the rule matches. The shell replaces it
     /// with the names of files, which can be any text.
     fn may_match(&self, command: &str) -> bool {
-        let mut expanded = String::with_capacity(command.len());
-        let mut rest = command;
-        while let Some(at) = rest.find(GLOB) {
-            expanded.push_str(&rest[..at]);
-            expanded.push('*');
-            // Up to the last `]`: more than the set, never less.
-            let set = rest[at..].starts_with('[');
-            let end = rest[at..].rfind(']').filter(|_| set).unwrap_or(0);
-            rest = &rest[at + end + 1..];
-        }
-        expanded.push_str(rest);
+        let expanded = widen(command);
         let bare = self.pattern.strip_suffix(" *").unwrap_or(&self.pattern);
         overlap(&self.pattern, &expanded) || overlap(bare, &expanded)
     }
 }
 
 const GLOB: [char; 3] = ['*', '?', '['];
+
+/// Puts `*` in place of every wildcard.
+fn widen(pattern: &str) -> String {
+    let mut wide = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(at) = rest.find(GLOB) {
+        wide.push_str(&rest[..at]);
+        wide.push('*');
+        // Up to the last `]`: more than the set, never less.
+        let set = rest[at..].starts_with('[');
+        let end = rest[at..].rfind(']').filter(|_| set).unwrap_or(0);
+        rest = &rest[at + end + 1..];
+    }
+    wide.push_str(rest);
+    wide
+}
+
+/// The names in the path of a file rule, without those that say nothing, such as `**`.
+fn names(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|name| !matches!(name.trim_matches('*'), "" | "~" | "." | ".."))
+        .collect()
+}
+
+/// Whether a name of a file rule could mean this file or folder. Case doesn't count on
+/// every disk.
+fn fits(name: &str, file: &str) -> bool {
+    let name = widen(&name.to_lowercase().replace('\\', "*"));
+    overlap(&name, &file.to_lowercase())
+}
 
 /// Whether a text exists that both patterns match. `*` stands for any text.
 fn overlap(left: &str, right: &str) -> bool {
@@ -237,16 +257,12 @@ impl Rules {
     /// arguments of which commands are files. Red only knows what looks like one.
     fn may_name_file(&self, line: &Line) -> bool {
         self.files.iter().any(|path| {
-            let mut names = path
-                .split('/')
-                .filter(|name| !name.is_empty() && !name.contains('*'))
-                .peekable();
-            let any_name = names.peek().is_none();
-            let names: Vec<_> = names.collect();
+            let names = names(path);
+            let any_name = names.iter().all(|name| name.contains(GLOB));
             line.arguments.iter().any(|word| {
-                word.contains(['/', '.', '~', '*', '?'])
+                word.contains(['/', '.', '~', '*', '?', '['])
                     || any_name && !word.starts_with('-')
-                    || names.iter().any(|name| name.eq_ignore_ascii_case(word))
+                    || names.iter().any(|name| fits(name, word))
             })
         }) || self.protects_files() && line.changes_folder
     }
@@ -273,12 +289,11 @@ impl Rules {
     /// anything in the line that looks like a file.
     fn protects(&self, folder: Option<&Path>) -> bool {
         self.files.iter().any(|path| {
-            let is_name = |name: &&str| !matches!(*name, "" | "~" | "." | "..");
-            let mut names: Vec<_> = path.split('/').filter(is_name).collect();
+            let mut names = names(path);
+            let last = path.rsplit('/').next().unwrap_or_default();
             // `~/secrets/**` and `~/secrets` both cover what is in there.
-            if names.last().is_some_and(|last| last.contains(GLOB)) {
-                names.pop();
-                names.retain(|name| !name.contains('*'));
+            if last.contains(GLOB) {
+                names.retain(|name| *name != last);
                 if names.is_empty() {
                     return false;
                 }
@@ -287,10 +302,9 @@ impl Rules {
                 return false;
             }
             let is_inside = |folder: &Path| {
-                names.iter().filter(|name| !name.contains('*')).all(|name| {
-                    folder
-                        .components()
-                        .any(|part| part.as_os_str().eq_ignore_ascii_case(name))
+                names.iter().all(|name| {
+                    let mut parts = folder.components();
+                    parts.any(|part| fits(name, &part.as_os_str().to_string_lossy()))
                 })
             };
             folder.is_none_or(|folder| {
