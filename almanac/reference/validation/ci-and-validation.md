@@ -97,10 +97,10 @@ documentation-only pull requests, and skips it after post-merge pushes
 The main CI workflow runs on pushes and pull requests targeting `main` or
 `develop`, and it can also be started manually with `workflow_dispatch` [@ci].
 Its `plan` job calls `scripts/ci_matrix.py` to choose a validation mode:
-ordinary pull requests use the full Ubuntu, macOS, and Windows test matrix;
-documentation-only pull requests use `docs` mode and skip the paid test job;
-pushes use one Ubuntu smoke runner; and manual runs choose either the full
-matrix or the smoke suite [@ci] [@ci-matrix]. Its global environment enables
+small same-repository PRs by Felipe use `lean` (Ubuntu only), other code PRs
+and nightly CI use `standard` (Ubuntu and macOS); documentation-only PRs
+skip the test job. `release/v*` PRs and explicit full manual runs include
+Windows. Pushes use one Ubuntu smoke runner; manual runs choose full or smoke [@ci] [@ci-matrix]. Its global environment enables
 colored Cargo output, `RUST_BACKTRACE=1`, and line-table-only development and
 test debug information. Validation jobs share toolchain-aware Rust caches by
 operating system; release builds use separate target-specific caches [@ci].
@@ -108,20 +108,19 @@ operating system; release builds use separate target-specific caches [@ci].
 | Job | Main checks |
 | --- | --- |
 | `workflow-lint` | Validates GitHub Actions workflows, checks the README release version, validates the main-branch ruleset recipe that requires `CI Gate`, validates the reviewed release campaign, and runs release-campaign, Discord announcement, social-release, and test-tooling unit tests [@ci] [@main-ruleset]. |
-| `test` | Runs `cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose` with stable Rust on Ubuntu, macOS, and Windows; then checks the bundled content search fixtures and runs the vendored Crossterm keyboard decoder tests and, outside Windows, builds `red` and exercises the terminal keyboard protocol in a Unix PTY [@ci] [@keyboard-protocol]. |
+| `test` | Runs `cargo test --locked --workspace --exclude 'husk*' --all-targets --all-features --verbose` with stable Rust on the platforms selected by the plan; then checks the bundled content search fixtures and runs the vendored Crossterm keyboard decoder tests and, outside Windows, builds `red` and exercises the terminal keyboard protocol in a Unix PTY [@ci] [@keyboard-protocol]. |
 | `clippy` | Denies every all-target, all-feature clippy warning on Ubuntu for code pull requests and manual runs; post-merge pushes and documentation-only pull requests skip it [@ci]. |
 | `fmt` | Runs `cargo fmt --all -- --check` [@ci]. |
-| `self-check` | Runs `cargo run --locked -- --self-check` to initialize and validate bundled runtime state [@ci]. |
+| `self-check` | Runs `cargo run --locked -- --self-check` to initialize and validate bundled runtime state; skips lean mode [@ci]. |
 | `changelog` | Validates `cliff.toml`, and on `release/v*` PRs regenerates and diffs release changelog content against `CHANGELOG.md` [@ci]. |
-| `build` | Builds target-specific release binaries on non-pull-request events [@ci]. |
-| `docs` | Builds workspace API documentation, discovers packages with runnable Rust examples before doctesting them without default features, and validates Markdown links [@ci]. |
+| `build` | Builds Linux and Mac release binaries on schedule/dispatch, plus Windows on release PRs and full manual dispatch [@ci]. |
+| `docs` | Builds workspace API documentation, discovers packages with runnable Rust examples before doctesting them without default features, and validates Markdown links; skips lean mode [@ci]. |
 
-`scripts/ci_matrix.py` also gives each paid test job its runner. Pull requests from
-this repository use WarpBuild if their author is in the repository variable
-`WARP_USERS`, and manual runs do if the person who starts them is. While the list is
-not empty, pushes use WarpBuild for Linux and macOS, and scheduled runs only for
-macOS. Everything else, including forks and bots, runs on GitHub's runners
-[@ci-matrix]. The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
+`scripts/ci_matrix.py` also gives each selected test job its runner. GitHub
+standard runners are the default, including routine pulls, pushes and scheduled
+runs. Paid WarpBuild requires a same-repository PR by an author in the repository
+variable `WARP_USERS` with `ci-fast`, or an allowlisted manual run with
+`use_warpbuild`. Forks and other users stay on GitHub [@ci-matrix]. The current paid runner labels are `warp-ubuntu-latest-x64-8x`,
 `warp-macos-latest-arm64-6x`, and `warp-windows-latest-x64-32x`; the labels on GitHub
 are `ubuntu-latest`, `macos-latest`, and `windows-latest` [@ci-matrix]. Jobs of Felix
 conformance, Plugin Check, Installers, Performance, and Nix package follow the same
@@ -143,9 +142,8 @@ macOS job as reasons to revert to 12x [@ci-cost-controls].
 
 If a pull request has no `CI` workflow run or `CI` check suite for its head
 commit, the matrix selector did not run. Documentation-only classification is
-not silent: `Plan validation`, `Workflow lint`, `Rustfmt`, `Bundled Runtime
-Self-Check`, `Changelog`, `Documentation`, and `CI Gate` still appear while
-`test` and `clippy` are expected to skip [@ci] [@ci-gate]. A separate
+not silent: `Plan validation`, `Workflow lint`, `Rustfmt`, `Bundled Runtime Self-Check`, `Changelog`, `Documentation`, and
+`CI Gate` still appear while `test` and `clippy` are expected to skip [@ci] [@ci-gate]. A separate
 path-filtered workflow such as `Husk Plugin Check` can appear independently, so
 its presence does not prove the main CI workflow was triggered [@plugin-check].
 In that state, inspect workflow enablement and GitHub trigger delivery first;

@@ -1,0 +1,30 @@
+name: Validation scope
+
+on:
+  workflow_call:
+    outputs:
+      mode:
+        value: ${{ jobs.plan.outputs.mode }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.scope.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select validation scope
+        id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          PERSON: ${{ github.event.pull_request.user.login || github.actor }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          FORCE_STANDARD: ${{ contains(github.event.pull_request.labels.*.name, 'ci-wide') }}
+        run: python3 scripts/ci_matrix.py --event "$GITHUB_EVENT_NAME" --base "$BASE_SHA" --head "$HEAD_SHA"
