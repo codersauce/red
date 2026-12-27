@@ -27,7 +27,7 @@ fn table() -> Rules {
 fn verdicts(rules: &Rules, lines: &[&str], expected: fn(&Verdict) -> bool) {
     let wrong: Vec<_> = lines
         .iter()
-        .map(|line| (line, rules.check(line)))
+        .map(|line| (line, rules.check(line, Some(Path::new("/work/project")))))
         .filter(|(_, verdict)| !expected(verdict))
         .collect();
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -309,25 +309,28 @@ fn a_line_built_to_take_long_is_a_doubt() {
         repeated("$(") + &repeated(")"),
         format!("a0=long;{doubling} $a499"),
     ] {
-        assert_eq!(table().check(&line), Verdict::Unknown, "{:.20}", line);
+        assert_eq!(table().check(&line, None), Verdict::Unknown, "{:.20}", line);
     }
     let elapsed = start.elapsed();
     assert!(elapsed.as_secs() < 20, "{elapsed:?}");
     // The denied command is still found where Red looks.
     let line = "(".repeat(500) + "no1 a" + &")".repeat(500);
-    assert!(matches!(table().check(&line), Verdict::Deny(_)));
+    assert!(matches!(table().check(&line, None), Verdict::Deny(_)));
 }
 
 #[test]
 fn an_ask_rule_is_named_and_comes_after_a_deny_rule() {
     let ask = Verdict::Ask("Bash(ask1 *)".into());
     for line in ["ask1 a", "echo a && ask1 b", "echo $(ask1 a)", "sudo ask1"] {
-        assert_eq!(table().check(line), ask, "{line}");
+        assert_eq!(table().check(line, None), ask, "{line}");
     }
-    assert_eq!(table().check("ask2"), Verdict::Ask("Bash(ask2)".into()));
+    assert_eq!(
+        table().check("ask2", None),
+        Verdict::Ask("Bash(ask2)".into())
+    );
     let both = rules(&["Bash(git push *)"], &["Bash(git *)"]);
     assert_eq!(
-        both.check("git status; git push"),
+        both.check("git status; git push", None),
         Verdict::Deny("Bash(git push *)".into())
     );
 }
@@ -335,7 +338,7 @@ fn an_ask_rule_is_named_and_comes_after_a_deny_rule() {
 #[test]
 fn a_rule_for_every_command_matches_every_command() {
     for rule in ["Bash", "Bash(*)", "*", "B*"] {
-        let verdict = rules(&[], &[rule]).check("cargo test");
+        let verdict = rules(&[], &[rule]).check("cargo test", None);
         assert_eq!(verdict, Verdict::Ask(rule.into()));
     }
     // Neither do these concern Red's commands, nor does Claude Code apply them to its own.
@@ -347,9 +350,12 @@ fn a_rule_for_every_command_matches_every_command() {
         "Read",
         "Edit",
     ];
-    assert_eq!(rules(&others, &others).check("cat .env"), Verdict::Clear);
+    assert_eq!(
+        rules(&others, &others).check("cat .env", None),
+        Verdict::Clear
+    );
     // Only Claude Code could say what this means.
-    assert_eq!(rules(&["Bash(ls"], &[]).check("ok"), Verdict::Unknown);
+    assert_eq!(rules(&["Bash(ls"], &[]).check("ok", None), Verdict::Unknown);
 }
 
 #[test]
@@ -380,15 +386,79 @@ fn a_rule_about_files_leads_to_a_question_for_lines_with_a_file() {
     verdicts(&rules, &lines, |verdict| *verdict == Verdict::Clear);
 
     let all = super::tests::rules(&["Read(**)"], &[]);
-    assert_eq!(all.check("cat a"), Verdict::Unknown);
-    assert_eq!(all.check("ls -l"), Verdict::Clear);
+    assert_eq!(all.check("cat a", None), Verdict::Unknown);
+    assert_eq!(all.check("ls -l", None), Verdict::Clear);
+}
+
+#[test]
+fn an_argument_that_could_expand_to_a_match_is_a_doubt() {
+    let rules = rules(
+        &["Bash(git push *)", "Bash(rm -rf *)"],
+        &["Bash(* --force)"],
+    );
+    let lines = [
+        "git p* origin",
+        "git pus? origin",
+        "git p[aou]sh",
+        "git p[]u]sh",
+        "* origin",
+        "rm *",
+        "nice git p*",
+        "make *",
+    ];
+    verdicts(&rules, &lines, |verdict| *verdict == Verdict::Unknown);
+    let lines = ["git add p*.rs", "ls ?.rs", "git log a[12].rs", "rm -r *.rs"];
+    verdicts(&rules, &lines, |verdict| *verdict == Verdict::Clear);
+
+    let patterns = ["", "a", "ab", "*", "a*", "*b", "a*b", "*a*", "a*b*c", "**"];
+    let texts = ["", "a", "b", "ab", "aab", "abc", "axbxc", "ba"];
+    let matches = |pattern: &str, text: &str| overlap(pattern, text);
+    for left in patterns {
+        for right in patterns {
+            let share = texts
+                .iter()
+                .any(|it| matches(left, it) && matches(right, it));
+            assert!(!share || overlap(left, right), "{left} {right}");
+        }
+    }
+    assert!(!overlap("a*", "b*") && !overlap("a*c", "*b") && !overlap("ab", "a"));
+}
+
+#[test]
+fn a_line_that_runs_in_a_protected_folder_is_a_doubt() {
+    let folders = |rule: &str, folder: &str| {
+        let folder = (!folder.is_empty()).then(|| Path::new(folder));
+        rules(&[rule], &[]).check("cat key", folder)
+    };
+    for (rule, folder) in [
+        ("Read(~/secrets/**)", "/home/me/secrets"),
+        ("Read(~/secrets/**)", "/home/me/Secrets/deep"),
+        ("Read(~/secrets)", "/home/me/secrets"),
+        ("Read(//srv/a/*/keys/k*)", "/srv/a/b/keys"),
+        ("Edit(config/*)", "/work/config"),
+        ("Read(~/secrets/**)", ""),
+    ] {
+        assert_eq!(folders(rule, folder), Verdict::Unknown, "{rule} {folder}");
+    }
+    for (rule, folder) in [
+        ("Read(~/secrets/**)", "/home/me"),
+        ("Read(//srv/a/keys/**)", "/srv/a/b"),
+        ("Read(.env)", "/work"),
+        ("Read(.env)", ""),
+        ("Bash(rm *)", ""),
+    ] {
+        assert_eq!(folders(rule, folder), Verdict::Clear, "{rule} {folder}");
+    }
+    let env = rules(&["Read(.env)"], &[]);
+    let lines = ["cd - && cat key", "popd; cat key", "cd; cat key"];
+    verdicts(&env, &lines, |verdict| *verdict == Verdict::Unknown);
 }
 
 #[test]
 fn a_hook_of_the_user_for_bash_is_a_doubt() {
     let check = |matcher: Value| {
         let hooks = json!({"PreToolUse": [{"matcher": matcher, "hooks": []}]});
-        Rules::from_settings(&json!({"effective": {"hooks": hooks}})).check("ok")
+        Rules::from_settings(&json!({"effective": {"hooks": hooks}})).check("ok", None)
     };
     for matcher in ["", "*", "Bash", "Edit|Bash", "Edit, Bash", "B.*", "^Edit"] {
         assert_eq!(check(json!(matcher)), Verdict::Unknown, "{matcher}");
@@ -401,7 +471,7 @@ fn a_hook_of_the_user_for_bash_is_a_doubt() {
 
 #[test]
 fn an_answer_in_an_unknown_form_is_a_doubt() {
-    assert_eq!(Rules::default().check("ok"), Verdict::Unknown);
+    assert_eq!(Rules::default().check("ok", None), Verdict::Unknown);
     for reply in [
         json!(null),
         json!({}),
@@ -411,7 +481,7 @@ fn an_answer_in_an_unknown_form_is_a_doubt() {
         json!({"effective": {"hooks": {"PreToolUse": {}}}}),
     ] {
         assert_eq!(
-            Rules::from_settings(&reply).check("ok"),
+            Rules::from_settings(&reply).check("ok", None),
             Verdict::Unknown,
             "{reply}"
         );
@@ -421,7 +491,7 @@ fn an_answer_in_an_unknown_form_is_a_doubt() {
         json!({"effective": {"permissions": {"allow": ["Bash"]}}}),
     ] {
         assert_eq!(
-            Rules::from_settings(&reply).check("rm $X"),
+            Rules::from_settings(&reply).check("rm $X", None),
             Verdict::Clear,
             "{reply}"
         );

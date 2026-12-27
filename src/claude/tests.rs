@@ -610,3 +610,45 @@ async fn claude_bash_rules_hold_in_every_terminal() {
         assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
     }
 }
+
+#[tokio::test]
+async fn a_rule_about_files_counts_in_the_folder_of_the_users_terminal() {
+    if !terminal::AVAILABLE {
+        return;
+    }
+    let mut rig = Rig::new();
+    let rules = json!({"permissions": {"deny": ["Read(~/secrets/**)"]}});
+    fs::write(rig.dir.path().join("rules.json"), rules.to_string()).unwrap();
+    let session = rig.open().await;
+    for (folder, asks) in [
+        (json!("~/secrets"), true),
+        (json!("/work"), false),
+        (json!(null), true),
+    ] {
+        let turn = rig.prompt(&session, "terminal @shell cat key");
+        let call = rig.tool().await;
+        assert!(matches!(
+            call.request.call,
+            EditorToolCall::ListTerminals {}
+        ));
+        let list = json!({"the_users": [{"terminal": "@shell", "folder": folder}]});
+        call.response.send(Ok(list)).unwrap();
+        let mut call = rig.tool().await;
+        if asks {
+            let EditorToolCall::ApproveNative { message, .. } = &call.request.call else {
+                panic!("{folder}: {:?}", call.request.call);
+            };
+            assert!(message.contains("could not check this"), "{message}");
+            call.response.send(Ok(json!({"approved": true}))).unwrap();
+            call = rig.tool().await;
+        }
+        assert!(
+            matches!(call.request.call, EditorToolCall::RunInTerminal { .. }),
+            "{folder}: {:?}",
+            call.request.call
+        );
+        let result = json!({"ok": true, "status": "exited", "exit_code": 0});
+        call.response.send(Ok(result)).unwrap();
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    }
+}

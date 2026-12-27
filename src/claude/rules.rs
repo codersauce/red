@@ -7,7 +7,7 @@
 
 use crate::agent_tools::presentation::label;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 use tree_sitter::{Node, Parser};
 
 /// What the rules say about a command line, mildest first.
@@ -66,6 +66,58 @@ impl Rule {
         }
         rest.ends_with(end)
     }
+
+    /// Whether `git p*` could become a command that the rule matches. The shell replaces it
+    /// with the names of files, which can be any text.
+    fn may_match(&self, command: &str) -> bool {
+        let mut expanded = String::with_capacity(command.len());
+        let mut rest = command;
+        while let Some(at) = rest.find(GLOB) {
+            expanded.push_str(&rest[..at]);
+            expanded.push('*');
+            // Up to the last `]`: more than the set, never less.
+            let set = rest[at..].starts_with('[');
+            let end = rest[at..].rfind(']').filter(|_| set).unwrap_or(0);
+            rest = &rest[at + end + 1..];
+        }
+        expanded.push_str(rest);
+        let bare = self.pattern.strip_suffix(" *").unwrap_or(&self.pattern);
+        overlap(&self.pattern, &expanded) || overlap(bare, &expanded)
+    }
+}
+
+const GLOB: [char; 3] = ['*', '?', '['];
+
+/// Whether a text exists that both patterns match. `*` stands for any text.
+fn overlap(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    // Which starts of `right` fit the start of `left` read so far.
+    let mut fits = vec![false; right.len() + 1];
+    fits[0] = true;
+    let widen = |fits: &mut [bool]| {
+        for at in 0..right.len() {
+            fits[at + 1] |= fits[at] && right[at] == b'*';
+        }
+    };
+    widen(&mut fits);
+    for &c in left {
+        if c == b'*' {
+            let first = fits.iter().position(|fits| *fits).unwrap_or(fits.len());
+            fits[first..].fill(true);
+            continue;
+        }
+        let mut next = vec![false; fits.len()];
+        for at in (0..right.len()).filter(|at| fits[*at]) {
+            if right[at] == b'*' {
+                next[at] = true;
+            } else if right[at] == c {
+                next[at + 1] = true;
+            }
+        }
+        widen(&mut next);
+        fits = next;
+    }
+    fits[right.len()]
 }
 
 impl Rules {
@@ -140,7 +192,13 @@ impl Rules {
         Some(())
     }
 
-    pub(super) fn check(&self, script: &str) -> Verdict {
+    /// Whether the answer depends on the folder that a line runs in.
+    pub(super) fn protects_files(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    /// Compares a line that runs in `folder`, if that is known.
+    pub(super) fn check(&self, script: &str, folder: Option<&Path>) -> Verdict {
         if !self.known {
             return Verdict::Unknown;
         }
@@ -150,7 +208,11 @@ impl Rules {
         }
         let mut line = Line::default();
         line.read(script, 0);
-        let doubt = self.unclear || line.is_unclear || self.may_name_file(&line);
+        let doubt = self.unclear
+            || line.is_unclear
+            || self.may_name_file(&line)
+            || self.may_expand_to_match(&line)
+            || self.protects(folder);
         let mut verdict = if doubt {
             Verdict::Unknown
         } else {
@@ -184,7 +246,55 @@ impl Rules {
             line.arguments.iter().any(|word| {
                 word.contains(['/', '.', '~', '*', '?'])
                     || any_name && !word.starts_with('-')
-                    || names.contains(&word.as_str())
+                    || names.iter().any(|name| name.eq_ignore_ascii_case(word))
+            })
+        }) || self.protects_files() && line.changes_folder
+    }
+
+    fn may_expand_to_match(&self, line: &Line) -> bool {
+        let globs: Vec<_> = line
+            .commands
+            .iter()
+            .filter(|it| it.contains(GLOB))
+            .collect();
+        // Comparing many or long ones takes time.
+        globs.len() > 100
+            || globs.iter().any(|command| {
+                command.len() > 1024
+                    || self
+                        .deny
+                        .iter()
+                        .chain(&self.ask)
+                        .any(|rule| rule.may_match(command))
+            })
+    }
+
+    /// Whether a rule covers the files in `folder`. A command there can use one without
+    /// anything in the line that looks like a file.
+    fn protects(&self, folder: Option<&Path>) -> bool {
+        self.files.iter().any(|path| {
+            let is_name = |name: &&str| !matches!(*name, "" | "~" | "." | "..");
+            let mut names: Vec<_> = path.split('/').filter(is_name).collect();
+            // `~/secrets/**` and `~/secrets` both cover what is in there.
+            if names.last().is_some_and(|last| last.contains(GLOB)) {
+                names.pop();
+                names.retain(|name| !name.contains('*'));
+                if names.is_empty() {
+                    return false;
+                }
+            } else if folder.is_none() && names.len() == 1 {
+                // `.env` is hardly a folder.
+                return false;
+            }
+            let is_inside = |folder: &Path| {
+                names.iter().filter(|name| !name.contains('*')).all(|name| {
+                    folder
+                        .components()
+                        .any(|part| part.as_os_str().eq_ignore_ascii_case(name))
+                })
+            };
+            folder.is_none_or(|folder| {
+                is_inside(folder) || folder.canonicalize().is_ok_and(|real| is_inside(&real))
             })
         })
     }
@@ -296,6 +406,8 @@ struct Line {
     /// Words that could be files.
     arguments: Vec<String>,
     is_unclear: bool,
+    /// It goes to a folder that it doesn't name, as `cd -` does.
+    changes_folder: bool,
     /// Variables that the line itself sets.
     variables: HashMap<String, String>,
 }
@@ -470,6 +582,8 @@ impl Line {
             }
             return;
         }
+        let has_name = words[1..].iter().any(|word| !word.starts_with(['-', '+']));
+        self.changes_folder |= matches!(name, "cd" | "pushd" | "popd") && !has_name;
         if matches!(name, "fc" | "r") {
             // These run earlier commands again.
             self.is_unclear = true;

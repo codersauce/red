@@ -14,6 +14,7 @@ use anyhow::Result;
 use serde_json::Value;
 use std::{
     collections::HashSet,
+    path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
 };
 use tokio::sync::Mutex;
@@ -39,6 +40,17 @@ impl Approved {
                 approved.insert(entry);
             }
         }
+    }
+}
+
+/// The folder of one of the user's terminals, from the list of all terminals.
+fn folder_of(list: &Value, name: &str) -> Option<PathBuf> {
+    let own = list["the_users"].as_array()?;
+    let own = own.iter().find(|own| own["terminal"] == name)?;
+    let folder = own["folder"].as_str()?;
+    match folder.strip_prefix('~') {
+        Some(rest) => Some(crate::utils::home_dir()?.join(rest.trim_start_matches('/'))),
+        None => Some(PathBuf::from(folder)),
     }
 }
 
@@ -70,7 +82,16 @@ pub(super) async fn call(
         return dispatch(call).await;
     };
     check_command(command)?;
-    let verdict = rules.check(command);
+    let own = terminal.as_deref().filter(|name| name.starts_with(OWN));
+    let folder = match own {
+        None => Some(context.cwd.join(directory.as_deref().unwrap_or("."))),
+        Some(name) if rules.protects_files() => {
+            let list = dispatch(EditorToolCall::ListTerminals {}).await?;
+            folder_of(&list, name)
+        }
+        Some(_) => None,
+    };
+    let verdict = rules.check(command, folder.as_deref());
     let mut reason = match &verdict {
         Verdict::Clear => String::new(),
         Verdict::Unknown => "Red could not check this against your Claude Code rules. ".to_string(),
@@ -86,7 +107,7 @@ pub(super) async fn call(
             lasting,
         })
     };
-    if let Some(name) = terminal.as_deref().filter(|name| name.starts_with(OWN)) {
+    if let Some(name) = own {
         // The user handed this shell over, which covers all but what can do harm and what
         // their rules are about.
         if looks_destructive(command) {

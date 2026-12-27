@@ -842,9 +842,10 @@ Claude Code settings. A changed rule counts from your next message.
 
 Claude Code offers no way to check a single command, so Red does it itself, and asks
 when it can't tell: with variables, `$(…)`, loops, `sudo`, `env`, `eval` or `sh -c` in
-the line, when you have a `PreToolUse` hook for `Bash`, which Red does not run, or when
+the line, with a wildcard that could expand to what a rule names, when you have a `PreToolUse` hook for `Bash`, which Red does not run, or when
 Claude Code doesn't report its rules. A `deny` rule for `Read` or `Edit`, such as
-`Read(.env)`, makes Red ask before every line that names a file.
+`Read(.env)`, makes Red ask before every line that names a file, and before every line
+in a folder that the rule covers.
 
 As in Claude Code, a rule can't see what a script, an alias or `make` runs. Red doesn't
 know about hooks that a Claude Code plugin brings.
