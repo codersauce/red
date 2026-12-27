@@ -302,6 +302,7 @@ fn a_line_that_red_cannot_compare_is_a_doubt() {
         "echo 'no1 a' | . /dev/stdin",
         "su -c 'no1 a'",
         "echo no1 | xargs -I{} ok {}",
+        "echo no1 | xargs --replace={} ok {}",
     ];
     verdicts(&table(), &lines, |verdict| *verdict == Verdict::Unknown);
 }
@@ -527,6 +528,44 @@ fn a_line_that_runs_in_a_protected_folder_is_a_doubt() {
     let env = rules(&["Read(.env)"], &[]);
     let lines = ["cd - && cat key", "popd; cat key", "cd; cat key"];
     verdicts(&env, &lines, |verdict| *verdict == Verdict::Unknown);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_into_a_protected_folder_is_a_doubt() {
+    let root = tempfile::tempdir().unwrap();
+    let work = root.path().join("work");
+    for folder in ["work/sub", "work/plain", "secrets"] {
+        std::fs::create_dir_all(root.path().join(folder)).unwrap();
+    }
+    std::fs::write(root.path().join("secrets/key"), "").unwrap();
+    for (to, link) in [
+        ("secrets", "work/link"),
+        ("secrets/key", "work/one"),
+        ("secrets", "work/sub/deep"),
+        ("work/plain", "work/other"),
+    ] {
+        std::os::unix::fs::symlink(root.path().join(to), root.path().join(link)).unwrap();
+    }
+    let rules = rules(&["Read(~/secrets/**)"], &[]);
+    let check = |line: &str| rules.check(line, Some(&work));
+    for line in [
+        "cd link && cat key",
+        "cat one",
+        "grep -r x link",
+        "cd sub && cat deep",
+        "cd sub && cd deep && cat key",
+    ] {
+        assert_eq!(check(line), Verdict::Unknown, "{line}");
+    }
+    for line in [
+        "cd plain && cat key",
+        "cat other",
+        "cd sub && ls",
+        "cat deep",
+    ] {
+        assert_eq!(check(line), Verdict::Clear, "{line}");
+    }
 }
 
 #[test]

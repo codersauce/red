@@ -236,7 +236,8 @@ impl Rules {
             || line.is_unclear
             || self.may_name_file(&line)
             || self.may_expand_to_match(&line)
-            || self.protects(folder);
+            || self.protects(folder)
+            || folder.is_some_and(|folder| self.may_follow_link(&line, folder));
         let mut verdict = if doubt {
             Verdict::Unknown
         } else {
@@ -269,6 +270,29 @@ impl Rules {
                     || names.iter().any(|name| fits(name, word))
             })
         }) || self.protects_files() && line.changes_folder
+    }
+
+    /// Whether a word leads into a protected folder without saying so, as a link does.
+    fn may_follow_link(&self, line: &Line, folder: &Path) -> bool {
+        if !self.protects_files() {
+            return false;
+        }
+        // The line can go to other folders first. Looking in many takes time.
+        let mut folders = vec![folder.to_path_buf()];
+        for target in &line.folders {
+            if folders.len() > 8 {
+                return true;
+            }
+            folders.push(folders[folders.len() - 1].join(target));
+        }
+        let mut words: Vec<_> = line.arguments.iter().collect();
+        words.sort_unstable();
+        words.dedup();
+        words.len() > 1000
+            || folders.iter().any(|folder| {
+                let mut paths = words.iter().map(|word| folder.join(word));
+                paths.any(|path| path.exists() && self.protects(Some(&path)))
+            })
     }
 
     fn may_expand_to_match(&self, line: &Line) -> bool {
@@ -449,6 +473,8 @@ struct Line {
     is_unclear: bool,
     /// It goes to a folder that it doesn't name, as `cd -` does.
     changes_folder: bool,
+    /// Folders that it goes to by name.
+    folders: Vec<String>,
     /// Variables that the line itself sets.
     variables: HashMap<String, String>,
 }
@@ -641,8 +667,13 @@ impl Line {
             }
             return;
         }
-        let has_name = words[1..].iter().any(|word| !word.starts_with(['-', '+']));
-        self.changes_folder |= matches!(name, "cd" | "pushd" | "popd") && !has_name;
+        if matches!(name, "cd" | "pushd" | "popd") {
+            let mut names = words[1..].iter();
+            match names.find(|word| !word.starts_with(['-', '+'])) {
+                Some(folder) => self.folders.push(folder.clone()),
+                None => self.changes_folder = true,
+            }
+        }
         self.is_unclear |= RUNNERS.contains(&name);
         if matches!(name, "eval" | "trap" | "alias") {
             self.is_unclear = true;
@@ -677,7 +708,8 @@ impl Line {
                     own_words += 1;
                 }
                 // It puts its input in place of a word.
-                self.is_unclear |= name == "xargs" && option.contains(['I', 'J', 'i']);
+                self.is_unclear |= name == "xargs"
+                    && (option.contains(['I', 'J', 'i']) || option.starts_with("-r"));
                 // `-n 1` and `-rn 1`, but not `-n1`.
                 let takes_value = option.find(|c| wrapper.options.contains(c));
                 is_value = takes_value.is_some_and(|at| at + 1 == option.len());
