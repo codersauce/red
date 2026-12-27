@@ -25,7 +25,13 @@ Rules are checked with `codex execpolicy check`. Red does not offer the tools wh
 
 ### Claude Code
 
-Claude Code has no equivalent of `command/exec`, so Red runs these commands itself, without a sandbox. Red asks first, with declining as the default, and remembers the answer only for the same command line and directory in the same conversation. Claude Code's own question about calling Red's terminal tools is answered automatically, because it would ask about the same command twice. Deny rules for these tools in Claude Code's settings still apply. Its `Bash` rules do not, which is why Red always asks.
+Claude Code has no equivalent of `command/exec`, so Red runs these commands itself, without a sandbox. Red asks first, with declining as the default, and remembers the answer only for the same command line and directory in the same conversation. Claude Code's own question about calling Red's terminal tools is answered automatically, because it would ask about the same command twice. Deny rules for these tools in Claude Code's settings still apply.
+
+Claude Code compares its `Bash` rules only with its own Bash tool, and no request judges a single command. So Red asks it for the merged rules at the start of each turn and compares the commands itself, on Bash's syntax tree. It aims never to allow more than Claude Code would:
+
+- One denied command refuses the whole line, and an `ask` rule asks every time. Both name the rule.
+- Whatever Red can't compare becomes a question: syntax that can hide what runs, a `PreToolUse` hook, or an answer in a form that Red doesn't know.
+- Allow rules are ignored, because the answer includes those of folders that the user doesn't trust.
 
 ### Control
 

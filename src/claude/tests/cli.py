@@ -64,7 +64,9 @@ for line in sys.stdin:
             reply(id_, dict(models=[dict(value="default", displayName="Default",
                 resolvedModel=model, supportedEffortLevels=["medium", "high"])]))
         elif k == "get_settings":
-            reply(id_, dict(applied=dict(model=model, effort=effort)))
+            rules = os.path.join(os.getcwd(), "rules.json")
+            effective = json.load(open(rules)) if os.path.exists(rules) else {}
+            reply(id_, dict(applied=dict(model=model, effort=effort), effective=effective))
         elif k == "set_model":
             model = req["model"]
             reply(id_, dict(model=model))
@@ -107,6 +109,8 @@ for line in sys.stdin:
         elif prompt.startswith("terminal "):
             name = "mcp__red__run_in_terminal"
             payload = dict(command=prompt.split(" ", 1)[1])
+            if payload["command"].startswith("@shell "):
+                payload = dict(command=payload["command"][7:], terminal="@shell")
             frame("assistant", user_message_uuid=turn, message=dict(content=[
                 dict(type="tool_use", id="term", name=name, input=payload)]))
             frame("control_request", request_id="may", request=dict(
@@ -158,5 +162,5 @@ for line in sys.stdin:
         if prompt == "rejected" and answer["request_id"] == "original":
             continue
         value = answer["response"]["mcp_response"]["result"]
-        assert value["isError"] == (prompt == "mismatch")
+        assert value["isError"] == (prompt == "mismatch" or "denied" in prompt), value
         result()

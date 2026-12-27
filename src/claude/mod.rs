@@ -5,6 +5,7 @@ mod content;
 mod history;
 pub(crate) mod launch;
 mod native;
+mod rules;
 mod session;
 mod terminal;
 #[cfg(all(test, unix))]

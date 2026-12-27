@@ -1,0 +1,738 @@
+//! Claude Code's permission rules for `Bash`, applied to commands in Red's terminals.
+//!
+//! Claude Code compares these rules only with its own Bash tool, and it has no request that
+//! judges a command, so Red compares them itself. It never allows more than Claude Code
+//! would: a doubt becomes a question. What a script, an alias or `make` runs is out of
+//! sight for both.
+
+use crate::agent_tools::presentation::label;
+use serde_json::Value;
+use std::{collections::HashMap, path::Path};
+use tree_sitter::{Node, Parser};
+
+/// What the rules say about a command line, mildest first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Verdict {
+    Clear,
+    /// Red could not tell.
+    Unknown,
+    /// The rule that asks.
+    Ask(String),
+    /// The rule that denies.
+    Deny(String),
+}
+
+/// The rules that Claude Code reports, from all of its settings files.
+#[derive(Debug, Default)]
+pub(super) struct Rules {
+    /// Claude Code has reported its rules in a form that Red knows.
+    known: bool,
+    /// Something applies to commands that Red can't compare, such as the user's own hook.
+    unclear: bool,
+    deny: Vec<Rule>,
+    ask: Vec<Rule>,
+    /// Paths that Claude Code may not read or edit. It applies them to some commands too.
+    files: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Rule {
+    /// As in the settings.
+    text: String,
+    pattern: String,
+}
+
+impl Rule {
+    /// `*` stands for any text. Only one at the end, after a space, also for none at all.
+    fn matches(&self, command: &str) -> bool {
+        let pattern = &self.pattern;
+        if let Some(start) = pattern.strip_suffix(" *") {
+            if !start.contains('*') && command == start {
+                return true;
+            }
+        }
+        let mut parts = pattern.split('*');
+        let Some(mut rest) = parts.next().and_then(|start| command.strip_prefix(start)) else {
+            return false;
+        };
+        let Some(end) = parts.next_back() else {
+            return rest.is_empty();
+        };
+        for part in parts {
+            let Some(at) = rest.find(part) else {
+                return false;
+            };
+            rest = &rest[at + part.len()..];
+        }
+        rest.ends_with(end)
+    }
+
+    /// Whether `git p*` could become a command that the rule matches. The shell replaces it
+    /// with the names of files, which can be any text.
+    fn may_match(&self, command: &str) -> bool {
+        let expanded = widen(command);
+        let bare = self.pattern.strip_suffix(" *").unwrap_or(&self.pattern);
+        overlap(&self.pattern, &expanded) || overlap(bare, &expanded)
+    }
+}
+
+const GLOB: [char; 3] = ['*', '?', '['];
+
+/// Puts `*` in place of every wildcard.
+fn widen(pattern: &str) -> String {
+    let mut wide = String::with_capacity(pattern.len());
+    let mut rest = pattern;
+    while let Some(at) = rest.find(GLOB) {
+        wide.push_str(&rest[..at]);
+        wide.push('*');
+        // Up to the last `]`: more than the set, never less.
+        let set = rest[at..].starts_with('[');
+        let end = rest[at..].rfind(']').filter(|_| set).unwrap_or(0);
+        rest = &rest[at + end + 1..];
+    }
+    wide.push_str(rest);
+    wide
+}
+
+/// The names in the path of a file rule, without those that say nothing, such as `**`.
+fn names(path: &str) -> Vec<&str> {
+    path.split('/')
+        .filter(|name| !matches!(name.trim_matches('*'), "" | "~" | "." | ".."))
+        .collect()
+}
+
+/// Whether a name of a file rule could mean this file or folder. Case doesn't count on
+/// every disk.
+fn fits(name: &str, file: &str) -> bool {
+    let name = widen(&name.to_lowercase().replace('\\', "*"));
+    overlap(&name, &file.to_lowercase())
+}
+
+/// Whether a text exists that both patterns match. `*` stands for any text.
+fn overlap(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    // Which starts of `right` fit the start of `left` read so far.
+    let mut fits = vec![false; right.len() + 1];
+    fits[0] = true;
+    let widen = |fits: &mut [bool]| {
+        for at in 0..right.len() {
+            fits[at + 1] |= fits[at] && right[at] == b'*';
+        }
+    };
+    widen(&mut fits);
+    for &c in left {
+        if c == b'*' {
+            let first = fits.iter().position(|fits| *fits).unwrap_or(fits.len());
+            fits[first..].fill(true);
+            continue;
+        }
+        let mut next = vec![false; fits.len()];
+        for at in (0..right.len()).filter(|at| fits[*at]) {
+            if right[at] == b'*' {
+                next[at] = true;
+            } else if right[at] == c {
+                next[at + 1] = true;
+            }
+        }
+        widen(&mut next);
+        fits = next;
+    }
+    fits[right.len()]
+}
+
+impl Rules {
+    /// Reads the answer to `get_settings`. Allow rules don't count: that answer also holds
+    /// those of a folder that the user doesn't trust.
+    pub(super) fn from_settings(reply: &Value) -> Self {
+        let mut rules = Self::default();
+        let settings = &reply["effective"];
+        rules.known = settings.is_object()
+            && rules.add(&settings["permissions"]).is_some()
+            && rules.add_hooks(&settings["hooks"]["PreToolUse"]).is_some();
+        rules
+    }
+
+    fn add(&mut self, permissions: &Value) -> Option<()> {
+        for (kind, denies) in [("deny", true), ("ask", false)] {
+            for rule in list(&permissions[kind])? {
+                self.add_rule(rule.as_str()?, denies);
+            }
+        }
+        Some(())
+    }
+
+    fn add_rule(&mut self, text: &str, denies: bool) {
+        let (tool, content) = match text.split_once('(') {
+            Some((tool, content)) => (tool, Some(content)),
+            None => (text, None),
+        };
+        let tool = Rule {
+            text: String::new(),
+            pattern: tool.trim().to_string(),
+        };
+        if tool.matches("Bash") {
+            let pattern = match content {
+                None => "*".to_string(),
+                Some(content) => {
+                    let Some(content) = content.strip_suffix(')') else {
+                        self.unclear = true;
+                        return;
+                    };
+                    match content.strip_suffix(":*") {
+                        Some(start) => format!("{start} *"),
+                        None => content.to_string(),
+                    }
+                }
+            };
+            let rules = if denies {
+                &mut self.deny
+            } else {
+                &mut self.ask
+            };
+            rules.push(Rule {
+                text: label(text, 128),
+                pattern,
+            });
+        } else if let (true, "Read" | "Edit", Some(path)) = (denies, tool.pattern.as_str(), content)
+        {
+            self.files.push(path.trim_end_matches(')').to_string());
+        }
+    }
+
+    /// Red doesn't run the user's hooks, so one that sees Bash commands is a doubt.
+    fn add_hooks(&mut self, hooks: &Value) -> Option<()> {
+        for hook in list(hooks)? {
+            let matcher = hook["matcher"].as_str().unwrap_or_default();
+            // Anything but a list of names is a regular expression.
+            let names = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '|' | ',' | ' ');
+            self.unclear |= matcher.is_empty()
+                || !matcher.chars().all(names)
+                || matcher.split(['|', ',']).any(|name| name.trim() == "Bash");
+        }
+        Some(())
+    }
+
+    /// Whether the answer depends on the folder that a line runs in.
+    pub(super) fn protects_files(&self) -> bool {
+        !self.files.is_empty()
+    }
+
+    /// Compares a line that runs in `folder`, if that is known.
+    pub(super) fn check(&self, script: &str, folder: Option<&Path>) -> Verdict {
+        if !self.known {
+            return Verdict::Unknown;
+        }
+        let has_rules = !(self.deny.is_empty() && self.ask.is_empty() && self.files.is_empty());
+        if !has_rules && !self.unclear {
+            return Verdict::Clear;
+        }
+        let mut line = Line::default();
+        line.read(script, 0);
+        if line.commands.is_empty() {
+            // `((x=1))` runs no command, but `Bash(*)` is about it too.
+            line.commands.push(script.trim().to_string());
+        }
+        let doubt = self.unclear
+            || line.is_unclear
+            || self.may_name_file(&line)
+            || self.may_expand_to_match(&line)
+            || self.protects(folder);
+        let mut verdict = if doubt {
+            Verdict::Unknown
+        } else {
+            Verdict::Clear
+        };
+        for command in &line.commands {
+            let found = |rules: &[Rule]| {
+                let rule = rules.iter().find(|rule| rule.matches(command))?;
+                Some(rule.text.clone())
+            };
+            if let Some(rule) = found(&self.deny) {
+                return Verdict::Deny(rule);
+            }
+            if let Some(rule) = found(&self.ask) {
+                verdict = verdict.max(Verdict::Ask(rule));
+            }
+        }
+        verdict
+    }
+
+    /// Whether the line may use a file that a rule is about. Claude Code knows which
+    /// arguments of which commands are files. Red only knows what looks like one.
+    fn may_name_file(&self, line: &Line) -> bool {
+        self.files.iter().any(|path| {
+            let names = names(path);
+            let any_name = names.iter().all(|name| name.contains(GLOB));
+            line.arguments.iter().any(|word| {
+                word.contains(['/', '.', '~', '*', '?', '['])
+                    || any_name && !word.starts_with('-')
+                    || names.iter().any(|name| fits(name, word))
+            })
+        }) || self.protects_files() && line.changes_folder
+    }
+
+    fn may_expand_to_match(&self, line: &Line) -> bool {
+        let globs: Vec<_> = line
+            .commands
+            .iter()
+            .filter(|it| it.contains(GLOB))
+            .collect();
+        // Comparing many or long ones takes time.
+        globs.len() > 100
+            || globs.iter().any(|command| {
+                command.len() > 1024
+                    || self
+                        .deny
+                        .iter()
+                        .chain(&self.ask)
+                        .any(|rule| rule.may_match(command))
+            })
+    }
+
+    /// Whether a rule covers the files in `folder`. A command there can use one without
+    /// anything in the line that looks like a file.
+    fn protects(&self, folder: Option<&Path>) -> bool {
+        self.files.iter().any(|path| {
+            let mut names = names(path);
+            let last = path.rsplit('/').next().unwrap_or_default();
+            // `~/secrets/**` and `~/secrets` both cover what is in there.
+            if last.contains(GLOB) {
+                names.retain(|name| *name != last);
+                if names.is_empty() {
+                    return false;
+                }
+            } else if folder.is_none() && names.len() == 1 {
+                // `.env` is hardly a folder.
+                return false;
+            }
+            let is_inside = |folder: &Path| {
+                names.iter().all(|name| {
+                    let mut parts = folder.components();
+                    parts.any(|part| fits(name, &part.as_os_str().to_string_lossy()))
+                })
+            };
+            folder.is_none_or(|folder| {
+                is_inside(folder) || folder.canonicalize().is_ok_and(|real| is_inside(&real))
+            })
+        })
+    }
+}
+
+/// A missing list is an empty one, and anything else is a form that Red doesn't know.
+fn list(value: &Value) -> Option<&[Value]> {
+    match value {
+        Value::Null => Some(&[]),
+        Value::Array(entries) => Some(entries),
+        _ => None,
+    }
+}
+
+/// A command that runs the one after it.
+struct Wrapper {
+    name: &'static str,
+    /// Words of its own before that command.
+    words: usize,
+    /// Its short options that take the next word.
+    options: &'static str,
+    /// It may run something else than it seems, or it is a word of fish.
+    is_unclear: bool,
+}
+
+const fn wrapper(name: &'static str, words: usize, options: &'static str) -> Wrapper {
+    Wrapper {
+        name,
+        words,
+        options,
+        is_unclear: false,
+    }
+}
+
+const fn unclear(name: &'static str, words: usize, options: &'static str) -> Wrapper {
+    Wrapper {
+        is_unclear: true,
+        ..wrapper(name, words, options)
+    }
+}
+
+const WRAPPERS: [Wrapper; 33] = [
+    wrapper("timeout", 1, "sk"),
+    wrapper("time", 0, "fo"),
+    wrapper("nice", 0, "n"),
+    wrapper("nohup", 0, ""),
+    wrapper("stdbuf", 0, "ioe"),
+    wrapper("command", 0, ""),
+    wrapper("builtin", 0, ""),
+    wrapper("noglob", 0, ""),
+    wrapper("nocorrect", 0, ""),
+    wrapper("xargs", 0, "adEILnPRsJS"),
+    unclear("env", 0, "uCP"),
+    unclear("sudo", 0, "CDghpRTUu"),
+    unclear("doas", 0, "Cu"),
+    unclear("exec", 0, "a"),
+    unclear("coproc", 0, ""),
+    unclear("watch", 0, "nq"),
+    unclear("setsid", 0, ""),
+    unclear("ionice", 0, "cnpPu"),
+    unclear("flock", 1, "wEc"),
+    unclear("parallel", 0, "jaSNnL"),
+    unclear("strace", 0, "abeEIoOpPsSuUX"),
+    unclear("ltrace", 0, "aADeFlnopsuwxX"),
+    unclear("taskset", 1, "p"),
+    unclear("chrt", 1, "pTPD"),
+    unclear("nsenter", 0, "tSG"),
+    unclear("unshare", 0, "SGRw"),
+    unclear("pkexec", 0, ""),
+    unclear("repeat", 1, ""),
+    unclear("and", 0, ""),
+    unclear("or", 0, ""),
+    unclear("not", 0, ""),
+    unclear("begin", 0, ""),
+    unclear("-", 0, ""),
+];
+/// These also run another command, or earlier ones again.
+const RUNNERS: [&str; 13] = [
+    "fc",
+    "r",
+    "su",
+    "script",
+    "dtruss",
+    "busybox",
+    "chroot",
+    "caffeinate",
+    "arch",
+    "entr",
+    "unbuffer",
+    "hash",
+    "at",
+];
+const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
+/// Words before a command in a line that isn't valid Bash.
+const KEYWORDS: [&str; 14] = [
+    "if", "then", "elif", "else", "while", "until", "do", "and", "or", "not", "begin", "time", "!",
+    "in",
+];
+/// Syntax that hides nothing about what runs. All else is a doubt.
+const PLAIN: [&str; 18] = [
+    "program",
+    "list",
+    "pipeline",
+    "command",
+    "command_name",
+    "word",
+    "number",
+    "raw_string",
+    "string",
+    "string_content",
+    "concatenation",
+    "comment",
+    "variable_assignment",
+    "variable_name",
+    "redirected_statement",
+    "file_redirect",
+    "file_descriptor",
+    "declaration_command",
+];
+/// Limits for a line that is built to take long. Beyond them it is a doubt.
+const MAX_DEPTH: usize = 8;
+const MAX_TREE_DEPTH: usize = 200;
+const MAX_COMMANDS: usize = 1000;
+const MAX_VALUE_BYTES: usize = 1024;
+
+/// The commands of a line, wherever they are in it.
+#[derive(Default)]
+struct Line {
+    /// Each command in every form that a rule can match: as written, without quotes, and
+    /// without the wrappers and the folder in front of its name.
+    commands: Vec<String>,
+    /// Words that could be files.
+    arguments: Vec<String>,
+    is_unclear: bool,
+    /// It goes to a folder that it doesn't name, as `cd -` does.
+    changes_folder: bool,
+    /// Variables that the line itself sets.
+    variables: HashMap<String, String>,
+}
+
+impl Line {
+    fn read(&mut self, script: &str, depth: usize) {
+        let mut parser = Parser::new();
+        let tree = parser
+            .set_language(&tree_sitter_bash::LANGUAGE.into())
+            .ok()
+            .filter(|()| depth < MAX_DEPTH)
+            .and_then(|()| parser.parse(script, None));
+        let Some(tree) = tree else {
+            self.is_unclear = true;
+            return;
+        };
+        // A backslash at the end of a line can split a word, which the parser doesn't see.
+        self.is_unclear |= script.match_indices("\\\n").any(|(at, end)| {
+            let is_word = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+            is_word(script[..at].chars().next_back())
+                && is_word(script[at + end.len()..].chars().next())
+        });
+        let root = tree.root_node();
+        let is_deep = is_deep(root);
+        if root.has_error() || is_deep {
+            // Perhaps another shell's syntax. Look at every piece that could be a command.
+            self.is_unclear = true;
+            for piece in script.split([';', '|', '&', '\n', '(', ')', '{', '}', '<', '>', '$', '`'])
+            {
+                let piece = piece.replace(['"', '\'', '\\'], "");
+                let words = piece
+                    .split_whitespace()
+                    .skip_while(|word| KEYWORDS.contains(word));
+                self.add(words.map(str::to_string).collect(), depth);
+            }
+        }
+        if !is_deep {
+            self.walk(root, script, depth);
+        }
+    }
+
+    fn walk(&mut self, node: Node, script: &str, depth: usize) {
+        self.is_unclear |= node.is_named() && !PLAIN.contains(&node.kind());
+        // `$"push"` is `push` to Bash. In `"x$"` the `$` is only itself.
+        // Looking up the parent takes time in a deep tree.
+        self.is_unclear |= node.kind() == "$"
+            && script[node.end_byte()..].starts_with('"')
+            && node.parent().is_none_or(|it| it.kind() != "string");
+        // `X=1` and `> file` are no commands, but a rule can be about them.
+        if matches!(node.kind(), "variable_assignment" | "variable_assignments")
+            || node.kind() == "redirected_statement" && node.child_by_field_name("body").is_none()
+        {
+            self.commands.push(script[node.byte_range()].to_string());
+        }
+        let mut cursor = node.walk();
+        match node.kind() {
+            "command" => {
+                self.commands.push(script[node.byte_range()].to_string());
+                if let Some(name) = node.child_by_field_name("name") {
+                    let as_written = &script[name.start_byte()..node.end_byte()];
+                    self.commands.push(as_written.to_string());
+                    let mut words = vec![self.word(name, script)];
+                    for argument in node.children_by_field_name("argument", &mut cursor) {
+                        words.push(self.word(argument, script));
+                    }
+                    // `git > log push`: only the first word after `>` is the file.
+                    if let Some(whole) = node
+                        .parent()
+                        .filter(|it| it.kind() == "redirected_statement")
+                    {
+                        for redirect in whole.children_by_field_name("redirect", &mut whole.walk())
+                        {
+                            let mut inside = redirect.walk();
+                            let files = redirect.children_by_field_name("destination", &mut inside);
+                            words.extend(files.skip(1).map(|word| self.word(word, script)));
+                        }
+                    }
+                    self.add(words, depth);
+                }
+            }
+            "declaration_command" | "unset_command" | "test_command" => {
+                let words = script[node.byte_range()].split_whitespace();
+                self.add(words.map(str::to_string).collect(), depth);
+            }
+            "variable_assignment" => {
+                if let (Some(name), Some(value)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                ) {
+                    let value = self.word(value, script);
+                    let name = script[name.byte_range()].to_string();
+                    if value.len() <= MAX_VALUE_BYTES {
+                        self.variables.insert(name, value);
+                    } else {
+                        self.variables.remove(&name);
+                    }
+                }
+            }
+            "file_redirect" => {
+                if let Some(file) = node.child_by_field_name("destination") {
+                    let file = self.word(file, script);
+                    if file != "/dev/null" && file.parse::<u32>().is_err() {
+                        // It is a file, whatever its name looks like.
+                        self.arguments.push(format!("./{file}"));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for child in node.children(&mut node.walk()) {
+            self.walk(child, script, depth);
+        }
+    }
+
+    /// A word as the command gets it, as far as that can be told.
+    fn word(&self, node: Node, script: &str) -> String {
+        let text = &script[node.byte_range()];
+        match node.kind() {
+            "raw_string" => return text.trim_matches('\'').to_string(),
+            "word" | "string_content" => {
+                let mut characters = text.chars();
+                let mut word = String::with_capacity(text.len());
+                while let Some(c) = characters.next() {
+                    match c {
+                        '\\' => word.extend(characters.next().filter(|c| *c != '\n')),
+                        _ => word.push(c),
+                    }
+                }
+                return word;
+            }
+            "simple_expansion" | "expansion" => {
+                let name = text.trim_start_matches(['$', '{']).trim_end_matches('}');
+                return self
+                    .variables
+                    .get(name)
+                    .map_or(text, String::as_str)
+                    .to_string();
+            }
+            _ if node.child_count() == 0 => return text.to_string(),
+            _ => {}
+        }
+        let mut word = String::new();
+        let mut end = node.start_byte();
+        for child in node.children(&mut node.walk()) {
+            // Spaces inside quotes can belong to no node.
+            word.push_str(&script[end..child.start_byte()]);
+            if child.kind() != "\"" {
+                word.push_str(&self.word(child, script));
+            }
+            end = child.end_byte();
+        }
+        word
+    }
+
+    /// Adds a command and those that it runs in turn.
+    fn add(&mut self, words: Vec<String>, depth: usize) {
+        let Some(name) = words.first() else {
+            return;
+        };
+        self.commands.push(words.join(" "));
+        let name = name.rsplit('/').next().unwrap_or(name);
+        if name.len() < words[0].len() {
+            self.commands
+                .push(format!("{name}{}", &words.join(" ")[words[0].len()..]));
+        }
+        // Another shell may expand these. Braces can also hide a whole word, and an
+        // interactive shell replaces `!git` with an earlier command.
+        self.is_unclear |= name.contains(['*', '?', '[', '{', '$', '`'])
+            || name.starts_with(['=', '~', '^'])
+            || words.iter().any(|word| {
+                let recalls = |c: char| c.is_alphanumeric() || "!-?#$".contains(c);
+                word.contains('{') && (word.contains(',') || word.contains(".."))
+                    || word
+                        .split('!')
+                        .skip(1)
+                        .any(|after| after.starts_with(recalls))
+                    || word.contains("!!")
+                    || word.starts_with("/dev/stdin")
+                    || word.starts_with("/dev/fd/")
+            });
+        self.arguments.extend(words[1..].iter().cloned());
+
+        if SHELLS.contains(&name) {
+            // Without a script, or after an option, it can also run text or its input.
+            if words.get(1).is_none_or(|word| word.starts_with(['-', '+'])) {
+                self.is_unclear = true;
+                for word in &words[1..] {
+                    self.read(word, depth + 1);
+                }
+            }
+            return;
+        }
+        let has_name = words[1..].iter().any(|word| !word.starts_with(['-', '+']));
+        self.changes_folder |= matches!(name, "cd" | "pushd" | "popd") && !has_name;
+        self.is_unclear |= RUNNERS.contains(&name);
+        if matches!(name, "eval" | "trap" | "alias") {
+            self.is_unclear = true;
+            self.read(&words[1..].join(" "), depth + 1);
+            return;
+        }
+        if name == "find" {
+            let runs = |word: &String| word.starts_with("-exec") || word.starts_with("-ok");
+            for (at, _) in words.iter().enumerate().filter(|(_, word)| runs(word)) {
+                self.is_unclear = true;
+                self.add_next(&words[at + 1..], depth);
+            }
+            return;
+        }
+        let Some(wrapper) = WRAPPERS.iter().find(|wrapper| wrapper.name == name) else {
+            return;
+        };
+        self.is_unclear |= wrapper.is_unclear;
+        let mut own_words = wrapper.words;
+        let mut is_value = false;
+        for (at, word) in words.iter().enumerate().skip(1) {
+            if std::mem::take(&mut is_value) {
+                continue;
+            }
+            if let Some(option) = word.strip_prefix('-') {
+                if name == "command" && matches!(option, "v" | "V") {
+                    return;
+                }
+                if option.len() > 1 && option.starts_with('-') && !option.contains('=') {
+                    // The next word may be its value or the command.
+                    self.is_unclear = true;
+                    own_words += 1;
+                }
+                // It puts its input in place of a word.
+                self.is_unclear |= name == "xargs" && option.contains(['I', 'J', 'i']);
+                // `-n 1` and `-rn 1`, but not `-n1`.
+                let takes_value = option.find(|c| wrapper.options.contains(c));
+                is_value = takes_value.is_some_and(|at| at + 1 == option.len());
+                continue;
+            }
+            let assigns = word.split_once('=').is_some_and(|(name, _)| {
+                name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            });
+            if assigns {
+                self.commands.push(words[at..].join(" "));
+                continue;
+            }
+            self.add_next(&words[at..], depth);
+            if name == "xargs" && words.last().is_none_or(|word| word != "*") {
+                // Its input adds words that Red doesn't know.
+                let mut words = words[at..].to_vec();
+                words.push("*".to_string());
+                self.add_next(&words, depth);
+            }
+            if own_words == 0 {
+                break;
+            }
+            own_words -= 1;
+        }
+    }
+
+    fn add_next(&mut self, words: &[String], depth: usize) {
+        if depth < MAX_DEPTH && self.commands.len() < MAX_COMMANDS {
+            self.add(words.to_vec(), depth + 1);
+        } else {
+            self.is_unclear = true;
+        }
+    }
+}
+
+fn is_deep(root: Node) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > MAX_TREE_DEPTH {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod tests;
