@@ -2260,6 +2260,8 @@ pub struct DetachedEditorCore {
     cursor: (usize, usize),
     cursor_state: crate::terminal_output::CursorState,
     stopped: bool,
+    /// `red --stop` ended it, not a quit in the editor.
+    stopped_from_outside: bool,
     pending_paste: String,
 }
 
@@ -2322,6 +2324,7 @@ impl DetachedEditorCore {
             cursor,
             cursor_state,
             stopped: false,
+            stopped_from_outside: false,
             pending_paste: String::new(),
         })
     }
@@ -2560,8 +2563,9 @@ impl DetachedEditorCore {
         self.finish_render().map(Some)
     }
 
-    /// Ends the editor as a quit command does. The next render tells the client.
+    /// Ends the editor for `red --stop`. The next render tells the client.
     pub fn stop(&mut self) {
+        self.stopped_from_outside = !self.stopped;
         self.stopped = true;
     }
 
@@ -2676,7 +2680,7 @@ impl DetachedEditorCore {
     pub async fn shutdown(&mut self) {
         self.editor.shutdown_services(&mut self.runtime).await;
         // Without a quit, nobody has agreed to lose what is unsaved.
-        if self.stopped {
+        if self.stopped && !self.stopped_from_outside {
             self.editor.end_recovery_session();
         }
     }

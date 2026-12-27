@@ -393,10 +393,12 @@ fn a_deleted_start_folder_is_only_an_error() {
     assert!(terminal.end().success());
 }
 
+/// Of the message that text can be brought back. Red may move the cursor over a space
+/// instead of writing it.
+const HINT: &str = "--resume`";
+
 #[test]
 fn a_start_after_a_lost_session_says_how_to_get_its_text_back() {
-    // Red may move the cursor over a space instead of writing it.
-    const HINT: &str = "--resume`";
     let home = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("a.txt");
@@ -462,6 +464,10 @@ fn stopping_a_session_from_elsewhere_ends_its_terminal_without_an_error() {
         let owner = DetachedOwner(Pid::from_raw(pid.trim().parse().unwrap()));
         let client = Pid::from_raw(terminal.red.id().try_into().unwrap());
 
+        if matches!(end, End::Stop) {
+            terminal.keys("iunsaved ");
+            terminal.leave_insert_mode();
+        }
         if matches!(end, End::StopWhileFrozen) {
             kill(client, Signal::SIGSTOP).unwrap();
         }
@@ -493,5 +499,12 @@ fn stopping_a_session_from_elsewhere_ends_its_terminal_without_an_error() {
             terminal.wait_for("the lost connection", |terminal| terminal.wrote("Error:"));
         }
         assert_eq!(terminal.wrote("Error:"), crashed);
+        if matches!(end, End::Stop) {
+            // Nobody has agreed to lose the text.
+            let mut next = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+            next.wait_for("the hint", |terminal| terminal.wrote(HINT));
+            next.keys(":q\r");
+            assert!(next.end().success());
+        }
     }
 }
