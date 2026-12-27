@@ -450,6 +450,11 @@ pub trait LspClient: std::any::Any + Send {
         Vec::new()
     }
 
+    /// The last problem that this server wrote to stderr, if it still seems to have it.
+    fn latest_problem(&self, _client_key: &str) -> Option<String> {
+        None
+    }
+
     /// Ends the servers with these client keys and starts them again.
     ///
     /// `documents` holds the path and the current text of every open file. Files

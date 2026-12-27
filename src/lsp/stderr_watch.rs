@@ -66,25 +66,35 @@ pub(super) struct StderrWatch {
     writes_log: bool,
     lines: Vec<Line>,
     changes: Vec<StderrProblem>,
+    latest: Option<Latest>,
+}
+
+/// The last line that names a problem, also from before the first edit.
+struct Latest {
+    text: String,
+    /// The first edit since then. A server that still has the problem writes it again.
+    unanswered: Option<Instant>,
 }
 
 impl StderrWatch {
     pub(super) fn edited(&mut self, now: Instant) {
         self.edits += 1;
+        if let Some(latest) = &mut self.latest {
+            latest.unanswered.get_or_insert(now);
+        }
         for line in &mut self.lines {
             line.unanswered.get_or_insert(now);
         }
     }
 
     pub(super) fn wrote(&mut self, text: &str, now: Instant) {
-        if self.writes_log || self.edits == 0 {
-            // A log may start before the first edit.
-            self.writes_log |= is_log_line(&strip_escapes(text));
+        if self.writes_log {
             return;
         }
         let text = strip_escapes(text);
         if is_log_line(&text) {
             self.writes_log = true;
+            self.latest = None;
             for line in std::mem::take(&mut self.lines) {
                 self.recovered(line);
             }
@@ -94,6 +104,13 @@ impl StderrWatch {
             return;
         }
         let text: String = text.trim().chars().take(MAX_LINE_CHARS).collect();
+        self.latest = Some(Latest {
+            text: text.clone(),
+            unanswered: None,
+        });
+        if self.edits == 0 {
+            return;
+        }
         let id = without_numbers(&text);
         let Some(line) = self.lines.iter_mut().find(|line| line.id == id) else {
             if self.lines.len() == MAX_LINES {
@@ -127,6 +144,16 @@ impl StderrWatch {
                 line: Some(line.text.clone()),
             });
         }
+    }
+
+    /// What may explain an empty answer: the last problem, unless the server seems to have
+    /// recovered from it.
+    pub(super) fn latest_problem(&self, now: Instant) -> Option<&str> {
+        let latest = self.latest.as_ref()?;
+        latest
+            .unanswered
+            .is_none_or(|edited| now.saturating_duration_since(edited) < RECOVERY)
+            .then_some(latest.text.as_str())
     }
 
     /// Returns the next change to tell the user about.
@@ -309,6 +336,28 @@ mod tests {
             vec![LINE.into()]
         });
         assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn the_latest_problem_counts_until_an_edit_goes_by_without_it() {
+        let now = Instant::now();
+        let mut watch = StderrWatch::default();
+        watch.wrote("listening for a client", now);
+        assert_eq!(watch.latest_problem(now), None);
+        watch.wrote(LINE, now);
+        let later = now + RECOVERY * 9;
+        assert_eq!(watch.latest_problem(later), Some(LINE));
+
+        watch.edited(later);
+        assert_eq!(watch.latest_problem(later), Some(LINE));
+        assert_eq!(watch.latest_problem(later + RECOVERY), None);
+        watch.wrote("cannot open the index", later + RECOVERY);
+        let problem = watch.latest_problem(later + RECOVERY * 2);
+        assert_eq!(problem, Some("cannot open the index"));
+
+        // It writes a log after all.
+        watch.wrote("[ERROR] could not parse a file", later + RECOVERY);
+        assert_eq!(watch.latest_problem(later + RECOVERY), None);
     }
 
     #[test]

@@ -1077,6 +1077,13 @@ impl LspClient for LspManager {
             .collect()
     }
 
+    fn latest_problem(&self, client_key: &str) -> Option<String> {
+        let watch = self.clients.get(client_key)?.stderr_watch()?;
+        watch
+            .latest_problem(std::time::Instant::now())
+            .map(str::to_string)
+    }
+
     async fn restart(
         &mut self,
         keys: &[String],
