@@ -4,10 +4,11 @@ use crate::{
         events::{Completion, Delivery, FailureCause, TurnEnd},
         ledger::Ledger,
         testing::{assert_turn_discipline, open_scripted},
+        types::Activity,
     },
     agent_tools::{editor_tool_channel, EditorToolCall, PendingEditorTool},
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 struct Rig {
@@ -527,4 +528,85 @@ async fn claude_terminal_commands_ask_once_for_each_exact_command() {
     ));
     rig.backend.close(&other).unwrap();
     assert!(rig.backend.run_in_terminal(&other, command).is_err());
+}
+
+#[tokio::test]
+async fn claude_bash_rules_hold_in_every_terminal() {
+    if !terminal::AVAILABLE {
+        return;
+    }
+    let mut rig = Rig::new();
+    let path = rig.dir.path().join("rules.json");
+    let set = |rules: Value| fs::write(&path, rules.to_string()).unwrap();
+    set(json!({"permissions": {"deny": ["Bash(denied *)"], "ask": ["Bash(asked *)"]}}));
+    let session = rig.open().await;
+
+    for prompt in ["terminal denied a", "terminal @shell ok && denied a"] {
+        let turn = rig.prompt(&session, prompt);
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+        assert!(rig.tools.try_recv().is_err(), "{prompt}");
+        let reason = rig.trace.iter().rev().find_map(|event| match event {
+            Event::Turn(TurnEvent {
+                kind: TurnEventKind::Activity(Activity::ToolFinished(tool)),
+                ..
+            }) => Some(tool.detail.clone()),
+            _ => None,
+        });
+        assert!(reason
+            .unwrap()
+            .contains("rule `Bash(denied *)` denies this"));
+    }
+
+    const ASKS: Option<&str> = Some("Your Claude Code rule `Bash(asked *)` asks before this.");
+    const DOUBT: Option<&str> =
+        Some("Red could not check this against your Claude Code rules. It runs");
+    // An answer in a form that Red doesn't know.
+    let broken = json!({"permissions": {"deny": "Bash"}});
+    // The rules from here on, the prompt, what the question says, and whether a yes lasts.
+    for (rules, prompt, question, lasting) in [
+        (None, "terminal asked a", ASKS, false),
+        (None, "terminal asked a", ASKS, false),
+        (None, "terminal @shell asked a", ASKS, false),
+        (None, "terminal @shell ok a", None, false),
+        (
+            None,
+            "terminal ok a",
+            Some("a terminal you can watch"),
+            true,
+        ),
+        (None, "terminal ok a", None, false),
+        (Some(broken), "terminal @shell ok a", DOUBT, false),
+        (None, "terminal @shell ok a", DOUBT, false),
+        (None, "terminal ok a", DOUBT, true),
+        (None, "terminal ok a", None, false),
+        (Some(json!({})), "terminal @shell asked a", None, false),
+    ] {
+        if let Some(rules) = rules {
+            set(rules);
+        }
+        let turn = rig.prompt(&session, prompt);
+        let mut call = rig.tool().await;
+        if let Some(question) = question {
+            let EditorToolCall::ApproveNative {
+                message,
+                lasting: lasts,
+                ..
+            } = &call.request.call
+            else {
+                panic!("{prompt}: {:?}", call.request.call);
+            };
+            assert!(message.contains(question), "{prompt}: {message}");
+            assert_eq!(*lasts, lasting, "{prompt}");
+            call.response.send(Ok(json!({"approved": true}))).unwrap();
+            call = rig.tool().await;
+        }
+        assert!(
+            matches!(call.request.call, EditorToolCall::RunInTerminal { .. }),
+            "{prompt}: {:?}",
+            call.request.call
+        );
+        let result = json!({"ok": true, "status": "exited", "exit_code": 0});
+        call.response.send(Ok(result)).unwrap();
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    }
 }

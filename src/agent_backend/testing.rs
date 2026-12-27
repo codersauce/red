@@ -98,7 +98,6 @@ pub(crate) struct ScriptedProcess {
 
 #[derive(Default)]
 struct Shared {
-    kind: BackendKind,
     calls: Vec<Call>,
     inbox: VecDeque<Event>,
     processes: Vec<ScriptedProcess>,
@@ -162,7 +161,7 @@ impl ScriptedBackend {
 
 impl AgentBackend for ScriptedBackend {
     fn kind(&self) -> BackendKind {
-        lock(&self.shared).kind
+        BackendKind::Codex
     }
 
     fn contract(&self) -> ContractStamp {
@@ -408,12 +407,6 @@ pub(crate) struct Script {
 }
 
 impl Script {
-    /// Makes the backend another agent than Codex.
-    #[cfg(all(unix, feature = "terminal"))]
-    pub(crate) fn set_kind(&self, kind: BackendKind) {
-        lock(&self.shared).kind = kind;
-    }
-
     /// Queues an event for the next `poll` to return.
     pub(crate) fn emit(&self, event: Event) {
         lock(&self.shared).inbox.push_back(event);

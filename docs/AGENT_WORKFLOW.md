@@ -786,8 +786,8 @@ This needs the `terminal` feature and is not available on Windows.
   needs to leave the sandbox still uses Codex's own shell and approval. This
   needs `native_codex = true`, and is off with managed Codex requirements.
 - **Claude Code** commands run without a sandbox. Red asks once for each exact
-  command and directory in a conversation. Your `Bash` permission rules do not
-  apply to them.
+  command and directory in a conversation, and follows your
+  [`Bash` permission rules](#claude-codes-bash-rules).
 
 When a command is too long for the question, a line says how much more there is.
 You can allow it once you have scrolled to the end, and decline it at any time.
@@ -830,6 +830,25 @@ it. Use a terminal of your own for anything it should not see.
 When a command asks a question, its title says **Needs you**. Alt-t then opens
 it with you in control, and Ctrl-w Enter takes you back to where you were.
 
+#### Claude Code's `Bash` rules
+
+Red compares each command line with the `deny` and `ask` rules for `Bash` in your
+Claude Code settings. A changed rule counts from your next message.
+
+- **Deny:** the command does not run, also when only one part of the line matches.
+  This holds in a terminal that you handed over, too.
+- **Ask:** Red names the rule and asks every time.
+- **Allow** rules never save a question.
+
+Claude Code offers no way to check a single command, so Red does it itself, and asks
+when it can't tell: with variables, `$(…)`, loops, `sudo`, `env`, `eval` or `sh -c` in
+the line, when you have a `PreToolUse` hook for `Bash`, which Red does not run, or when
+Claude Code doesn't report its rules. A `deny` rule for `Read` or `Edit`, such as
+`Read(.env)`, makes Red ask before every line that names a file.
+
+As in Claude Code, a rule can't see what a script, an alias or `make` runs. Red doesn't
+know about hooks that a Claude Code plugin brings.
+
 #### Share your own terminal
 
 Your terminals have names such as `@shell` and `@shell-2`, shown in the
@@ -845,8 +864,8 @@ busy. It sees nothing else until you share one:
 After **Hand over** the agent runs commands in your shell: as you, with your
 folder and variables, and without a sandbox. It runs one line at a time, only
 while the shell waits at its prompt. It cannot type an answer to a program. Your
-Codex rules still apply, but Claude Code's `Bash` permission rules do not. With
-both, Red still asks before a command such as `rm -f` or `sudo`. Text you left at
+Codex rules and Claude Code's `Bash` permission rules still apply. With both,
+Red also asks before a command such as `rm -f` or `sudo`. Text you left at
 the prompt is cancelled but stays in sight.
 
 Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal

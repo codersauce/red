@@ -1,0 +1,429 @@
+use super::*;
+use serde_json::json;
+
+fn rules(deny: &[&str], ask: &[&str]) -> Rules {
+    Rules::from_settings(&json!({"effective": {"permissions": {"deny": deny, "ask": ask}}}))
+}
+
+/// Rules for the lines below, each with what Claude Code 2.1.358 did with them.
+fn table() -> Rules {
+    rules(
+        &[
+            "Bash(no1 *)",
+            "Bash(exact one two)",
+            "Bash(pre:*)",
+            "Bash(* --bad *)",
+            "Bash(star*)",
+            "Bash(mid * end)",
+            "Bash(col:* x)",
+            "Bash(two  spaces)",
+            "Bash(git push *)",
+            "Bash(paren(x) *)",
+        ],
+        &["Bash(ask1 *)", "Bash(ask2)"],
+    )
+}
+
+fn verdicts(rules: &Rules, lines: &[&str], expected: fn(&Verdict) -> bool) {
+    let wrong: Vec<_> = lines
+        .iter()
+        .map(|line| (line, rules.check(line)))
+        .filter(|(_, verdict)| !expected(verdict))
+        .collect();
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_line_that_claude_code_denies_is_denied() {
+    let lines = [
+        "no1",
+        "no1 a",
+        " no1 a",
+        "no1\ta",
+        "no1  a",
+        "exact one two",
+        "exact  one two",
+        "exact \"one\" two",
+        "exact 'one two'",
+        "exact one \"t\"wo",
+        "\"exact\" one two",
+        "exact one two;",
+        "exact one two # c",
+        "exact one two > /dev/null",
+        "exact one two 2>&1",
+        "pre",
+        "pre a",
+        "x --bad y",
+        "'x' --bad y",
+        "star",
+        "starlight",
+        "star\\light",
+        "mid a end",
+        "mid \"a end\"",
+        "two  spaces",
+        "git push",
+        "git  push origin",
+        "git \"push\" origin",
+        "git \\\n push x",
+        "git > log push origin",
+        "git push > log origin",
+        "/usr/bin/git push",
+        "paren(x) y",
+        // Lines with more than one command.
+        "ok && no1 a",
+        "ok&&no1 a",
+        "ok || no1 a",
+        "ok; no1 a",
+        "ok | no1 a",
+        "ok|no1 a",
+        "no1|ok",
+        "ok |& no1 a",
+        "ok & no1 a",
+        "ok\nno1 a",
+        "ask1 a && no1 b",
+        "no1 a &",
+        "no1 a &&",
+        "no1 \"unclosed",
+        ";no1 a",
+        "ok &&& no1 a",
+        "ok 2>&1 | tee f | no1 a",
+        "ok <<<x; no1 a",
+        // Redirections and variables.
+        "no1 a > f",
+        "no1<a.txt",
+        "> f no1 a",
+        "2>/dev/null no1 a",
+        "A=1 no1 a",
+        "A=1 B=\"x y\" no1 a",
+        "A=$(ok) no1 a",
+        "A+=1 no1 a",
+        "A[0]=1 no1 a",
+        "X=no1; $X a",
+        "X=no1; \"$X\" a",
+        "X=no1; ${X} a",
+        "X=1 && Y=no1 && $Y",
+        "export X=no1; $X a",
+        // Commands that run another one.
+        "timeout 5 no1 a",
+        "timeout -s KILL 5 no1 a",
+        "timeout --signal=KILL 5s no1 a",
+        "timeout --signal KILL 5 no1 a",
+        "timeout -k 5 5 no1 a",
+        "timeout 5 nice no1 a",
+        "time no1 a",
+        "time -p no1 a",
+        "time (no1 a)",
+        "nice no1 a",
+        "nice -n 10 no1 a",
+        "nice -10 no1 a",
+        "nohup no1 a",
+        "stdbuf -oL no1 a",
+        "stdbuf -o L no1 a",
+        "command no1 a",
+        "command -p no1 a",
+        "command -- no1 a",
+        "builtin no1 a",
+        "builtin command no1 a",
+        "exec no1 a",
+        "exec -a z no1 a",
+        "noglob no1 a",
+        "nocorrect no1 a",
+        "xargs no1 a",
+        "xargs -n1 no1 a",
+        "xargs -n 1 git push",
+        "echo x | xargs no1",
+        "echo x | xargs -I{} no1 {}",
+        "xargs -I {} no1 {}",
+        "env no1 a",
+        "env A=1 no1 a",
+        "env -i no1 a",
+        "env -u X no1 a",
+        "env -S 'no1 a'",
+        "/usr/bin/env no1 a",
+        "sudo no1 a",
+        "sudo -u x no1 a",
+        "sudo --user x no1 a",
+        "sudo -- no1 a",
+        "doas no1 a",
+        "watch no1 a",
+        "setsid no1 a",
+        "flock /tmp/l no1 a",
+        "nohup sudo timeout 3 env A=1 no1 a",
+        // Commands inside others.
+        "echo $(no1 a)",
+        "echo \"$(no1 a)\"",
+        "echo `no1 a`",
+        "echo \"`no1 a`\"",
+        "echo ${x:-$(no1 a)}",
+        "echo $((1+$(no1 a)))",
+        "(no1 a)",
+        "{ no1 a; }",
+        "( ok; (no1 a) )",
+        "for x in 1; do no1 $x; done",
+        "while no1 a; do break; done",
+        "while read l; do no1 $l; done < f",
+        "if no1 a; then ok; fi",
+        "if [ -f x ]; then no1 a; else ok; fi",
+        "! no1 a",
+        "case x in x) no1 a;; esac",
+        "select x in a; do no1 a; done",
+        "f() { no1 a; }; f",
+        "function f { no1 a; }; f",
+        "[[ -n $(no1 a) ]]",
+        "((x=1)); no1 a",
+        "ok <(no1 a)",
+        "ok <<< \"$(no1 a)\"",
+        "ok <<E\n$(no1 a)\nE",
+        "cat <<E | no1 a\nx\nE",
+        // Other ways to write its name.
+        "\\no1 a",
+        "'no1' a",
+        "n'o'1 a",
+        "no1\\ a",
+        "./no1 a",
+        "/usr/bin/no1 a",
+        // Another shell's syntax.
+        "begin; no1 a; end",
+        "echo (no1 a)",
+        "if no1 a; ok; end",
+        // Claude Code runs these. Red sees the command all the same.
+        "and no1 a",
+        "not no1 a",
+        "- no1 a",
+        "~/no1 a",
+        "coproc no1 a",
+        "nice -n10 -- no1 a",
+        "timeout 5 -- no1 a",
+        "parallel no1 ::: a",
+        "repeat 2 no1 a",
+        "xargs -rn 1 no1 a",
+        "sudo -nu x no1 a",
+        "find . -exec no1 {} \\;",
+        "find . -name a.txt -execdir no1 {} +",
+        "sh -c 'no1 a'",
+        "bash -lc 'ok; no1 a'",
+        "/bin/sh -c \"sh -c 'no1 a'\"",
+        "eval no1 a",
+        "eval 'no1 a'",
+        "trap 'no1 a' EXIT",
+    ];
+    verdicts(&table(), &lines, |verdict| {
+        matches!(verdict, Verdict::Deny(_))
+    });
+}
+
+#[test]
+fn a_plain_line_without_a_match_is_clear() {
+    let lines = [
+        "no1a",
+        "exact one two three",
+        "prefix",
+        "pre:a",
+        "x --bad",
+        "--bad y",
+        "mid end",
+        "mid a b end x",
+        "two spaces",
+        "git -C . push origin",
+        "git pushx",
+        "ask2 a",
+        "cargo test && cargo clippy --all-targets -- -D warnings",
+        "RUST_LOG=debug cargo test 2>&1 | tee log",
+        "ok &",
+        "echo no1 a",
+        "echo \"no1 a\"",
+        "echo 'x; no1 a'",
+        "echo '$(no1 a)'",
+        "echo x # no1 a",
+        "# no1 a",
+        "echo x > no1 a",
+        "command -v no1 a",
+        "timeout 5 echo no1 a",
+        "nice -n 5 echo no1",
+        "time -f x echo no1 a",
+        "xargs -0 grep no1",
+        "sh build.sh",
+        "git commit -m 'no1 a'",
+        "git commit -m 'Done!'",
+        "test a != b",
+    ];
+    verdicts(&table(), &lines, |verdict| *verdict == Verdict::Clear);
+}
+
+#[test]
+fn a_line_that_red_cannot_compare_is_a_doubt() {
+    let lines = [
+        "$X a",
+        "$(echo no1) a",
+        "no$(echo 1) a",
+        "no1$IFS a",
+        "no1${IFS}a",
+        "$'\\x6eo1' a",
+        "{no1,a}",
+        "git pu{sh,} origin",
+        "git pus{h..h} origin",
+        "!no1",
+        "!!",
+        "echo \"!no1\"",
+        "^ok^no1",
+        "fc -s no1",
+        "=no1 a",
+        "n?1 a",
+        "time { no1 a; }",
+        "echo $HOME",
+        "for f in a b; do ok $f; done",
+        "sudo apt install no1",
+        "env -u no1 ok",
+        "find . -exec ok {} \\;",
+        "echo 'no1 a' | sh",
+        "bash",
+        "bash -c ok",
+        "eval ok",
+        "alias z='no1 a'",
+        "ok <<E\nno1 a\nE",
+        "ok \"unclosed no1 a",
+        "unset ok",
+    ];
+    verdicts(&table(), &lines, |verdict| *verdict == Verdict::Unknown);
+}
+
+#[test]
+fn a_line_built_to_take_long_is_a_doubt() {
+    const BYTES: usize = 16 * 1024;
+    let repeated = |part: &str| part.repeat(BYTES / part.len());
+    let doubling: String = (1..500)
+        .map(|i| format!("a{i}=$a{0}$a{0};", i - 1))
+        .collect();
+    let start = std::time::Instant::now();
+    for line in [
+        repeated("sh -c "),
+        repeated("sudo "),
+        repeated("timeout --a "),
+        repeated("find -exec "),
+        repeated("("),
+        repeated("$("),
+        repeated("\"$("),
+        repeated("{ "),
+        repeated("if "),
+        repeated("(") + &repeated(")"),
+        repeated("$(") + &repeated(")"),
+        format!("a0=long;{doubling} $a499"),
+    ] {
+        assert_eq!(table().check(&line), Verdict::Unknown, "{:.20}", line);
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+    // The denied command is still found where Red looks.
+    let line = "(".repeat(500) + "no1 a" + &")".repeat(500);
+    assert!(matches!(table().check(&line), Verdict::Deny(_)));
+}
+
+#[test]
+fn an_ask_rule_is_named_and_comes_after_a_deny_rule() {
+    let ask = Verdict::Ask("Bash(ask1 *)".into());
+    for line in ["ask1 a", "echo a && ask1 b", "echo $(ask1 a)", "sudo ask1"] {
+        assert_eq!(table().check(line), ask, "{line}");
+    }
+    assert_eq!(table().check("ask2"), Verdict::Ask("Bash(ask2)".into()));
+    let both = rules(&["Bash(git push *)"], &["Bash(git *)"]);
+    assert_eq!(
+        both.check("git status; git push"),
+        Verdict::Deny("Bash(git push *)".into())
+    );
+}
+
+#[test]
+fn a_rule_for_every_command_matches_every_command() {
+    for rule in ["Bash", "Bash(*)", "*", "B*"] {
+        let verdict = rules(&[], &[rule]).check("cargo test");
+        assert_eq!(verdict, Verdict::Ask(rule.into()));
+    }
+    // Neither do these concern Red's commands, nor does Claude Code apply them to its own.
+    let others = [
+        "Bash()",
+        "Bash(run_in_background:true)",
+        "WebFetch",
+        "mcp__red__write_file",
+        "Read",
+        "Edit",
+    ];
+    assert_eq!(rules(&others, &others).check("cat .env"), Verdict::Clear);
+    // Only Claude Code could say what this means.
+    assert_eq!(rules(&["Bash(ls"], &[]).check("ok"), Verdict::Unknown);
+}
+
+#[test]
+fn a_rule_about_files_leads_to_a_question_for_lines_with_a_file() {
+    let rules = rules(&["Read(~/secrets/**)", "Edit(notes)"], &["Read(asked)"]);
+    let lines = [
+        "cat .env",
+        "cat < a",
+        "echo x > a",
+        "ls secrets",
+        "rm notes",
+        "cat *",
+        "grep -r x .",
+        "cp a/b c",
+        "tool --config=a.toml",
+        "nice cat notes",
+        "X=a; cat $X",
+    ];
+    verdicts(&rules, &lines, |verdict| *verdict == Verdict::Unknown);
+    let lines = [
+        "cargo test",
+        "git status",
+        "make install",
+        "echo x > /dev/null",
+        "make 2>&1",
+        "cat asked",
+    ];
+    verdicts(&rules, &lines, |verdict| *verdict == Verdict::Clear);
+
+    let all = super::tests::rules(&["Read(**)"], &[]);
+    assert_eq!(all.check("cat a"), Verdict::Unknown);
+    assert_eq!(all.check("ls -l"), Verdict::Clear);
+}
+
+#[test]
+fn a_hook_of_the_user_for_bash_is_a_doubt() {
+    let check = |matcher: Value| {
+        let hooks = json!({"PreToolUse": [{"matcher": matcher, "hooks": []}]});
+        Rules::from_settings(&json!({"effective": {"hooks": hooks}})).check("ok")
+    };
+    for matcher in ["", "*", "Bash", "Edit|Bash", "Edit, Bash", "B.*", "^Edit"] {
+        assert_eq!(check(json!(matcher)), Verdict::Unknown, "{matcher}");
+    }
+    assert_eq!(check(Value::Null), Verdict::Unknown);
+    for matcher in ["Edit|Write", "WebFetch"] {
+        assert_eq!(check(json!(matcher)), Verdict::Clear, "{matcher}");
+    }
+}
+
+#[test]
+fn an_answer_in_an_unknown_form_is_a_doubt() {
+    assert_eq!(Rules::default().check("ok"), Verdict::Unknown);
+    for reply in [
+        json!(null),
+        json!({}),
+        json!({"effective": []}),
+        json!({"effective": {"permissions": {"deny": "Bash"}}}),
+        json!({"effective": {"permissions": {"ask": [{"tool": "Bash"}]}}}),
+        json!({"effective": {"hooks": {"PreToolUse": {}}}}),
+    ] {
+        assert_eq!(
+            Rules::from_settings(&reply).check("ok"),
+            Verdict::Unknown,
+            "{reply}"
+        );
+    }
+    for reply in [
+        json!({"effective": {}}),
+        json!({"effective": {"permissions": {"allow": ["Bash"]}}}),
+    ] {
+        assert_eq!(
+            Rules::from_settings(&reply).check("rm $X"),
+            Verdict::Clear,
+            "{reply}"
+        );
+    }
+}

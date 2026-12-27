@@ -3,6 +3,7 @@ use super::{
     history,
     launch::{validate_model, Launch, Process, SETUP_TIMEOUT},
     native::NativeTools,
+    rules::Rules,
     terminal,
 };
 use crate::{
@@ -96,6 +97,9 @@ struct Actor {
     native: NativeTools,
     /// Commands the user agreed to in this conversation.
     approved: terminal::Approved,
+    /// The user's rules for commands, as of the current turn.
+    rules: Arc<Rules>,
+    rules_request: String,
     model: ModelInfo,
 }
 
@@ -188,6 +192,8 @@ impl Session {
             calls: JoinSet::new(),
             native: Default::default(),
             approved: Default::default(),
+            rules: Default::default(),
+            rules_request: String::new(),
             authorized: HashSet::new(),
             native_names: HashSet::new(),
         }
@@ -294,6 +300,13 @@ impl Actor {
             seen: HashSet::new(),
             answer: String::new(),
         });
+        // The user can change the rules at any time. The answer comes before the first
+        // command of this turn, and until then every command is a doubt.
+        self.rules = Default::default();
+        self.rules_request = uuid::Uuid::new_v4().to_string();
+        self.process
+            .control(&self.rules_request, json!({"subtype":"get_settings"}))
+            .await?;
         self.process.write(message).await
     }
 
@@ -398,6 +411,10 @@ impl Actor {
                 if let Some(id) = f["request_id"].as_str() {
                     self.native.cancel(id);
                 }
+                return Ok(());
+            }
+            "control_response" if f["response"]["request_id"] == self.rules_request => {
+                self.rules = Arc::new(Rules::from_settings(&f["response"]["response"]));
                 return Ok(());
             }
             "control_response" => return self.receipt(&f["response"]).await,
@@ -662,6 +679,7 @@ impl Actor {
         let allow_sensitive_paths = self.session.launch.allow_sensitive_paths;
         let arguments = params["arguments"].clone();
         let approved = self.approved.clone();
+        let rules = Arc::clone(&self.rules);
         let mut activity = presentation::started(id, name, &arguments, &cwd);
         self.session
             .emit(
@@ -684,7 +702,7 @@ impl Actor {
             let is_terminal = crate::agent_tools::terminal::is_tool(&name);
             let call = async {
                 if is_terminal {
-                    terminal::call(context, &host, &approved, &name, arguments).await
+                    terminal::call(context, &host, &approved, &rules, &name, arguments).await
                 } else {
                     context.call(&host, &name, arguments).await
                 }
