@@ -50,8 +50,8 @@ const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MAX_REMOTE_ANSWERS: usize = 16 * 1024;
 /// A program that starts a synchronized frame and stalls must not freeze the window.
 const MAX_RENDER_HOLD: Duration = Duration::from_millis(200);
-/// A background job can keep the PTY open after the shell exits. On a busy computer the
-/// last output of the program itself can also take a while.
+/// A background job can keep the PTY open after the shell exits, and output of a program
+/// that runs elsewhere can be late.
 const EXIT_DRAIN: Duration = Duration::from_millis(500);
 /// The same for a background job that never stops printing.
 const MAX_EXIT_DRAIN: Duration = Duration::from_secs(2);
@@ -171,6 +171,27 @@ impl Process {
             }
             None => {}
         }
+    }
+
+    /// Whether the system still holds output that the reading thread has not taken yet. On
+    /// a busy computer that thread can lag behind the end of the program.
+    fn has_unread_output(&self) -> bool {
+        #[cfg(unix)]
+        if let Host::Pty { master, .. } = &self.host {
+            return master.as_raw_fd().is_some_and(|fd| {
+                let mut poll = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `poll` is one valid entry, and `master` keeps its file open.
+                let ready = unsafe {
+                    libc::poll(&mut poll, 1, /*timeout*/ 0)
+                };
+                ready == 1 && poll.revents & libc::POLLIN != 0
+            });
+        }
+        false
     }
 
     fn stop(&mut self) {
@@ -798,13 +819,25 @@ impl TerminalSession {
 
     /// Feeds pending output to the emulator, within a time budget.
     pub fn pump(&mut self) -> Pumped {
+        self.pump_at(Instant::now())
+    }
+
+    fn pump_at(&mut self, now: Instant) -> Pumped {
         let mut pumped = Pumped::default();
+        // Asked first, so that what the thread takes meanwhile is read below.
+        let is_unread = self.exited.is_some()
+            && self
+                .process
+                .as_ref()
+                .is_some_and(Process::has_unread_output);
+        let mut is_late = is_unread;
         let started = Instant::now();
         let mut drained = self.process.is_none();
         let mut waits_for_more = false;
         while let Some(process) = &mut self.process {
             match process.output.try_recv() {
                 Ok(bytes) => {
+                    is_late = false;
                     let is_shell = matches!(
                         process.host,
                         Host::Pty {
@@ -841,24 +874,26 @@ impl TerminalSession {
             let status = self.process.as_ref().map(|process| process.exit.try_recv());
             match status {
                 Some(Ok(status)) => {
-                    self.exited = Some((status, Instant::now()));
+                    self.exited = Some((status, now));
                     #[cfg(unix)]
                     self.note_leftovers();
                 }
                 // Whoever ran it is gone, and the program with it.
                 Some(Err(TryRecvError::Disconnected)) => {
-                    self.exited = Some((ExitStatus { code: 1 }, Instant::now()));
+                    self.exited = Some((ExitStatus { code: 1 }, now));
                 }
                 _ => {}
             }
         }
         if let Some((status, at)) = self.exited {
-            let patience = if waits_for_more {
+            let patience = if waits_for_more && !is_unread {
                 EXIT_DRAIN
             } else {
                 MAX_EXIT_DRAIN
             };
-            if !self.exit_reported && (drained || at.elapsed() >= patience) {
+            // With output on its way, the end waits for the thread, however long it takes.
+            let is_over = !is_late && now.saturating_duration_since(at) >= patience;
+            if !self.exit_reported && (drained || is_over) {
                 self.exit_reported = true;
                 pumped.exited = Some(status);
             }

@@ -709,12 +709,53 @@ fn the_exit_waits_for_output_that_is_late() {
         control,
     });
     exit.send(ExitStatus { code: 2 }).unwrap();
-    assert_eq!(session.pump().exited, None);
-    std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(session.pump().exited, None);
+    let end = Instant::now();
+    assert_eq!(session.pump_at(end).exited, None);
+    let late = end + EXIT_DRAIN - Duration::from_millis(1);
+    assert_eq!(session.pump_at(late).exited, None);
     output.try_send(b"built".to_vec()).unwrap();
     drop(output);
-    assert_eq!(session.pump().exited, Some(ExitStatus { code: 2 }));
+    assert_eq!(pump_to_exit(&mut session, late), ExitStatus { code: 2 });
+    assert!(session.output().unwrap().contains("built"));
+}
+
+/// One round can end early on a slow computer, so it may take a few.
+fn pump_to_exit(session: &mut TerminalSession, now: Instant) -> ExitStatus {
+    let mut rounds = std::iter::repeat_with(|| session.pump_at(now).exited);
+    rounds.by_ref().take(100).flatten().next().unwrap()
+}
+
+/// On a busy computer the reading thread can get no time for longer than any limit.
+#[test]
+fn the_exit_waits_until_the_reading_thread_has_taken_all_output() {
+    let mut session = spawn("sleep 5", 20, 4);
+    let (output, output_rx) = mpsc::sync_channel(4);
+    let (exit, exit_rx) = mpsc::channel();
+    // Nobody reads this terminal. What is typed into it comes back as output.
+    let silent = native_pty_system().openpty(PtySize::default()).unwrap();
+    let mut typed = silent.master.take_writer().unwrap();
+    typed.write_all(b"built").unwrap();
+    let process = session.process.as_mut().unwrap();
+    process.output = Output::Pty(output_rx);
+    process.exit = exit_rx;
+    let Host::Pty { master, .. } = &mut process.host else {
+        panic!("it runs here");
+    };
+    *master = silent.master;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !process.has_unread_output() {
+        assert!(Instant::now() < deadline, "nothing to read");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    exit.send(ExitStatus { code: 2 }).unwrap();
+    let end = Instant::now();
+    assert_eq!(session.pump_at(end).exited, None);
+    let late = end + MAX_EXIT_DRAIN * 10;
+    assert_eq!(session.pump_at(late).exited, None);
+    output.try_send(b"built".to_vec()).unwrap();
+    drop(output);
+    assert_eq!(pump_to_exit(&mut session, late), ExitStatus { code: 2 });
     assert!(session.output().unwrap().contains("built"));
 }
 
