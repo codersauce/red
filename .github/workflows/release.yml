@@ -9,6 +9,10 @@ on:
       tag_name:
         description: "Existing tag name to release"
         required: true
+      use_warpbuild:
+        description: "Use paid WarpBuild runners for Apple silicon jobs, including signing"
+        type: boolean
+        default: false
   release:
     types:
       - published
@@ -24,7 +28,12 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     if: github.event_name != 'release'
-    runs-on: ${{ matrix.os }}
+    # A manual run can use WarpBuild for the Apple silicon Mac. See docs/CI_COST_CONTROLS.md.
+    runs-on: &runner >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) &&
+           matrix.os == 'macos-15' &&
+          'warp-macos-15-arm64-6x') || matrix.os }}
     strategy:
       fail-fast: false
       matrix: &release-targets
@@ -110,7 +119,7 @@ jobs:
     name: Smoke ${{ matrix.target }}
     if: github.event_name != 'release'
     needs: build
-    runs-on: ${{ matrix.os }}
+    runs-on: *runner
     strategy:
       fail-fast: false
       matrix: *release-targets
@@ -184,12 +193,17 @@ jobs:
     uses: ./.github/workflows/revide.yml
     with:
       tag: ${{ github.event_name == 'workflow_dispatch' && inputs.tag_name || github.ref_name }}
+      use_warpbuild: ${{ github.event_name == 'workflow_dispatch' && inputs.use_warpbuild }}
 
   sign-revide:
     if: github.event_name != 'release'
     needs: revide
     environment: revide-signing
-    runs-on: macos-15
+    # On WarpBuild, its machine receives the Apple signing secrets.
+    runs-on: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) &&
+          'warp-macos-15-arm64-6x') || 'macos-15' }}
     strategy:
       fail-fast: false
       matrix:
