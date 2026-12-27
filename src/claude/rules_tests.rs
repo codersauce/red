@@ -360,7 +360,25 @@ fn a_rule_for_every_command_matches_every_command() {
     for rule in ["Bash", "Bash(*)", "*", "B*"] {
         let verdict = rules(&[], &[rule]).check("cargo test", None);
         assert_eq!(verdict, Verdict::Ask(rule.into()));
+        for line in [
+            "> file",
+            ">> file",
+            "X=1",
+            "X=1 Y=2",
+            "[[ -f a ]]",
+            "((x=1))",
+        ] {
+            let verdict = rules(&[rule], &[]).check(line, None);
+            assert_eq!(verdict, Verdict::Deny(rule.into()), "{line}");
+        }
     }
+    let one = rules(&["Bash(ls *)"], &[]);
+    verdicts(&one, &["> ls", "X=1"], |verdict| *verdict == Verdict::Clear);
+    let parts = rules(&["Bash(X=*)", "Bash(> *)"], &[]);
+    let lines = ["X=1 Y=2", "ls; X=1", "ls; > file", "nohup X=1"];
+    verdicts(&parts, &lines, |verdict| {
+        matches!(verdict, Verdict::Deny(_))
+    });
     // Neither do these concern Red's commands, nor does Claude Code apply them to its own.
     let others = [
         "Bash()",

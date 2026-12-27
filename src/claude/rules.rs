@@ -228,6 +228,10 @@ impl Rules {
         }
         let mut line = Line::default();
         line.read(script, 0);
+        if line.commands.is_empty() {
+            // `((x=1))` runs no command, but `Bash(*)` is about it too.
+            line.commands.push(script.trim().to_string());
+        }
         let doubt = self.unclear
             || line.is_unclear
             || self.may_name_file(&line)
@@ -493,6 +497,12 @@ impl Line {
         self.is_unclear |= node.kind() == "$"
             && script[node.end_byte()..].starts_with('"')
             && node.parent().is_none_or(|it| it.kind() != "string");
+        // `X=1` and `> file` are no commands, but a rule can be about them.
+        if matches!(node.kind(), "variable_assignment" | "variable_assignments")
+            || node.kind() == "redirected_statement" && node.child_by_field_name("body").is_none()
+        {
+            self.commands.push(script[node.byte_range()].to_string());
+        }
         let mut cursor = node.walk();
         match node.kind() {
             "command" => {
@@ -677,6 +687,7 @@ impl Line {
                 name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             });
             if assigns {
+                self.commands.push(words[at..].join(" "));
                 continue;
             }
             self.add_next(&words[at..], depth);
