@@ -350,7 +350,7 @@ const fn unclear(name: &'static str, words: usize, options: &'static str) -> Wra
     }
 }
 
-const WRAPPERS: [Wrapper; 26] = [
+const WRAPPERS: [Wrapper; 33] = [
     wrapper("timeout", 1, "sk"),
     wrapper("time", 0, "fo"),
     wrapper("nice", 0, "n"),
@@ -371,6 +371,13 @@ const WRAPPERS: [Wrapper; 26] = [
     unclear("ionice", 0, "cnpPu"),
     unclear("flock", 1, "wEc"),
     unclear("parallel", 0, "jaSNnL"),
+    unclear("strace", 0, "abeEIoOpPsSuUX"),
+    unclear("ltrace", 0, "aADeFlnopsuwxX"),
+    unclear("taskset", 1, "p"),
+    unclear("chrt", 1, "pTPD"),
+    unclear("nsenter", 0, "tSG"),
+    unclear("unshare", 0, "SGRw"),
+    unclear("pkexec", 0, ""),
     unclear("repeat", 1, ""),
     unclear("and", 0, ""),
     unclear("or", 0, ""),
@@ -378,7 +385,23 @@ const WRAPPERS: [Wrapper; 26] = [
     unclear("begin", 0, ""),
     unclear("-", 0, ""),
 ];
-const SHELLS: [&str; 7] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh"];
+/// These also run another command, or earlier ones again.
+const RUNNERS: [&str; 13] = [
+    "fc",
+    "r",
+    "su",
+    "script",
+    "dtruss",
+    "busybox",
+    "chroot",
+    "caffeinate",
+    "arch",
+    "entr",
+    "unbuffer",
+    "hash",
+    "at",
+];
+const SHELLS: [&str; 8] = ["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"];
 /// Words before a command in a line that isn't valid Bash.
 const KEYWORDS: [&str; 14] = [
     "if", "then", "elif", "else", "while", "until", "do", "and", "or", "not", "begin", "time", "!",
@@ -438,6 +461,12 @@ impl Line {
             self.is_unclear = true;
             return;
         };
+        // A backslash at the end of a line can split a word, which the parser doesn't see.
+        self.is_unclear |= script.match_indices("\\\n").any(|(at, end)| {
+            let is_word = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+            is_word(script[..at].chars().next_back())
+                && is_word(script[at + end.len()..].chars().next())
+        });
         let root = tree.root_node();
         let is_deep = is_deep(root);
         if root.has_error() || is_deep {
@@ -459,6 +488,11 @@ impl Line {
 
     fn walk(&mut self, node: Node, script: &str, depth: usize) {
         self.is_unclear |= node.is_named() && !PLAIN.contains(&node.kind());
+        // `$"push"` is `push` to Bash. In `"x$"` the `$` is only itself.
+        // Looking up the parent takes time in a deep tree.
+        self.is_unclear |= node.kind() == "$"
+            && script[node.end_byte()..].starts_with('"')
+            && node.parent().is_none_or(|it| it.kind() != "string");
         let mut cursor = node.walk();
         match node.kind() {
             "command" => {
@@ -582,13 +616,14 @@ impl Line {
                         .skip(1)
                         .any(|after| after.starts_with(recalls))
                     || word.contains("!!")
+                    || word.starts_with("/dev/stdin")
+                    || word.starts_with("/dev/fd/")
             });
         self.arguments.extend(words[1..].iter().cloned());
 
         if SHELLS.contains(&name) {
-            let runs_text = |word: &&String| word.starts_with('-') && word.contains('c');
-            let has_script = words[1..].iter().any(|word| !word.starts_with('-'));
-            if !has_script || words[1..].iter().any(|word| runs_text(&word)) {
+            // Without a script, or after an option, it can also run text or its input.
+            if words.get(1).is_none_or(|word| word.starts_with(['-', '+'])) {
                 self.is_unclear = true;
                 for word in &words[1..] {
                     self.read(word, depth + 1);
@@ -598,10 +633,7 @@ impl Line {
         }
         let has_name = words[1..].iter().any(|word| !word.starts_with(['-', '+']));
         self.changes_folder |= matches!(name, "cd" | "pushd" | "popd") && !has_name;
-        if matches!(name, "fc" | "r") {
-            // These run earlier commands again.
-            self.is_unclear = true;
-        }
+        self.is_unclear |= RUNNERS.contains(&name);
         if matches!(name, "eval" | "trap" | "alias") {
             self.is_unclear = true;
             self.read(&words[1..].join(" "), depth + 1);
@@ -634,6 +666,8 @@ impl Line {
                     self.is_unclear = true;
                     own_words += 1;
                 }
+                // It puts its input in place of a word.
+                self.is_unclear |= name == "xargs" && option.contains(['I', 'J', 'i']);
                 // `-n 1` and `-rn 1`, but not `-n1`.
                 let takes_value = option.find(|c| wrapper.options.contains(c));
                 is_value = takes_value.is_some_and(|at| at + 1 == option.len());
@@ -646,6 +680,12 @@ impl Line {
                 continue;
             }
             self.add_next(&words[at..], depth);
+            if name == "xargs" && words.last().is_none_or(|word| word != "*") {
+                // Its input adds words that Red doesn't know.
+                let mut words = words[at..].to_vec();
+                words.push("*".to_string());
+                self.add_next(&words, depth);
+            }
             if own_words == 0 {
                 break;
             }

@@ -148,6 +148,15 @@ fn a_line_that_claude_code_denies_is_denied() {
         "watch no1 a",
         "setsid no1 a",
         "flock /tmp/l no1 a",
+        "strace -f -o f -s 9 no1 a",
+        "strace -e trace=x -f no1 a",
+        "ltrace no1 a",
+        "taskset 1 no1 a",
+        "taskset -c 1 no1 a",
+        "chrt 1 no1 a",
+        "nsenter no1 a",
+        "unshare no1 a",
+        "pkexec no1 a",
         "nohup sudo timeout 3 env A=1 no1 a",
         // Commands inside others.
         "echo $(no1 a)",
@@ -241,11 +250,12 @@ fn a_plain_line_without_a_match_is_clear() {
         "timeout 5 echo no1 a",
         "nice -n 5 echo no1",
         "time -f x echo no1 a",
-        "xargs -0 grep no1",
         "sh build.sh",
         "git commit -m 'no1 a'",
         "git commit -m 'Done!'",
         "test a != b",
+        "grep \"a$\" b",
+        "cargo test \\\n  --all-targets\\\n  --release",
     ];
     verdicts(&table(), &lines, |verdict| *verdict == Verdict::Clear);
 }
@@ -259,6 +269,9 @@ fn a_line_that_red_cannot_compare_is_a_doubt() {
         "no1$IFS a",
         "no1${IFS}a",
         "$'\\x6eo1' a",
+        "$\"no1\" a",
+        "git $\"push\" origin",
+        "git pu\\\nsh origin",
         "{no1,a}",
         "git pu{sh,} origin",
         "git pus{h..h} origin",
@@ -283,6 +296,12 @@ fn a_line_that_red_cannot_compare_is_a_doubt() {
         "ok <<E\nno1 a\nE",
         "ok \"unclosed no1 a",
         "unset ok",
+        "echo 'no1 a' | bash -s x",
+        "echo 'no1 a' | bash -O extglob",
+        "echo 'no1 a' | sh /dev/stdin",
+        "echo 'no1 a' | . /dev/stdin",
+        "su -c 'no1 a'",
+        "echo no1 | xargs -I{} ok {}",
     ];
     verdicts(&table(), &lines, |verdict| *verdict == Verdict::Unknown);
 }
@@ -298,6 +317,7 @@ fn a_line_built_to_take_long_is_a_doubt() {
     for line in [
         repeated("sh -c "),
         repeated("sudo "),
+        repeated("xargs "),
         repeated("timeout --a "),
         repeated("find -exec "),
         repeated("("),
@@ -432,6 +452,27 @@ fn an_argument_that_could_expand_to_a_match_is_a_doubt() {
         }
     }
     assert!(!overlap("a*", "b*") && !overlap("a*c", "*b") && !overlap("ab", "a"));
+}
+
+#[test]
+fn what_xargs_adds_from_its_input_is_a_doubt() {
+    let git = rules(&["Bash(git push *)", "Read(.env)"], &["Bash(npm publish)"]);
+    let lines = [
+        "echo push | xargs git",
+        "echo push | xargs -n 1 git",
+        "echo push | xargs nice git",
+        "echo push | xargs timeout 5 git",
+        "echo push | xargs xargs git",
+        "echo publish | xargs npm",
+        "echo git | xargs timeout 5",
+        "echo .env | xargs cat",
+    ];
+    verdicts(&git, &lines, |verdict| *verdict == Verdict::Unknown);
+    let push = ["echo x | xargs git push", "xargs -0 git push origin"];
+    verdicts(&git, &push, |verdict| matches!(verdict, Verdict::Deny(_)));
+    let git = rules(&["Bash(git push *)"], &["Bash(npm publish)"]);
+    let lines = ["ls | xargs grep x", "ls | xargs git add", "xargs npm test"];
+    verdicts(&git, &lines, |verdict| *verdict == Verdict::Clear);
 }
 
 #[test]
