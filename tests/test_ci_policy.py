@@ -320,6 +320,31 @@ class RunnerPolicyTest(unittest.TestCase):
                             runner(workflow, job, context, **{key: system}), expected
                         )
 
+    def test_release_uses_warpbuild_only_in_a_manual_opt_in(self) -> None:
+        opt_in = FAST_PEOPLE["manual paid opt-in"]
+        others = {
+            **PEOPLE, **PUSH, **SCHEDULE, **OUTSIDERS,
+            "listed author with label": event(labels=("ci-fast",)),
+            "tag push with the input": event("push", inputs=FAST),
+        }
+        mac = "macos-15"
+        for workflow, job in [
+            ("release.yml", "build"),
+            ("release.yml", "smoke"),
+            ("release.yml", "sign-revide"),
+            ("revide.yml", "desktop"),
+        ]:
+            with self.subTest(workflow=workflow, job=job, event="manual paid opt-in"):
+                self.assertEqual(runner(workflow, job, opt_in, os=mac), "warp-macos-15-arm64-6x")
+            for name, context in others.items():
+                with self.subTest(workflow=workflow, job=job, event=name):
+                    self.assertEqual(runner(workflow, job, context, os=mac), mac)
+            if job == "sign-revide":
+                continue
+            for system in ("macos-15-intel", "windows-latest", "ubuntu-latest"):
+                with self.subTest(workflow=workflow, job=job, system=system):
+                    self.assertEqual(runner(workflow, job, opt_in, os=system), system)
+
     def test_other_platforms_stay_on_github(self) -> None:
         single = ("bundled-plugins", "compare", "cm6-cases")
         for workflow, job, key, *_ in self.JOBS:

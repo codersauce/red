@@ -68,8 +68,13 @@ These jobs can use WarpBuild:
 
 They only check results, not how fast the machine is. The Lua callback budget and Rust
 Test Performance stay on GitHub's runners because they measure time. Intel Macs stay
-there too, and so do the release and Revide workflows. Runner Sizing always uses
-WarpBuild, because it compares WarpBuild's runners.
+there too. Runner Sizing always uses WarpBuild, because it compares WarpBuild's runners.
+
+Releases stay on GitHub's runners as well. If no free Apple silicon runner comes for
+one, a person in the list can start the Release workflow by hand on `main` with the
+existing tag and `use_warpbuild: true`. The Apple silicon jobs then use WarpBuild.
+That includes signing Revide, so WarpBuild's machine receives the Apple signing
+secrets. Cancel the waiting run first.
 
 `scripts/ci_matrix.py` applies the rule to the test suite. The other jobs repeat it in
 `runs-on`, because an expression can't call a script. `tests/test_ci_policy.py`

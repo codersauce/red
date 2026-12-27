@@ -6,6 +6,9 @@ on:
       tag:
         required: true
         type: string
+      use_warpbuild:
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -22,7 +25,11 @@ jobs:
             target: x86_64-pc-windows-msvc
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+    runs-on: >-
+      ${{ (github.event_name == 'workflow_dispatch' && inputs.use_warpbuild &&
+           contains(fromJSON(vars.WARP_USERS || '[]'), github.actor) &&
+           matrix.os == 'macos-15' &&
+          'warp-macos-15-arm64-6x') || matrix.os }}
     env:
       ASSET: revide-${{ matrix.target }}
     steps:
