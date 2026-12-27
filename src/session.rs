@@ -18,6 +18,7 @@ use std::path::Component;
 
 use serde::{Deserialize, Serialize};
 
+mod abandoned;
 pub(crate) mod cleanup;
 mod generation;
 use generation::{LATEST, PREVIOUS};
@@ -38,6 +39,8 @@ use crate::{
 /// Readers reject snapshots with newer or otherwise unsupported versions
 /// rather than attempting a partial recovery.
 pub const SESSION_SCHEMA_VERSION: u32 = 2;
+/// Held by a running editor. See [`SessionStore::mark_open`] for its content.
+const EDITOR_LOCK: &str = "editor.lock";
 const MAX_SESSION_DISK_CONTENT_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SESSION_SNAPSHOT_BYTES: u64 = 256 * 1024 * 1024;
 static NEXT_TEMPORARY_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
@@ -80,6 +83,10 @@ pub struct SessionSnapshot {
     pub generation: u64,
     /// Working directory in effect when the snapshot was captured.
     pub cwd: String,
+    /// Generation of the folder's saved session that this editor had opened, or 0 if the
+    /// folder had none. `None` if quitting must not simply replace the saved session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_generation: Option<u64>,
     /// Wall-clock capture time, in Unix epoch milliseconds.
     pub saved_at_ms: u64,
     /// Buffers in editor index order.
@@ -156,6 +163,7 @@ impl SessionSnapshot {
         Self {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,
+            workspace_generation: None,
             cwd,
             saved_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -456,15 +464,46 @@ impl SessionStore {
         };
         let mut claim = claim.lock().unwrap_or_else(|poison| poison.into_inner());
         if claim.is_none() {
-            *claim = WorkspaceLock::try_claim(directory.create("editor.lock", Creation::Lock)?)?;
+            *claim = WorkspaceLock::try_claim(directory.create(EDITOR_LOCK, Creation::Lock)?)?;
         }
         Ok(claim.is_some())
     }
 
+    /// Notes in the claimed `editor.lock` that this editor has not quit yet. After a crash
+    /// the note stays, while the operating system releases the claim.
+    fn mark_open(&self) -> io::Result<()> {
+        if let Some(claim) = &self.editor_claim {
+            let claim = claim.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(claim) = &*claim {
+                if claim.file().metadata()?.len() == 0 {
+                    claim.file().write_all(b"open\n")?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Notes that the user has quit, so nobody misses what this session leaves unsaved.
+    pub(crate) fn mark_ended(&self) {
+        if let Some(claim) = &self.editor_claim {
+            let claim = claim.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(Err(error)) = claim.as_ref().map(|claim| claim.file().set_len(0)) {
+                crate::log!("Could not note the end of the session: {error}");
+            }
+        }
+    }
+
+    /// Whether an editor has this session open, or ended without the user's quit.
+    fn is_marked_open(&self) -> bool {
+        fs::symlink_metadata(self.directory.join(EDITOR_LOCK))
+            .is_ok_and(|lock| lock.is_file() && lock.len() > 0)
+    }
+
     /// Loads the preferred recoverable snapshot from the root and owner stores.
     ///
-    /// Recoverable dirty snapshots rank ahead of clean snapshots, then capture
-    /// time and generation break ties.
+    /// Recoverable dirty snapshots rank ahead of clean snapshots. Text of an
+    /// editor that crashed ranks ahead of what the user left by quitting.
+    /// Then capture time and generation break ties.
     pub fn load_latest(directory: impl AsRef<Path>) -> anyhow::Result<SessionSnapshot> {
         Self::load_latest_with_store(directory).map(|(_, snapshot)| snapshot)
     }
@@ -519,18 +558,14 @@ impl SessionStore {
             match store.load() {
                 Ok(snapshot) => {
                     let recoverable = has_unsaved_work(&snapshot);
-                    let newer = latest.as_ref().is_none_or(
-                        |(_, current, current_recoverable): &(Self, SessionSnapshot, bool)| {
-                            (recoverable, snapshot.saved_at_ms, snapshot.generation)
-                                > (
-                                    *current_recoverable,
-                                    current.saved_at_ms,
-                                    current.generation,
-                                )
-                        },
+                    let rank = (
+                        recoverable,
+                        store.is_marked_open() && abandoned::has_text_to_miss(&snapshot),
+                        snapshot.saved_at_ms,
+                        snapshot.generation,
                     );
-                    if newer {
-                        latest = Some((store, snapshot, recoverable));
+                    if latest.as_ref().is_none_or(|(_, _, best)| rank > *best) {
+                        latest = Some((store, snapshot, rank));
                     }
                 }
                 Err(error) => last_error = Some(error),
@@ -626,6 +661,9 @@ impl SessionStore {
             self.claim_for_editor(&directory)?,
             "another Red window owns this recovery session"
         );
+        if let Err(error) = self.mark_open() {
+            crate::log!("Could not note that the session is open: {error}");
+        }
         let claim = directory.create(".snapshot.lock", Creation::Lock)?;
         let _lock = WorkspaceLock::try_claim(claim)?
             .ok_or_else(|| anyhow::anyhow!("session snapshot is being updated, try again"))?;
@@ -2163,6 +2201,7 @@ mod tests {
         SessionSnapshot {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,
+            workspace_generation: None,
             cwd: "/workspace".to_string(),
             saved_at_ms: 1,
             buffers: vec![SessionBufferSnapshot {

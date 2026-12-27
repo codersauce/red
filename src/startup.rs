@@ -69,7 +69,12 @@ pub async fn prepare_configured_editor(
     };
     let workspace = std::env::current_dir()?.canonicalize()?;
     let mut workspace_session = WorkspaceSession::new(&Config::config_dir(), workspace);
-    let workspace_snapshot = if !args.resume && args.files.is_empty() {
+    let workspace_snapshot = if let Some(resumed) = &resumed_session {
+        if let Err(error) = workspace_session.claim_for_resume(resumed) {
+            eprintln!("Could not claim the workspace session: {error}");
+        }
+        None
+    } else if args.files.is_empty() {
         match workspace_session.claim_and_load() {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -78,11 +83,6 @@ pub async fn prepare_configured_editor(
             }
         }
     } else {
-        if args.resume {
-            if let Err(error) = workspace_session.claim() {
-                eprintln!("Could not claim the workspace session: {error}");
-            }
-        }
         None
     };
     loaded.config.startup_session_resumed |= workspace_snapshot.is_some();
@@ -153,10 +153,12 @@ pub async fn prepare_configured_editor(
         editor.enable_update_checks(Config::path("cache/updates"));
     }
     editor.set_session_store(session_store);
+    let unsaved_work = crate::session::cleanup::start(session_root);
     if left_unsaved_work {
-        editor.report_unsaved_detached_work();
+        editor.report_unsaved_work();
+    } else if !args.resume {
+        editor.unsaved_work = Some(unsaved_work);
     }
-    crate::session::cleanup::start(session_root);
 
     Ok(editor)
 }

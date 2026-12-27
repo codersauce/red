@@ -375,3 +375,45 @@ fn a_deleted_start_folder_is_only_an_error() {
     terminal.keys(":q!\r");
     assert!(terminal.end().success());
 }
+
+#[test]
+fn a_start_after_a_lost_session_says_how_to_get_its_text_back() {
+    // Red may move the cursor over a space instead of writing it.
+    const HINT: &str = "--resume`";
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("a.txt");
+    std::fs::write(&file, "one\n").unwrap();
+    let edit = |terminal: &mut Terminal| {
+        terminal.keys("iunsaved ");
+        terminal.leave_insert_mode();
+    };
+
+    let mut quit = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+    edit(&mut quit);
+    quit.keys(":q!\r");
+    assert!(quit.end().success());
+
+    // Something ends this one from outside, so its text is not discarded.
+    let mut lost = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+    edit(&mut lost);
+    kill(Pid::from_raw(lost.red.id() as i32), Signal::SIGTERM).unwrap();
+    lost.end();
+    assert!(!lost.wrote(HINT), "the user has discarded that text");
+
+    let mut next = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+    next.wait_for("the hint", |terminal| terminal.wrote(HINT));
+    next.keys(":q\r");
+    assert!(next.end().success());
+
+    let mut resumed = Terminal::start(home.path(), folder.path(), &["--resume"]);
+    resumed.keys(":wq\r");
+    assert!(resumed.end().success());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "unsaved one\n");
+
+    let mut last = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+    edit(&mut last);
+    last.keys(":q!\r");
+    assert!(last.end().success());
+    assert!(!last.wrote(HINT), "nothing is left to bring back");
+}

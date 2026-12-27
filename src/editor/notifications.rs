@@ -283,14 +283,35 @@ impl Editor {
         self.set_notification_message(Severity::Error, Some(message.to_owned()));
     }
 
-    /// Says how to open what the last owner of this detached session didn't save.
-    pub(crate) fn report_unsaved_detached_work(&mut self) {
-        let message = "`red --resume` opens the unsaved work of the last session.";
-        let notice = Notice::new(NotificationSource::Editor, Severity::Warning, message)
-            .with_key("session:unsaved");
+    /// Reports unsaved work of an earlier session once the background check has found some.
+    pub(super) fn poll_unsaved_work(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(result) = self.unsaved_work.as_ref().map(|found| found.try_recv()) else {
+            return false;
+        };
+        if result != Err(TryRecvError::Empty) {
+            self.unsaved_work = None;
+        }
+        if result.is_ok() {
+            self.report_unsaved_work();
+        }
+        result.is_ok()
+    }
+
+    /// Says how to open what an earlier session didn't save.
+    pub(crate) fn report_unsaved_work(&mut self) {
+        let program = if self.native_window { "revide" } else { "red" };
+        // Short enough for the bottom line of a terminal with 80 columns.
+        let message = format!("`{program} --resume` brings back unsaved text.");
+        let notice = Notice::new(
+            NotificationSource::Editor,
+            Severity::Warning,
+            message.as_str(),
+        )
+        .with_key("session:unsaved");
         if let Err(error) = self.publish_notification(notice) {
             log!("could not retain the resume notice: {error}");
-            self.notification_fallback = Some(message.to_owned());
+            self.notification_fallback = Some(message);
         }
     }
 
@@ -1035,6 +1056,32 @@ mod tests {
             relative_notice_age(now - Duration::from_secs(3 * 24 * 60 * 60), now).as_deref(),
             Some("3d ago")
         );
+    }
+
+    #[test]
+    fn unsaved_work_is_reported_once_with_the_command_of_this_program() {
+        for (native_window, command) in [(false, "`red --resume`"), (true, "`revide --resume`")] {
+            let mut editor = editor(80, 24);
+            editor.native_window = native_window;
+            let (found, unsaved_work) = std::sync::mpsc::channel();
+            editor.unsaved_work = Some(unsaved_work);
+            assert!(!editor.poll_unsaved_work(), "the check still runs");
+
+            found.send(()).unwrap();
+            assert!(editor.poll_unsaved_work());
+            assert!(!editor.poll_unsaved_work());
+            let reported: Vec<_> = editor
+                .notifications
+                .records()
+                .filter(|record| record.content.summary.contains(command))
+                .collect();
+            assert_eq!(reported.len(), 1);
+        }
+
+        let mut editor = editor(80, 24);
+        editor.unsaved_work = Some(std::sync::mpsc::channel().1);
+        assert!(!editor.poll_unsaved_work(), "the check has found nothing");
+        assert!(editor.unsaved_work.is_none());
     }
 
     #[test]

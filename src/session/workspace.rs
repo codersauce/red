@@ -10,7 +10,10 @@ use sha2::{Digest as _, Sha256};
 
 use crate::private_storage::WorkspaceLock;
 
-use super::{SessionSnapshot, SessionStore, SnapshotWriteDirectory, MAX_SESSION_SNAPSHOT_BYTES};
+use super::{
+    SessionBufferSnapshot, SessionSnapshot, SessionStore, SnapshotWriteDirectory,
+    MAX_SESSION_SNAPSHOT_BYTES,
+};
 
 /// A working directory's last completed editor session, independent of crash recovery.
 pub struct WorkspaceSession {
@@ -18,6 +21,10 @@ pub struct WorkspaceSession {
     workspace: PathBuf,
     owner: String,
     lock: Option<WorkspaceLock>,
+    /// Generation of the saved session that this editor may replace, 0 if there was none.
+    opened: Option<u64>,
+    /// Scratchpads of the saved session that a resumed editor didn't have open.
+    unopened: Vec<SessionBufferSnapshot>,
 }
 
 impl WorkspaceSession {
@@ -40,6 +47,8 @@ impl WorkspaceSession {
             workspace,
             owner,
             lock: None,
+            opened: None,
+            unopened: Vec::new(),
         }
     }
 
@@ -87,23 +96,57 @@ impl WorkspaceSession {
         if !self.claim()? {
             return Ok(None);
         }
-        let mut snapshot = match self.store().and_then(|store| self.load(&store)) {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                // A legacy fallback may still open the editor, but it cannot
-                // replace a workspace snapshot it could not load.
-                self.lock = None;
-                return Err(error);
-            }
-        };
+        let mut snapshot = self.load_claimed()?;
+        self.opened = Some(snapshot.as_ref().map_or(0, |snapshot| snapshot.generation));
         if let Some(snapshot) = &mut snapshot {
             refresh_workspace_files(snapshot);
         }
         Ok(snapshot)
     }
 
-    /// Claims the workspace without loading its saved view, for an explicit recovery.
-    pub fn claim(&mut self) -> anyhow::Result<bool> {
+    /// Claims the workspace for the editor that brings back `resumed`.
+    ///
+    /// Its quit replaces the saved session. If the lost editor didn't have that session
+    /// open, nobody would miss the scratchpads in it until they are gone, so they stay.
+    pub fn claim_for_resume(&mut self, resumed: &SessionSnapshot) -> anyhow::Result<()> {
+        if !self.claim()? {
+            return Ok(());
+        }
+        let saved = self.load_claimed()?;
+        let generation = saved.as_ref().map_or(0, |saved| saved.generation);
+        if resumed.workspace_generation != Some(generation) {
+            self.unopened = saved
+                .into_iter()
+                .flat_map(|saved| saved.buffers)
+                .filter(|saved| {
+                    is_filled_scratchpad(saved)
+                        && !resumed.buffers.iter().any(|buffer| {
+                            is_filled_scratchpad(buffer) && buffer.contents == saved.contents
+                        })
+                })
+                .collect();
+        }
+        // After another crash, the next resume has to look for them again.
+        self.opened = self.unopened.is_empty().then_some(generation);
+        Ok(())
+    }
+
+    /// The saved session that this editor may replace, for its recovery snapshots.
+    pub(crate) fn opened_generation(&self) -> Option<u64> {
+        self.opened
+    }
+
+    fn load_claimed(&mut self) -> anyhow::Result<Option<SessionSnapshot>> {
+        let loaded = self.store().and_then(|store| self.load(&store));
+        if loaded.is_err() {
+            // The editor still opens, but it cannot replace a workspace snapshot it could
+            // not load.
+            self.lock = None;
+        }
+        loaded
+    }
+
+    pub(crate) fn claim(&mut self) -> anyhow::Result<bool> {
         if self.lock.is_none() {
             self.lock = Self::try_lock(&self.store()?)?;
         }
@@ -147,30 +190,44 @@ impl WorkspaceSession {
     ) -> anyhow::Result<()> {
         let store = self.store()?;
         let _lock;
-        if !self.owns_workspace() {
+        if self.owns_workspace() {
+            add_scratchpads(&mut snapshot, self.unopened.iter().cloned())?;
+        } else {
             // File-argument launches and parallel editors may contribute new
             // scratchpads, but must leave the saved workspace's layout intact.
             _lock =
                 Self::try_lock(&store)?.context("another Red window is using this workspace")?;
             if let Some(mut existing) = self.load(&store)?.or_else(legacy_snapshot) {
-                let mut last_index = existing.buffers.iter().map(|buffer| buffer.index).max();
-                for mut buffer in snapshot.buffers.into_iter().filter(|buffer| {
-                    buffer.path.is_none()
-                        && buffer.directory.is_none()
-                        && (buffer.dirty || !matches!(buffer.contents.as_str(), "" | "\n"))
-                }) {
-                    buffer.index = match last_index {
-                        Some(index) => index.checked_add(1).context("too many saved buffers")?,
-                        None => 0,
-                    };
-                    last_index = Some(buffer.index);
-                    existing.buffers.push(buffer);
-                }
+                let scratchpads = snapshot.buffers.into_iter().filter(is_filled_scratchpad);
+                add_scratchpads(&mut existing, scratchpads)?;
                 snapshot = existing;
             }
         }
         store.write(&mut snapshot)
     }
+}
+
+fn is_filled_scratchpad(buffer: &SessionBufferSnapshot) -> bool {
+    buffer.path.is_none()
+        && buffer.directory.is_none()
+        && (buffer.dirty || !matches!(buffer.contents.as_str(), "" | "\n"))
+}
+
+/// Adds buffers without changing the layout of `snapshot`.
+fn add_scratchpads(
+    snapshot: &mut SessionSnapshot,
+    scratchpads: impl Iterator<Item = SessionBufferSnapshot>,
+) -> anyhow::Result<()> {
+    let mut last_index = snapshot.buffers.iter().map(|buffer| buffer.index).max();
+    for mut buffer in scratchpads {
+        buffer.index = match last_index {
+            Some(index) => index.checked_add(1).context("too many saved buffers")?,
+            None => 0,
+        };
+        last_index = Some(buffer.index);
+        snapshot.buffers.push(buffer);
+    }
+    Ok(())
 }
 
 /// Reopens named files from disk and retains their undo trees only when the

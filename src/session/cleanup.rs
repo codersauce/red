@@ -3,15 +3,16 @@
 use std::{
     fs, io,
     path::Path,
+    sync::mpsc,
     time::{Duration, SystemTime},
 };
 
 use super::{
-    generation, has_unsaved_work, Creation, SessionStore, SnapshotWriteDirectory, LATEST, PREVIOUS,
+    generation, has_unsaved_work, Creation, SessionStore, SnapshotWriteDirectory, EDITOR_LOCK,
+    LATEST, PREVIOUS,
 };
 use crate::private_storage::WorkspaceLock;
 
-const EDITOR_LOCK: &str = "editor.lock";
 const SNAPSHOT_LOCK: &str = ".snapshot.lock";
 /// Finished sessions that stay, newest first.
 const KEEP: usize = 20;
@@ -19,11 +20,17 @@ const KEEP: usize = 20;
 /// editor still runs. Its folder has to be untouched for this long.
 const UNCLAIMED_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Deletes old recovery folders in the background.
-pub(crate) fn start(root: std::path::PathBuf) {
+/// Looks through the recovery folders in the background and deletes old ones. The receiver
+/// gets a message if an editor crashed and left text that can be resumed.
+pub(crate) fn start(root: std::path::PathBuf) -> mpsc::Receiver<()> {
+    let (found, unsaved_work) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("session-cleanup".into())
         .spawn(move || {
+            if super::abandoned::has_unsaved_work(&root) {
+                // Nobody waits for this if the editor was started to resume.
+                _ = found.send(());
+            }
             if let Err(error) = delete_old(&root, KEEP, SystemTime::now()) {
                 crate::log!("Could not delete old session folders: {error}");
             }
@@ -31,6 +38,7 @@ pub(crate) fn start(root: std::path::PathBuf) {
     if let Err(error) = spawned {
         crate::log!("Could not start the session cleanup: {error}");
     }
+    unsaved_work
 }
 
 /// A folder is deleted only if all of this holds:
