@@ -28,13 +28,11 @@ Open a file and start editing, without configuration. Bring Codex or Claude Code
 
 </div>
 
-<!-- current-release: 0.17.0 -->
+<!-- current-release: 0.18.0 -->
 The current documented release is
-[v0.17.0](https://github.com/codersauce/red/releases/tag/v0.17.0).
+[v0.18.0](https://github.com/codersauce/red/releases/tag/v0.18.0).
 
 ![Red with a project tree, a Rust file and a terminal that has just passed its tests](docs/images/editor-overview.jpg)
-
-<sub>Terminal windows are coming in the next release.</sub>
 
 **Desktop preview** — [Download Revide](https://github.com/codersauce/red/releases/latest)
 for macOS (Apple Silicon or Intel), Windows x64 or Linux x86_64. Revide opens Red
@@ -49,17 +47,25 @@ Codex and Claude Code can edit through Red's own buffers. The change appears in 
 open file, your cursor stays where you left it, and `u` takes the edit back. Press
 `Alt-f` in the Agent pane to follow each edit as it lands.
 
-**Coming in the next release:** the agent can run builds, tests and servers in a
-terminal below your file. You see the failure, the fix and the second try.
+The agent can also run builds, tests and servers in a terminal below your file.
+You see the failure, the fix and the second try.
 `Ctrl-w Enter` gives you control. This isn't available on Windows yet.
 
 ![An agent fixing a function in Red after a failed test, with the terminal below saying that the tests passed on try 2](docs/images/agent-workflow.jpg)
 
+### Tell the editor what you want
+
+Press `Alt-g` and ask Flare in your own words: "put a terminal on the right",
+"comment out the main function" or "where is the status line?". It does it, shows
+you or names the key, and `u` takes back what it did. It asks before it saves or
+throws something away. Flare needs Codex or Claude Code, and `disable_ai = true`
+turns it off. See [Asking the editor](docs/GETTING_STARTED.md#asking-the-editor).
+
 ### Show the problem instead of describing it
 
-**Coming in the next release:** paste a screenshot into your message with
-`Ctrl-v`. The conversation shows the pictures that you send and the ones that the
-agent opens. See [Images](docs/AGENT_WORKFLOW.md#images).
+Paste a screenshot into your message with `Ctrl-v`. The conversation shows the
+pictures that you send and the ones that the agent opens. See
+[Images](docs/AGENT_WORKFLOW.md#images).
 
 ![A screenshot of a misplaced button in the Agent pane, with the agent explaining what is wrong](docs/images/agent-pictures.jpg)
 
@@ -69,8 +75,8 @@ Tables line up, link addresses stay out of the way and pictures appear in the
 text. Move onto a line to edit its source. `gx` follows a link, also to a heading
 or a line of code.
 
-**Coming in the next release:** Red draws 15 kinds of Mermaid diagram as text, in
-Markdown files and in the agent's replies. See the [Markdown guide](docs/MARKDOWN.md).
+Red also draws 15 kinds of Mermaid diagram as text, in Markdown files and in the
+agent's replies. See the [Markdown guide](docs/MARKDOWN.md).
 
 ![A Markdown file in Red with a chart, a flowchart drawn from Mermaid and an aligned table](docs/images/markdown.jpg)
 
@@ -104,9 +110,11 @@ language server. Start with `Space e e` or read the [explore guide](docs/EXPLORE
 - **[Plugins in Lua](#plugins-and-themes)** with an author SDK, tests and a
   disposable editor to try them in.
 
-**Also coming in the next release:** your own terminals with `Ctrl-w t`, Vim's
-`Ctrl-w`, `Ctrl-u`, `Ctrl-r` and `Ctrl-c` in Insert mode, and `:LspRestart` for a
-language server that is stuck.
+**Since 0.18:** your own terminals with `Ctrl-w t`, Vim's
+`Ctrl-w`, `Ctrl-u`, `Ctrl-r` and `Ctrl-c` in Insert mode, `:LspRestart` for a
+language server that is stuck, and `:blood`, which spills blood over the page.
+It flashes red quickly, and `calm_blood = true` makes it calmer.
+Terminals aren't in Revide or the Nix package yet.
 
 See the [latest release notes](https://github.com/codersauce/red/releases/latest)
 or the [complete changelog](CHANGELOG.md). In Red, `:whats-new` shows the notes for
@@ -175,7 +183,7 @@ Both packages provide the `red-editor` command.
 To pin a release or choose another directory:
 
 ```shell
-RED_VERSION=0.17.0 RED_INSTALL_DIR="$HOME/bin" \
+RED_VERSION=0.18.0 RED_INSTALL_DIR="$HOME/bin" \
   sh -c "$(curl --proto '=https' --tlsv1.2 -fsSL https://getred.dev/install.sh)"
 ```
 
