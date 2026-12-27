@@ -407,6 +407,9 @@ impl Editor {
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
         if self.current_buffer().directory.is_some() {
+            // An operator such as `d` has started and would wait for its motion forever.
+            self.file_vim.cancel_pending();
+            self.waiting_command = None;
             self.set_legacy_message(Some("Directory buffers are read-only".into()));
             return Ok(());
         }

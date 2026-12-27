@@ -102,6 +102,9 @@
 (needs_clause (brace_list [(identifier) (raw_identifier)] @type))
 (fails_clause (brace_list [(identifier) (raw_identifier)] @type))
 (fails_clause (path) @type)
+; `provide { app.Host } { … }`. A lowercase name in the list is a variable.
+((provide_expr (primary (path) @type))
+  (#match? @type "(^|\\.)[A-Z][A-Za-z0-9_]*$"))
 (type_path) @type
 (type_parameter name: [(identifier) (raw_identifier)] @type)
 (scalar_type) @type.builtin

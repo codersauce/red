@@ -14387,10 +14387,13 @@ impl Editor {
                             serde_json::Value::Object(ref obj) => Some(obj),
                             _ => None,
                         };
-                        return definition.map_or_else(
-                            || Some(Action::PrintWarning("No definition found".to_string())),
-                            |definition| self.go_to_definition(definition),
-                        );
+                        return match definition {
+                            Some(definition) => self.go_to_definition(definition),
+                            None => {
+                                let source = msg.request.as_ref().and_then(|it| it.source.as_ref());
+                                Some(self.no_definition(source))
+                            }
+                        };
                     }
 
                     if method == "textDocument/hover" {

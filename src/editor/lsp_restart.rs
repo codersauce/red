@@ -1,7 +1,8 @@
 //! `:LspRestart`, and the notice when a server keeps reporting the same problem.
 
 use super::*;
-use crate::lsp::{ServerRoute, StderrProblem};
+use crate::lsp::{LspRequestSource, ServerRoute, StderrProblem};
+use crate::notification::AttentionPolicy;
 
 /// The notification key of everything a server keeps writing to stderr.
 pub(super) fn problem_key(client_key: &str) -> String {
@@ -161,6 +162,42 @@ impl Editor {
             self.resolve_issue(&NotificationSource::Editor, &key);
             return;
         };
+        let (name, short) = self.server_name_and_line(client_key, line);
+        let summary = format!(":LspRestart {name} · {name} lsp keeps reporting: {short}");
+        let details = format!(
+            "The {name} language server has written this after every recent edit, so its answers may be out of date:\n\n{line}\n\n`:LspRestart {name}` starts it again. The messages of all servers are in the log."
+        );
+        self.report_issue_details(key, &summary, &details);
+    }
+
+    /// Says that there is no definition, and why if the server reports a problem. A server
+    /// that could not load the project answers every question with nothing.
+    pub(super) fn no_definition(&mut self, server: Option<&LspRequestSource>) -> Action {
+        let mut message = "No definition found".to_string();
+        let problem =
+            server.and_then(|server| Some((&server.key, self.lsp.latest_problem(&server.key)?)));
+        if let Some((key, line)) = problem {
+            let (name, short) = self.server_name_and_line(key, &line);
+            let details = format!("The {name} language server has written this:\n\n{line}");
+            message = format!("{message} · {name} lsp reports: {short}");
+            // The status line has no room for a long reason, so `:messages` keeps it.
+            let notice = Notice::new(NotificationSource::Editor, Severity::Warning, &message)
+                .with_details(details)
+                .with_key(format!("lsp:no-definition:{key}"))
+                .with_attention(AttentionPolicy::Quiet);
+            if let Err(error) = self.publish_notification(notice) {
+                log!("could not retain why there is no definition: {error}");
+            }
+        }
+        Action::PrintWarning(message)
+    }
+
+    /// The configured name of a server, and its line without that name.
+    fn server_name_and_line<'a>(
+        &'a self,
+        client_key: &'a str,
+        line: &'a str,
+    ) -> (&'a str, &'a str) {
         let name = self
             .config
             .lsp
@@ -177,12 +214,8 @@ impl Editor {
         let short = [format!("{name} lsp:"), format!("{name}:")]
             .iter()
             .find_map(|prefix| line.strip_prefix(prefix.as_str()))
-            .map_or(line.as_str(), str::trim_start);
-        let summary = format!(":LspRestart {name} · {name} lsp keeps reporting: {short}");
-        let details = format!(
-            "The {name} language server has written this after every recent edit, so its answers may be out of date:\n\n{line}\n\n`:LspRestart {name}` starts it again. The messages of all servers are in the log."
-        );
-        self.report_issue_details(key, &summary, &details);
+            .map_or(line, str::trim_start);
+        (name, short)
     }
 }
 
@@ -651,6 +684,47 @@ mod tests {
             session.command("LspRestart").await;
             assert!(session.message().contains("disabled"));
             assert_eq!(session.events(), Vec::<Value>::new());
+        }
+
+        #[tokio::test]
+        async fn an_empty_answer_comes_with_the_problem_that_the_server_reports() {
+            let files = [("a.restart", "one\n")];
+            let mut session = Session::new(&["alpha"], &files);
+            session.switch("alpha.problem", "discover failed: no lock file");
+            session.editor.ensure_buffer_lsp_opened(0).await.unwrap();
+            let key = session
+                .editor
+                .lsp
+                .servers_for_file(&session.path("a.restart"))[0]
+                .key
+                .clone();
+            session
+                .until(|editor| editor.lsp.latest_problem(&key).is_some())
+                .await;
+
+            session.run(Action::GoToDefinition).await;
+            session.until(|editor| editor.last_error.is_some()).await;
+            let message = session.editor.last_error.take().unwrap();
+            let expected = "No definition found · alpha lsp reports: discover failed: no lock file";
+            assert!(message.starts_with(expected), "{message}");
+            let kept = session.editor.notifications.records().last().unwrap();
+            assert_eq!(kept.content.summary, message);
+            let details = kept.content.details.as_deref().unwrap();
+            assert!(
+                details.contains("discover failed: no lock file"),
+                "{details}"
+            );
+            assert!(!kept.needs_acknowledgment(std::time::Instant::now()));
+
+            // A new process that loads the project has nothing to report.
+            fs::remove_file(session.root.path().join("alpha.problem")).unwrap();
+            session.command("LspRestart").await;
+            session.restarted("alpha").await;
+            session.editor.last_error = None;
+            session.run(Action::GoToDefinition).await;
+            session.until(|editor| editor.last_error.is_some()).await;
+            let message = session.editor.last_error.take();
+            assert_eq!(message.as_deref(), Some("No definition found"));
         }
 
         #[tokio::test]
