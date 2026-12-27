@@ -1,12 +1,12 @@
 {
-    "version": "0.16.3",
+    "version": "0.18.0",
     "description": "Modal terminal text editor with built-in Husk plugins",
     "homepage": "https://getred.dev",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/codersauce/red/releases/download/v0.16.3/red-x86_64-pc-windows-msvc.zip",
-            "hash": "e5041d517a1ebb70a0c445bf76c5fbab299434520d104a19cbaa019680a797d0"
+            "url": "https://github.com/codersauce/red/releases/download/v0.18.0/red-x86_64-pc-windows-msvc.zip",
+            "hash": "aae586f1b0e2c6ea916e2744e7794aa9d5d643769c589080073b353fca70b184"
         }
     },
     "bin": [
