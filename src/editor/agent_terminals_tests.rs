@@ -20,7 +20,7 @@ pub(in crate::editor) type Reply = oneshot::Receiver<Result<Value, String>>;
 pub(in crate::editor) struct Harness {
     pub(in crate::editor) editor: Editor,
     pub(in crate::editor) script: Script,
-    turn: TurnId,
+    pub(in crate::editor) turn: TurnId,
     pub(in crate::editor) cancelled: Arc<AtomicBool>,
     root: tempfile::TempDir,
     pub(in crate::editor) now: Instant,

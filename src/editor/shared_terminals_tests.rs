@@ -5,7 +5,16 @@ use super::{
     },
     *,
 };
-use crate::clipboard::MemoryClipboardProvider;
+use crate::{
+    agent_backend::{
+        backend::AgentError,
+        events::{Completion, Delivery, Failure, FailureCause, TurnEnd, TurnEventKind},
+        ids::TurnId,
+        testing::Call,
+    },
+    clipboard::MemoryClipboardProvider,
+    plugin::host::ACTION_DISPATCHER,
+};
 
 const WIDTH: usize = 130;
 /// Rounds of 5 ms to wait for something. Only a test that fails needs all of them, so there
@@ -18,6 +27,7 @@ struct Shell {
     screen: RenderBuffer,
     runtime: Runtime,
     id: BufferId,
+    turn: Option<(SessionId, TurnId)>,
 }
 
 impl Shell {
@@ -35,6 +45,7 @@ impl Shell {
             screen,
             runtime: Runtime::new(),
             id,
+            turn: None,
         };
         shell
             .until(|s| s.pane().is_idle() && s.pane().session.position().cursor.1 > 0)
@@ -145,6 +156,109 @@ impl Shell {
             .editor
             .share_terminal(self.id, SESSION, TerminalAccess::Run)
             .unwrap();
+    }
+
+    /// Ends the turn that the harness began, so that the pane's conversation can begin.
+    fn begin_conversation(&mut self) {
+        while ACTION_DISPATCHER.try_recv_request().is_some() {}
+        let editor = &mut self.h.editor;
+        editor.agent_manager.finish_turn(SESSION);
+        let created = json!({"session_id": SESSION});
+        editor.agent_pane.observe("agent:session_created", &created);
+        self.h.script.open_session();
+    }
+
+    /// Does what the pane or a plugin asks for, until nothing is left to do.
+    async fn settle(&mut self) {
+        for _ in 0..4 {
+            let editor = &mut self.h.editor;
+            let done = editor.service_background(&mut self.screen, &mut self.runtime);
+            done.await.unwrap();
+        }
+    }
+
+    async fn ask(&mut self, request: PluginRequest) {
+        ACTION_DISPATCHER.send_request(request);
+        self.settle().await;
+    }
+
+    async fn submit(&mut self, text: &str) {
+        let (text, transcript) = (text.to_string(), String::new());
+        self.ask(PluginRequest::AgentSubmit { text, transcript })
+            .await;
+    }
+
+    async fn send_queued(&mut self) {
+        let transcript = String::new();
+        self.ask(PluginRequest::AgentSendQueued { transcript })
+            .await;
+    }
+
+    async fn resolve(&mut self, choice: &str) {
+        let (choice, transcript) = (choice.to_string(), String::new());
+        self.ask(PluginRequest::AgentResolveInterruption { choice, transcript })
+            .await;
+    }
+
+    /// The one message that went out since the last call: its conversation, text and context.
+    fn sent(&mut self) -> (SessionId, String, String) {
+        let calls = self.h.script.take_calls();
+        let mut prompts = calls.into_iter().filter_map(|call| match call {
+            Call::Prompt {
+                session,
+                turn,
+                prompt,
+            } => Some((session, turn, prompt)),
+            _ => None,
+        });
+        let (session, turn, prompt) = prompts.next().expect("nothing was sent");
+        assert!(prompts.next().is_none());
+        self.h.turn = turn;
+        self.turn = Some((session.clone(), turn));
+        (session, prompt.text, prompt.context.unwrap().text)
+    }
+
+    /// Whether the message that went out has this text, and the terminal's text with it.
+    fn sent_with_terminal(&mut self, text: &str) -> bool {
+        let (_, sent, context) = self.sent();
+        assert!(sent.contains(text), "{sent}");
+        let has_name = context.contains("@shell");
+        assert_eq!(has_name, context.contains("\nsesame"), "{context}");
+        has_name
+    }
+
+    async fn end_turn(&mut self, end: TurnEnd) {
+        let (session, turn) = self.turn.take().unwrap();
+        self.h
+            .script
+            .emit_turn(&session, turn, TurnEventKind::End(end));
+        self.settle().await;
+    }
+
+    async fn complete(&mut self) {
+        self.end_turn(TurnEnd::Completed(Completion::EndTurn)).await;
+    }
+
+    async fn break_off(&mut self) {
+        self.end_turn(TurnEnd::Failed(Failure {
+            message: "broken".into(),
+            cause: FailureCause::Agent,
+            delivery: Delivery::Accepted,
+        }))
+        .await;
+    }
+
+    fn is_readable(&mut self) -> bool {
+        self.pane().is_shared_with(SESSION).is_some()
+    }
+
+    fn decline(&mut self) {
+        let entry = (SESSION.to_string(), self.id);
+        self.h.editor.shared_terminals.declined.push(entry);
+    }
+
+    fn is_declined(&mut self) -> bool {
+        !self.h.editor.shared_terminals.declined.is_empty()
     }
 
     async fn take_back(&mut self) {
@@ -284,7 +398,7 @@ async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
     let mut again = s.request("read");
     assert_eq!(answer(&mut again)["declined"], true);
     assert!(!s.h.editor.agent_edit_decisions.is_waiting());
-    s.h.editor.note_terminal_mentions("go on");
+    s.h.editor.allow_terminal_requests();
     let mut again = s.request("read");
     assert!(again.try_recv().is_err());
     assert!(s.h.editor.agent_edit_decisions.is_waiting());
@@ -292,22 +406,197 @@ async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
 
 #[tokio::test]
 async fn a_message_that_was_not_taken_shares_nothing() {
-    let mut s = Shell::new().await;
-    let submit = |s: &mut Shell, text: &str| {
-        s.h.editor
-            .handle_agent_pane_request(PluginRequest::AgentSubmit {
-                text: text.into(),
-                transcript: String::new(),
-            });
-    };
-    // One waits for the conversation and the others wait behind it.
-    for _ in 0..=crate::editor::agent_pane::MAX_QUEUED_PROMPTS {
-        submit(&mut s, "go on");
+    let mut s = in_conversation().await;
+    for _ in 0..crate::editor::agent_pane::MAX_QUEUED_PROMPTS {
+        s.submit("go on").await;
     }
-    submit(&mut s, "look at @shell");
+    s.decline();
+    s.submit("look at @shell").await;
     let message = s.h.editor.last_error.clone().unwrap_or_default();
     assert_eq!(message, "Agent follow-up queue is full");
-    assert_eq!(s.h.editor.share_mentioned_terminals(SESSION), "");
+    assert!(s.is_declined());
+    s.ask(PluginRequest::AgentDiscardQueued).await;
+    s.submit("look at @shell").await;
+    assert!(s.is_declined() && !s.is_readable());
+    s.complete().await;
+    assert!(s.sent_with_terminal("look at @shell"));
+    assert!(s.is_readable() && !s.is_declined());
+}
+
+#[tokio::test]
+async fn a_terminal_can_be_taken_back_before_the_message_that_names_it_is_sent() {
+    let mut s = in_conversation().await;
+    s.submit("look at @shell").await;
+    for expected in ["no longer shares @shell", "mention @shell to share it"] {
+        s.take_back().await;
+        let message = s.h.editor.last_error.clone().unwrap_or_default();
+        assert!(message.contains(expected), "{message}");
+    }
+    s.complete().await;
+    assert!(!s.sent_with_terminal("look at @shell"));
+    assert!(!s.is_readable());
+}
+
+/// A shell with some text, and a conversation whose first turn runs.
+async fn in_conversation() -> Shell {
+    let mut s = Shell::new().await;
+    s.type_text("echo sesame\n");
+    s.until(|s| s.text().contains("\nsesame") && s.pane().is_idle())
+        .await;
+    s.begin_conversation();
+    s.submit("begin").await;
+    assert!(!s.sent_with_terminal("begin"));
+    s
+}
+
+#[tokio::test]
+async fn a_waiting_message_shares_only_when_it_is_sent() {
+    let mut s = in_conversation().await;
+    s.submit("go on").await;
+    s.submit("what went wrong in @shell?").await;
+    s.complete().await;
+    assert!(!s.sent_with_terminal("go on"));
+    assert!(!s.is_readable());
+    let error = s.read().try_recv().unwrap().unwrap_err();
+    assert!(error.contains("request_terminal"), "{error}");
+
+    s.complete().await;
+    assert!(s.sent_with_terminal("what went wrong"));
+    let mut read = s.read();
+    assert!(answer(&mut read)["output"].to_string().contains("sesame"));
+    // It stays readable in later turns, until the user takes it back.
+    s.complete().await;
+    s.submit("and now?").await;
+    assert!(!s.sent_with_terminal("and now?"));
+    assert!(s.is_readable());
+    s.take_back().await;
+    assert!(!s.is_readable());
+}
+
+#[tokio::test]
+async fn a_discarded_message_shares_nothing() {
+    let mut s = in_conversation().await;
+    s.submit("go on").await;
+    s.submit("what went wrong in @shell?").await;
+    s.complete().await;
+    assert!(!s.sent_with_terminal("go on"));
+    s.ask(PluginRequest::AgentDiscardQueued).await;
+    s.complete().await;
+    s.submit("something else").await;
+    assert!(!s.sent_with_terminal("something else"));
+    assert!(!s.is_readable());
+}
+
+#[tokio::test]
+async fn a_terminal_taken_back_is_not_shared_by_an_earlier_message() {
+    let mut s = in_conversation().await;
+    s.submit("look at @shell").await;
+    s.submit("go on").await;
+    s.submit("look at @shell again").await;
+    s.complete().await;
+    assert!(s.sent_with_terminal("look at @shell"));
+    s.take_back().await;
+    s.complete().await;
+    assert!(!s.sent_with_terminal("go on"));
+    s.complete().await;
+    assert!(!s.sent_with_terminal("look at @shell again"));
+    assert!(!s.is_readable());
+    s.submit("look at @shell now").await;
+    s.complete().await;
+    assert!(s.sent_with_terminal("look at @shell now"));
+    assert!(s.is_readable());
+}
+
+#[tokio::test]
+async fn a_declined_request_stays_declined_until_the_users_next_message_is_sent() {
+    let mut s = in_conversation().await;
+    s.decline();
+    s.submit("go on").await;
+    assert!(s.is_declined());
+    s.complete().await;
+    assert!(!s.sent_with_terminal("go on"));
+    assert!(!s.is_declined());
+}
+
+#[tokio::test]
+async fn a_broken_turn_shares_what_its_message_names_only_if_it_is_sent_again() {
+    let mut s = in_conversation().await;
+    for choice in ["retry", "continue", "dismiss"] {
+        s.submit("go on").await;
+        s.submit("what went wrong in @shell?").await;
+        s.break_off().await;
+        s.decline();
+        s.resolve(choice).await;
+        if choice == "dismiss" {
+            s.send_queued().await;
+        } else {
+            assert!(!s.sent_with_terminal(""));
+            assert!(s.is_declined(), "{choice}");
+            s.complete().await;
+        }
+        assert!(!s.sent_with_terminal("go on"));
+        assert!(!s.is_readable(), "{choice}");
+        s.complete().await;
+        assert!(s.sent_with_terminal("what went wrong"));
+        assert!(s.is_readable(), "{choice}");
+        s.take_back().await;
+    }
+
+    // Retry sends the message with its terminal, unless the user took that back.
+    for taken_back in [false, true] {
+        s.complete().await;
+        s.submit("look at @shell").await;
+        assert!(s.sent_with_terminal("look at @shell"));
+        s.break_off().await;
+        if taken_back {
+            s.take_back().await;
+        }
+        s.resolve("retry").await;
+        assert_eq!(s.sent_with_terminal("look at @shell"), !taken_back);
+        assert_eq!(s.is_readable(), !taken_back);
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_did_not_arrive_shares_its_terminal_with_the_new_conversation() {
+    let mut s = in_conversation().await;
+    s.complete().await;
+    s.h.script.fail_next(AgentError::Unavailable("gone".into()));
+    s.submit("look at @shell").await;
+    let (session, _, _) = s.sent();
+    assert_eq!(session.as_str(), SESSION);
+    assert!(!s.is_readable());
+    let created = json!({"session_id": "other"});
+    s.h.editor
+        .agent_pane
+        .observe("agent:session_created", &created);
+    // The test has no agent that could start, so the message waits for the user.
+    s.send_queued().await;
+    let (session, text, context) = s.sent();
+    assert_eq!(session.as_str(), "other");
+    assert!(text.contains("look at @shell") && context.contains("\nsesame"));
+    assert!(!s.is_readable());
+    assert!(s.pane().is_shared_with("other").is_some());
+}
+
+#[tokio::test]
+async fn a_prompt_of_a_plugin_shares_nothing() {
+    let mut s = in_conversation().await;
+    s.submit("look at @shell").await;
+    s.decline();
+    let prompt = PluginRequest::AgentPrompt {
+        session_id: "inline".into(),
+        text: "look at @shell".into(),
+    };
+    s.h.script.take_calls();
+    s.ask(prompt).await;
+    let turn = s.turn.take();
+    assert!(!s.sent_with_terminal("look at @shell"));
+    s.turn = turn;
+    assert!(s.is_declined() && s.pane().share.is_none());
+    s.complete().await;
+    assert!(s.sent_with_terminal("look at @shell"));
+    assert!(s.is_readable());
 }
 
 #[tokio::test]
@@ -316,13 +605,13 @@ async fn a_mention_lets_the_agent_read_and_no_more() {
     s.type_text("echo look\n");
     s.until(|s| s.text().contains("\nlook") && s.pane().is_idle())
         .await;
-    s.h.editor
-        .note_terminal_mentions("what went wrong in @shell?");
-    let note = s.h.editor.share_mentioned_terminals(SESSION);
+    let named = s.h.editor.terminals_named_in("what went wrong in @shell?");
+    let (shared, note) = s.h.editor.terminals_to_share(SESSION, &named);
     assert!(note.contains("@shell") && note.contains("\nlook"), "{note}");
+    assert!(!s.is_readable());
+    s.h.editor.share_named_terminals(SESSION, &shared);
     let message = s.h.editor.last_error.clone().unwrap_or_default();
     assert_eq!(message, "Codex can read @shell");
-    assert!(s.h.editor.share_mentioned_terminals(SESSION).is_empty());
     let mut read = s.read();
     assert!(answer(&mut read)["output"]
         .as_str()

@@ -602,13 +602,18 @@ impl Editor {
         match control {
             None => {
                 let own = self.window_terminal(self.window());
-                let own = own.and_then(|id| self.terminals.pane(id));
-                let own = own.filter(|pane| pane.agent.is_none());
+                let own = own.and_then(|id| Some((id, self.terminals.pane(id)?)));
+                let own = own.filter(|(_, pane)| pane.agent.is_none());
+                let own = own.map(|(id, pane)| (id, pane.name()));
                 let message = match own {
-                    Some(pane) => format!(
-                        "This terminal is yours · mention {} to share it with the agent",
-                        pane.name()
-                    ),
+                    Some((id, name)) if self.agent_pane.forget_terminal(id) => {
+                        format!("Your earlier message no longer shares {name}")
+                    }
+                    Some((_, name)) => {
+                        format!(
+                            "This terminal is yours · mention {name} to share it with the agent"
+                        )
+                    }
                     None => "Only terminals can change hands".to_string(),
                 };
                 self.set_legacy_message(Some(message));

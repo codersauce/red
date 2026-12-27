@@ -6,8 +6,8 @@
 //! them into the existing agent host requests and publishes the pane snapshot.
 
 use super::agent_pane::{
-    AgentInterruptionChoice, AgentPaneEffect, AgentPaneLifecycle, AgentPaneSnapshot,
-    AgentSubmitResult,
+    AgentInterruptionChoice, AgentPaneEffect, AgentPaneLifecycle, AgentPanePrompt,
+    AgentPaneSnapshot, AgentSubmitResult,
 };
 use super::*;
 
@@ -77,6 +77,15 @@ impl AgentPaneHost {
     pub(crate) fn observe(&mut self, event: &str, payload: &Value) {
         self.dirty = true;
         self.effects.extend(self.lifecycle.observe(event, payload));
+    }
+
+    pub(super) fn forget_terminal(&mut self, terminal: BufferId) -> bool {
+        self.lifecycle.forget_terminal(terminal)
+    }
+
+    /// The pane's own message that is being sent, not one of a plugin.
+    pub(super) fn sending(&self, session: &str, text: &str) -> Option<AgentPanePrompt> {
+        self.lifecycle.sending(session, text).cloned()
     }
 
     pub(super) fn unconfirmed_loss(&mut self, session: &str, turn: &str) {
@@ -175,18 +184,14 @@ impl Editor {
     }
 
     pub(super) fn handle_agent_pane_request(&mut self, mut request: PluginRequest) {
-        let mut message = None;
-        match &request {
-            PluginRequest::AgentSubmit { text, .. } => message = Some(text.clone()),
-            PluginRequest::AgentDiscardQueued | PluginRequest::AgentReset { .. } => {
-                self.forget_terminal_mentions();
-            }
-            _ => {}
-        }
+        let terminals = match &request {
+            PluginRequest::AgentSubmit { text, .. } => Some(self.terminals_named_in(text)),
+            _ => None,
+        };
         match self.agent_pane.apply(&mut request) {
             PaneIntentResult::Applied => {
-                if let Some(message) = message {
-                    self.note_terminal_mentions(&message);
+                if let Some(terminals) = terminals {
+                    self.agent_pane.lifecycle.attach_terminals(terminals);
                 }
             }
             PaneIntentResult::QueueFull => self.set_notification_message(
