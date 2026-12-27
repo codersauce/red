@@ -5947,6 +5947,13 @@ mod tests {
             .highlight_for_file(Some("package.blood"), manifest)
             .unwrap();
         assert_token_highlighted(&styles, manifest, "\"hello\"");
+        let provide = "fn main() {\n    provide { red.program.Host, clock } { red.start() }\n}\n";
+        let mut types = Highlighter::new(&theme_with_scopes(&["type"])).unwrap();
+        let styles = types
+            .highlight_for_file(Some("main.blood"), provide)
+            .unwrap();
+        let colored = styles.iter().map(|info| &provide[info.start..info.end]);
+        assert_eq!(colored.collect::<String>(), "red.program.Host");
         let markdown = "~~~blood\nfn one() -> u64 { 1 }\n~~~\n";
         let styles = highlighter.highlight("markdown", markdown).unwrap();
         assert_token_highlighted(&styles, markdown, "fn");
