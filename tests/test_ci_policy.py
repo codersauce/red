@@ -298,7 +298,8 @@ class RunnerPolicyTest(unittest.TestCase):
                             str(output),
                         ],
                         cwd=REPOSITORY_ROOT,
-                        env={**os.environ, **settings, "GITHUB_REPOSITORY": REPOSITORY},
+                        # Don't inherit the branch that this test itself runs on.
+                        env={**os.environ, **settings, "GITHUB_REPOSITORY": REPOSITORY, "GITHUB_HEAD_REF": ""},
                         check=True,
                     )
                     matrix = json.loads(output.read_text().split("matrix=", 1)[1])
