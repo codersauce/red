@@ -262,9 +262,16 @@ impl Shell {
     }
 
     async fn take_back(&mut self) {
+        self.press(KeyCode::Char('w'), KeyModifiers::CONTROL).await;
+        self.press(KeyCode::Enter, KeyModifiers::NONE).await;
+    }
+
+    async fn press(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        let key = Event::Key(KeyEvent::new(code, modifiers));
+        let mode = EventRenderMode::Immediate;
         self.h
             .editor
-            .change_terminal_control(&mut self.screen, &mut self.runtime)
+            .process_editor_event(key, &mut self.screen, &mut self.runtime, mode)
             .await
             .unwrap();
     }
@@ -385,6 +392,14 @@ async fn a_terminal_can_be_taken_back_before_the_message_that_names_it_is_sent()
     s.complete().await;
     assert!(!s.sent_with_terminal("look at @shell"));
     assert!(!s.is_readable());
+
+    // The key also works while the user reads frozen output.
+    s.submit("look at @shell again").await;
+    s.press(KeyCode::Char('w'), KeyModifiers::CONTROL).await;
+    s.press(KeyCode::Char('['), KeyModifiers::NONE).await;
+    s.take_back().await;
+    s.complete().await;
+    assert!(!s.sent_with_terminal("look at @shell again"));
 }
 
 /// A shell with some text, and a conversation whose first turn runs.

@@ -542,7 +542,7 @@ impl Editor {
 
     /// In frozen output, the keys that would start typing return to the program.
     fn frozen_terminal_key(&mut self, event: &Event) -> Option<Option<KeyAction>> {
-        if self.active_terminal_control().is_some()
+        if self.has_control_key()
             && self.mode == Mode::Normal
             && self.active_window_has_keyboard()
             && !self.is_waiting_for_key_sequence()
@@ -685,13 +685,22 @@ impl Editor {
             .unwrap_or_default()
     }
 
+    /// A terminal of the user's own has it even if nothing is shared: a message that waits
+    /// may name it.
+    fn has_control_key(&self) -> bool {
+        let id = self.window_terminal(self.window());
+        let pane = id.and_then(|id| self.terminals.pane(id));
+        let is_own = pane.is_some_and(|pane| pane.agent.is_none());
+        is_own && !self.config.disable_ai || self.active_terminal_control().is_some()
+    }
+
     /// Keys for terminals, and for one that can change hands.
     fn add_control_keys(&self, keys: &mut HashMap<String, KeyAction>) {
         if self.window_terminal(self.window()).is_some() {
             let action = KeyAction::Single(Action::NextTerminal);
             keys.insert("Tab".to_string(), action);
         }
-        if self.active_terminal_control().is_some() {
+        if self.has_control_key() {
             let action = KeyAction::Single(Action::ToggleTerminalControl);
             keys.insert("Enter".to_string(), action);
         }
