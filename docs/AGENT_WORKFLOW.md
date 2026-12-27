@@ -837,10 +837,11 @@ statusline. An agent can list their names, their folders and whether they are
 busy. It sees nothing else until you share one:
 
 - Mention it, as in "why did this fail in @shell?", and the agent can read that
-  terminal, earlier output included. `@terminal` means the one you used last.
+  terminal, earlier output included. `@terminal` means the one you used last. A
+  message that waits in the queue shares it only when it is sent.
 - Say it in words, as in "take over my shell". The agent then asks, and you
   choose **Decline**, **Let it read** or **Hand over**. After you decline, it
-  cannot ask for that terminal again before your next message.
+  cannot ask for that terminal again before your next message is sent.
 
 After **Hand over** the agent runs commands in your shell: as you, with your
 folder and variables, and without a sandbox. It runs one line at a time, only
@@ -851,7 +852,8 @@ the prompt is cancelled but stays in sight.
 
 Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
 back, and what runs in it goes on. The agent can still read it until you press
-Ctrl-w Enter again. Sharing also ends with the conversation. If you replace the
+Ctrl-w Enter again. After that no earlier message shares it, not even one that
+still waits or that you retry. Sharing also ends with the conversation. If you replace the
 shell, as `exec python3` does, the terminal counts as busy and the agent runs
 nothing in it.
 

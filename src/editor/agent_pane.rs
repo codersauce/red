@@ -11,6 +11,8 @@ use std::collections::VecDeque;
 
 use serde::Serialize;
 
+use crate::buffer::BufferId;
+
 /// Longest transcript tail replayed when a conversation continues in a new thread.
 pub const MAX_RECAP_CHARS: usize = 6000;
 /// Most follow-ups the pane may hold while a turn runs or the queue is paused.
@@ -41,6 +43,13 @@ pub struct AgentPanePrompt {
     /// Stable block id the pane uses for the optimistic and committed message.
     pub id: String,
     pub text: String,
+    /// The user's terminals that this message names. The agent may read them once it is
+    /// sent, unless the user takes them back before.
+    #[serde(skip)]
+    pub terminals: Vec<BufferId>,
+    /// The user wrote it, rather than choosing Retry or Continue.
+    #[serde(skip)]
+    pub is_typed: bool,
 }
 
 /// Everything the pane needs to render lifecycle state.
@@ -230,6 +239,44 @@ impl AgentPaneLifecycle {
         self.paused = false;
         self.queue.push_back(prompt);
         (AgentSubmitResult::Accepted, self.advance())
+    }
+
+    /// Notes the user's terminals that the message submitted last names.
+    pub fn attach_terminals(&mut self, terminals: Vec<BufferId>) {
+        // It either waits as the last one or was sent at once.
+        let waiting = self.queue.back_mut().map(|waiting| &mut waiting.prompt);
+        let sent = self.in_flight.as_mut().map(|sent| &mut sent.prompt);
+        if let Some(prompt) = waiting.or(sent) {
+            prompt.terminals = terminals;
+        }
+    }
+
+    /// The user took this terminal back, so no message from before shares it again.
+    /// Returns whether one would have.
+    pub fn forget_terminal(&mut self, terminal: BufferId) -> bool {
+        let mut was_named = false;
+        let waiting = self.queue.iter_mut().map(|waiting| &mut waiting.prompt);
+        let sent = self.in_flight.iter_mut().map(|sent| &mut sent.prompt);
+        let unconfirmed = self
+            .unconfirmed
+            .iter_mut()
+            .map(|(_, sent)| &mut sent.prompt);
+        for prompt in waiting
+            .chain(sent)
+            .chain(unconfirmed)
+            .chain(&mut self.interrupted)
+        {
+            was_named |= prompt.terminals.contains(&terminal);
+            prompt.terminals.retain(|id| *id != terminal);
+        }
+        was_named
+    }
+
+    /// The pane's message that is being sent with this text, if it is one of the pane's.
+    pub fn sending(&self, session_id: &str, wire_text: &str) -> Option<&AgentPanePrompt> {
+        let sent = self.in_flight.as_ref()?;
+        let is_same = self.session_id.as_deref() == Some(session_id) && sent.wire_text == wire_text;
+        is_same.then_some(&sent.prompt)
     }
 
     /// Stops the running turn. Before a session exists it pauses the start.
@@ -590,6 +637,10 @@ impl AgentPaneLifecycle {
         };
         let mut prompt = self.new_prompt(shown);
         prompt.wire_text = Some(wire);
+        prompt.prompt.is_typed = false;
+        if choice == AgentInterruptionChoice::Retry {
+            prompt.prompt.terminals = interrupted.terminals;
+        }
         self.queue.push_front(prompt);
         self.paused = false;
         self.advance()
@@ -877,6 +928,8 @@ impl AgentPaneLifecycle {
             prompt: AgentPanePrompt {
                 id: format!("prompt:{}", self.next_prompt),
                 text,
+                terminals: Vec::new(),
+                is_typed: true,
             },
             wire_text: None,
             prior_tail: None,

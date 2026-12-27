@@ -10385,8 +10385,7 @@ impl Editor {
                         .as_str()
                         .unwrap_or("red-buffer://active")
                         .to_string();
-                    let mut context = context["text"].as_str().unwrap_or_default().to_string();
-                    context.push_str(&self.share_mentioned_terminals(&session_id));
+                    let context = context["text"].as_str().unwrap_or_default().to_string();
                     needs_render |= self
                         .dispatch_agent_prompt(runtime, session_id, text, Some((uri, context)))
                         .await?;

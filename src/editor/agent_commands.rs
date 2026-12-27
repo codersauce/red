@@ -82,6 +82,14 @@ impl Editor {
         self.agent_manager.mark_session_active(session_id.clone());
         self.agent_manager.record_turn_start(session_id.clone());
         self.panel_manager.images_mut().settle(&text);
+        let pane_prompt = self.agent_pane.sending(&session_id, &text);
+        let mut context = context;
+        let mut shared = Vec::new();
+        if let (Some(prompt), Some((_, context))) = (&pane_prompt, &mut context) {
+            let note;
+            (shared, note) = self.terminals_to_share(&session_id, &prompt.terminals);
+            context.push_str(&note);
+        }
         let prompt = Prompt {
             text: text.clone(),
             context: context.map(|(uri, text)| EditorContext { uri, text }),
@@ -99,7 +107,12 @@ impl Editor {
             turn,
             prompt,
         ) {
-            Ok(()) => {}
+            Ok(()) => {
+                if pane_prompt.is_some_and(|prompt| prompt.is_typed) {
+                    self.allow_terminal_requests();
+                }
+                self.share_named_terminals(&session_id, &shared);
+            }
             // The agent ended while the prompt was being sent: it goes back to
             // the plugin with the loss.
             Err(AgentError::Gone(_)) => {

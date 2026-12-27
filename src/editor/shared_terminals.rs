@@ -92,8 +92,6 @@ impl Job {
 
 #[derive(Default)]
 pub(super) struct SharedTerminals {
-    /// Mentioned in a prompt that is not on its way yet.
-    mentioned: Vec<BufferId>,
     /// Terminals an agent may not ask for again before the user's next message.
     declined: Vec<(String, BufferId)>,
 }
@@ -679,38 +677,43 @@ impl Editor {
         self.agent_manager.agents().kind().name()
     }
 
-    /// Notes the terminals a message mentions. The user's next message also lets the
-    /// agent ask again for what they declined.
-    pub(super) fn note_terminal_mentions(&mut self, text: &str) {
-        self.shared_terminals.declined.clear();
+    /// The user's terminals that a message names with `@`.
+    pub(super) fn terminals_named_in(&self, text: &str) -> Vec<BufferId> {
+        let mut named = Vec::new();
         for name in mentions(text) {
             let found = self.terminals.own_terminal(name);
             // Any of these also means the terminal used last.
             let found = found.or_else(|| {
                 matches!(name, "terminal" | "shell").then(|| self.terminals.latest_own())?
             });
-            if let Some(id) = found.filter(|id| !self.shared_terminals.mentioned.contains(id)) {
-                self.shared_terminals.mentioned.push(id);
+            if let Some(id) = found.filter(|id| !named.contains(id)) {
+                named.push(id);
             }
         }
+        named
     }
 
-    /// Shares what the user mentioned, now that the message is on its way. Returns what
-    /// the agent should know about it.
-    pub(super) fn share_mentioned_terminals(&mut self, session: &str) -> String {
-        let agent = self.agent_name();
+    /// The user said something new, so the agent may ask again for what they declined.
+    pub(super) fn allow_terminal_requests(&mut self) {
+        self.shared_terminals.declined.clear();
+    }
+
+    /// Those of `named` that this conversation can get, and what the agent should know
+    /// about them.
+    pub(super) fn terminals_to_share(
+        &self,
+        session: &str,
+        named: &[BufferId],
+    ) -> (Vec<BufferId>, String) {
         let mut note = String::new();
         let mut shared = Vec::new();
-        for id in std::mem::take(&mut self.shared_terminals.mentioned) {
-            if self
-                .share_terminal(id, session, TerminalAccess::Read)
-                .is_err()
-            {
-                continue;
-            }
+        for &id in named {
             let Some(pane) = self.terminals.pane(id) else {
                 continue;
             };
+            if pane.share.as_ref().is_some_and(|it| it.session != session) {
+                continue;
+            }
             let text = pane.session.transcript().map(|transcript| transcript.text);
             let (end, _) = clip(&text.unwrap_or_default(), 60, 0);
             let place = pane
@@ -720,17 +723,27 @@ impl Editor {
                 "\n\nThe user mentioned {name}, a terminal of their own{place}. If you have read_terminal, it may read more of it, and request_terminal asks to run commands in it. It ends with:\n{end}\n",
                 name = pane.name(),
             ));
-            shared.push(pane.name());
+            shared.push(id);
         }
-        if !shared.is_empty() {
-            // Its window may be hidden, so its title is not enough.
-            self.set_quiet_message(Some(format!("{agent} can read {}", shared.join(", "))));
-        }
-        note
+        (shared, note)
     }
 
-    pub(super) fn forget_terminal_mentions(&mut self) {
-        self.shared_terminals.mentioned.clear();
+    /// Shares what a message names, now that the agent has it.
+    pub(super) fn share_named_terminals(&mut self, session: &str, named: &[BufferId]) {
+        let mut names = Vec::new();
+        for &id in named {
+            if self
+                .share_terminal(id, session, TerminalAccess::Read)
+                .is_ok()
+            {
+                names.extend(self.terminals.pane(id).map(TerminalPane::name));
+            }
+        }
+        if !names.is_empty() {
+            // Its window may be hidden, so its title is not enough.
+            let agent = self.agent_name();
+            self.set_quiet_message(Some(format!("{agent} can read {}", names.join(", "))));
+        }
     }
 
     /// Lets a conversation use a terminal. It never loses access it already has.
@@ -801,6 +814,7 @@ impl Editor {
             format!("{name} is yours again · {agent} can still read it · {prefix} Enter stops that")
         } else {
             self.end_share(id);
+            self.agent_pane.forget_terminal(id);
             format!("{agent} can no longer read {name}")
         };
         self.set_legacy_message(Some(message));
