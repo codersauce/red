@@ -46,25 +46,38 @@ impl Rule {
     /// `*` stands for any text. Only one at the end, after a space, also for none at all.
     fn matches(&self, command: &str) -> bool {
         let pattern = &self.pattern;
+        let name = name_length(command);
+        let fits = |part: &str, at: usize| {
+            let text = command.as_bytes().get(at..at + part.len());
+            text.is_some_and(|text| {
+                let mut pairs = part.bytes().zip(text).enumerate();
+                pairs.all(|(i, (c, other))| same(c, *other, at + i < name))
+            })
+        };
         if let Some(start) = pattern.strip_suffix(" *") {
-            if !start.contains('*') && command == start {
+            if !start.contains('*') && start.len() == command.len() && fits(start, 0) {
                 return true;
             }
         }
         let mut parts = pattern.split('*');
-        let Some(mut rest) = parts.next().and_then(|start| command.strip_prefix(start)) else {
+        let Some(start) = parts.next().filter(|start| fits(start, 0)) else {
             return false;
         };
+        let mut at = start.len();
         let Some(end) = parts.next_back() else {
-            return rest.is_empty();
+            return at == command.len();
         };
         for part in parts {
-            let Some(at) = rest.find(part) else {
+            let found = (at..name).find(|at| fits(part, *at)).or_else(|| {
+                let from = at.max(name);
+                Some(from + command.get(from..)?.find(part)?)
+            });
+            let Some(found) = found else {
                 return false;
             };
-            rest = &rest[at + part.len()..];
+            at = found + part.len();
         }
-        rest.ends_with(end)
+        at + end.len() <= command.len() && fits(end, command.len() - end.len())
     }
 
     /// Whether `git p*` could become a command that the rule matches. The shell replaces it
@@ -72,17 +85,24 @@ impl Rule {
     fn may_match(&self, command: &str) -> bool {
         let expanded = widen(command);
         let bare = self.pattern.strip_suffix(" *").unwrap_or(&self.pattern);
-        overlap(&self.pattern, &expanded) || overlap(bare, &expanded)
+        let name = name_length(&expanded);
+        overlap(&self.pattern, &expanded, name) || overlap(bare, &expanded, name)
     }
 }
 
-/// The command, or a rule's pattern, with its name in small letters if it isn't already. On
-/// a Mac, `GIT` starts `git`. The name ends before `end`.
-fn fold_name(command: &str, end: fn(char) -> bool) -> Option<String> {
-    let (name, rest) = command.split_at(command.find(end).unwrap_or(command.len()));
-    let folded = fold_case(name);
-    // The case of a variable counts, as in `X=1`.
-    (folded != name && !name.contains('=')).then(|| folded + rest)
+/// How much of a command is its name. On a Mac, `GIT` starts `git`, so its case doesn't
+/// count, unlike that of a variable, as in `X=1`.
+fn name_length(command: &str) -> usize {
+    let length = command.find(char::is_whitespace).unwrap_or(command.len());
+    if command[..length].contains('=') {
+        0
+    } else {
+        length
+    }
+}
+
+fn same(left: u8, right: u8, is_name: bool) -> bool {
+    left == right || is_name && left.eq_ignore_ascii_case(&right)
 }
 
 const GLOB: [char; 3] = ['*', '?', '['];
@@ -114,7 +134,7 @@ fn names(path: &str) -> Vec<&str> {
 /// every disk.
 fn fits(name: &str, file: &str) -> bool {
     let name = widen(&fold_case(name).replace('\\', "*"));
-    overlap(&name, &fold_case(file))
+    overlap(&name, &fold_case(file), 0)
 }
 
 /// A word and the parts of it that could be a file, as in `if=file`, `@file` and `-ffile`.
@@ -126,8 +146,9 @@ fn values(word: &str) -> impl Iterator<Item = &str> {
     std::iter::once(word).chain(parts.filter(move |part| !part.is_empty() && *part != word))
 }
 
-/// Whether a text exists that both patterns match. `*` stands for any text.
-fn overlap(left: &str, right: &str) -> bool {
+/// Whether a text exists that both patterns match. `*` stands for any text. Case doesn't
+/// count in the first `name` bytes of `right`.
+fn overlap(left: &str, right: &str, name: usize) -> bool {
     let (left, right) = (left.as_bytes(), right.as_bytes());
     // Which starts of `right` fit the start of `left` read so far.
     let mut fits = vec![false; right.len() + 1];
@@ -148,7 +169,7 @@ fn overlap(left: &str, right: &str) -> bool {
         for at in (0..right.len()).filter(|at| fits[*at]) {
             if right[at] == b'*' {
                 next[at] = true;
-            } else if right[at] == c {
+            } else if same(c, right[at], at < name) {
                 next[at + 1] = true;
             }
         }
@@ -207,16 +228,10 @@ impl Rules {
             } else {
                 &mut self.ask
             };
-            let ends: [fn(char) -> bool; 2] =
-                [char::is_whitespace, |c| c == '*' || c.is_whitespace()];
-            let folded = ends.map(|end| fold_name(&pattern, end));
-            let mut patterns: Vec<_> = folded.into_iter().flatten().collect();
-            patterns.dedup();
-            patterns.push(pattern);
-            rules.extend(patterns.into_iter().map(|pattern| Rule {
+            rules.push(Rule {
                 text: label(text, 128),
                 pattern,
-            }));
+            });
         } else if let (true, "Read" | "Edit", Some(path)) = (denies, tool.pattern.as_str(), content)
         {
             self.files.push(path.trim_end_matches(')').to_string());
@@ -556,11 +571,8 @@ impl Line {
     }
 
     fn push(&mut self, command: &str, depth: usize) {
-        let folded = fold_name(command, char::is_whitespace);
-        let bytes = command.len() + folded.as_ref().map_or(0, String::len);
-        if self.spend(bytes, depth) {
+        if self.spend(command.len(), depth) {
             self.commands.push(command.to_string());
-            self.commands.extend(folded);
         }
     }
 

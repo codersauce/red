@@ -534,9 +534,58 @@ fn the_case_of_a_command_name_does_not_count() {
     let doubts = ["\u{17f}h x", "\u{212a}ill x", "SUDO ls", "GIT p* x"];
     verdicts(&rules, &doubts, |it| *it == Verdict::Unknown);
     // Only the name: `-D` and `-d` differ, and so do `X` and `x`.
-    let rules = super::tests::rules(&["Bash(git branch -D *)", "Bash(X=*)"], &[]);
-    let clear = ["git branch -d x", "GIT branch -d x", "x=1", "R --version"];
+    let rules = super::tests::rules(
+        &["Bash(git branch -D *)", "Bash(git*tag*-D *)", "Bash(X=*)"],
+        &["Bash(*Deploy*-X)"],
+    );
+    let clear = [
+        "git branch -d x",
+        "GIT branch -d x",
+        "git tag -d x",
+        "GIT tag -d x",
+        "x=1",
+        "R --version",
+        "mydeploy -x",
+        "my Deploy -x",
+    ];
     verdicts(&rules, &clear, |it| *it == Verdict::Clear);
+    let denied = ["GIT tag -D x", "Git tag a -D x"];
+    verdicts(&rules, &denied, |it| matches!(it, Verdict::Deny(_)));
+    let asked = ["mydeploy -X", "MYDEPLOY a -X"];
+    verdicts(&rules, &asked, |it| matches!(it, Verdict::Ask(_)));
+}
+
+#[test]
+fn both_ways_to_compare_agree_on_every_short_command() {
+    let texts = |letters: &[char]| {
+        let mut texts = vec![String::new()];
+        for at in 0.. {
+            if texts[at].len() == 4 {
+                return texts;
+            }
+            texts.extend(
+                letters
+                    .iter()
+                    .map(|c| format!("{}{c}", texts[at]))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        unreachable!()
+    };
+    let commands = texts(&['a', 'A', ' ']);
+    for pattern in texts(&['a', 'A', ' ', '*']) {
+        let rule = Rule {
+            text: String::new(),
+            pattern,
+        };
+        let pattern = &rule.pattern;
+        let bare = pattern.strip_suffix(" *").filter(|it| !it.contains('*'));
+        for command in &commands {
+            let agrees = |pattern: &str| overlap(pattern, command, name_length(command));
+            let expected = agrees(pattern) || bare.is_some_and(agrees);
+            assert_eq!(rule.matches(command), expected, "{pattern:?} {command:?}");
+        }
+    }
 }
 
 #[test]
@@ -601,12 +650,12 @@ fn an_argument_that_could_expand_to_a_match_is_a_doubt() {
 
     let patterns = ["", "a", "ab", "*", "a*", "*b", "a*b", "*a*", "a*b*c", "**"];
     let texts = ["", "a", "b", "ab", "aab", "abc", "axbxc", "ba"];
-    let matches = |pattern: &str, text: &str| overlap(pattern, text);
+    let overlap = |left: &str, right: &str| overlap(left, right, 0);
     for left in patterns {
         for right in patterns {
             let share = texts
                 .iter()
-                .any(|it| matches(left, it) && matches(right, it));
+                .any(|it| overlap(left, it) && overlap(right, it));
             assert!(!share || overlap(left, right), "{left} {right}");
         }
     }
