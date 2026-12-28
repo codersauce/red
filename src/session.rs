@@ -70,6 +70,23 @@ pub(crate) struct SessionDiskFingerprint {
     modified: Option<std::time::SystemTime>,
 }
 
+/// Tells a folder's saved sessions apart. A generation alone can come round again, after a
+/// damaged file or a deleted folder. All zero if the folder had none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedSessionId {
+    generation: u64,
+    saved_at_ms: u64,
+}
+
+impl SavedSessionId {
+    fn of(saved: Option<&SessionSnapshot>) -> Self {
+        saved.map_or_else(Self::default, |saved| Self {
+            generation: saved.generation,
+            saved_at_ms: saved.saved_at_ms,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 /// Complete editor-owned state needed to recover a crashed session.
 ///
@@ -83,10 +100,10 @@ pub struct SessionSnapshot {
     pub generation: u64,
     /// Working directory in effect when the snapshot was captured.
     pub cwd: String,
-    /// Generation of the folder's saved session that this editor had opened, or 0 if the
-    /// folder had none. `None` if quitting must not simply replace the saved session.
+    /// The folder's saved session that this editor had opened. `None` if quitting must not
+    /// simply replace the saved session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_generation: Option<u64>,
+    pub opened_session: Option<SavedSessionId>,
     /// Wall-clock capture time, in Unix epoch milliseconds.
     pub saved_at_ms: u64,
     /// Buffers in editor index order.
@@ -163,7 +180,7 @@ impl SessionSnapshot {
         Self {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,
-            workspace_generation: None,
+            opened_session: None,
             cwd,
             saved_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2201,7 +2218,7 @@ mod tests {
         SessionSnapshot {
             version: SESSION_SCHEMA_VERSION,
             generation: 0,
-            workspace_generation: None,
+            opened_session: None,
             cwd: "/workspace".to_string(),
             saved_at_ms: 1,
             buffers: vec![SessionBufferSnapshot {
