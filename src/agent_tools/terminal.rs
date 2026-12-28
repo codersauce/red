@@ -111,21 +111,46 @@ pub(crate) fn check_typed_command(command: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A name as a disk that ignores case compares it, as on most Macs. Accents are left alone.
+pub(crate) fn fold_case(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    let mut folded = String::with_capacity(name.len());
+    for c in name.chars().flat_map(char::to_lowercase) {
+        match c {
+            'ſ' => folded.push('s'),
+            'ß' => folded.push_str("ss"),
+            'ﬀ' => folded.push_str("ff"),
+            'ﬁ' => folded.push_str("fi"),
+            'ﬂ' => folded.push_str("fl"),
+            'ﬃ' => folded.push_str("ffi"),
+            'ﬄ' => folded.push_str("ffl"),
+            'ﬅ' | 'ﬆ' => folded.push_str("st"),
+            c => folded.push(c),
+        }
+    }
+    folded
+}
+
 /// Whether to ask before a command that can delete files or run as another user. This
 /// errs on the side of asking.
 pub(crate) fn looks_destructive(script: &str) -> bool {
     let words: Vec<_> = script
         .split(|c: char| c.is_whitespace() || ";&|(){}<>$`\"'\\".contains(c))
         .filter(|word| !word.is_empty())
-        .map(|word| word.rsplit('/').next().unwrap_or(word))
+        .map(|word| fold_case(word.rsplit('/').next().unwrap_or(word)))
         .collect();
-    words.iter().enumerate().any(|(at, word)| match *word {
-        "sudo" | "doas" => true,
-        "rm" => words[at + 1..]
-            .iter()
-            .any(|flag| *flag == "--force" || flag.starts_with('-') && flag.contains(['f', 'F'])),
-        _ => false,
-    })
+    words
+        .iter()
+        .enumerate()
+        .any(|(at, word)| match word.as_str() {
+            "sudo" | "doas" => true,
+            "rm" => words[at + 1..].iter().any(|flag| {
+                *flag == "--force" || flag.starts_with('-') && flag.contains(['f', 'F'])
+            }),
+            _ => false,
+        })
 }
 
 /// Where a command runs, for the user. The directory comes from the agent, so it is quoted.

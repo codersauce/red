@@ -233,7 +233,6 @@ fn a_plain_line_without_a_match_is_clear() {
         "mid end",
         "mid a b end x",
         "two spaces",
-        "git -C . push origin",
         "git pushx",
         "ask2 a",
         "cargo test && cargo clippy --all-targets -- -D warnings",
@@ -507,6 +506,129 @@ fn a_rule_about_files_leads_to_a_question_for_lines_with_a_file() {
 }
 
 #[test]
+fn the_case_of_a_command_name_does_not_count() {
+    let rules = rules(
+        &["Bash(git push *)", "Bash(rm *)", "Bash(Rscript *)"],
+        &["Bash(Tool*-X *)"],
+    );
+    let denied = [
+        "GIT push x",
+        "Git push",
+        "/usr/bin/GIT push x",
+        "NICE git push x",
+        "nice GIT push x",
+        "SH -c 'git push x'",
+        "FIND . -exec git push x",
+        "XARGS git push",
+        "X=1 RM -f x",
+        "ok && Rm x",
+        "\"GIT\" push x",
+        "rscript x",
+        "Rscript x",
+        "git\u{17f}h; RM x",
+    ];
+    verdicts(&rules, &denied, |it| matches!(it, Verdict::Deny(_)));
+    let asked = ["tool a -X b", "TOOL a -X b"];
+    verdicts(&rules, &asked, |it| matches!(it, Verdict::Ask(_)));
+    // These letters can also stand for `sh` and `k`.
+    let doubts = ["\u{17f}h x", "\u{212a}ill x", "SUDO ls", "GIT p* x"];
+    verdicts(&rules, &doubts, |it| *it == Verdict::Unknown);
+    // Only the name: `-D` and `-d` differ, and so do `X` and `x`.
+    let rules = super::tests::rules(
+        &["Bash(git branch -D *)", "Bash(git*tag*-D *)", "Bash(X=*)"],
+        &["Bash(*Deploy*-X)"],
+    );
+    let clear = [
+        "git branch -d x",
+        "GIT branch -d x",
+        "git tag -d x",
+        "GIT tag -d x",
+        "x=1",
+        "R --version",
+        "mydeploy -x",
+        "my Deploy -x",
+    ];
+    verdicts(&rules, &clear, |it| *it == Verdict::Clear);
+    let denied = ["GIT tag -D x", "Git tag a -D x"];
+    verdicts(&rules, &denied, |it| matches!(it, Verdict::Deny(_)));
+    let asked = ["mydeploy -X", "MYDEPLOY a -X"];
+    verdicts(&rules, &asked, |it| matches!(it, Verdict::Ask(_)));
+}
+
+#[test]
+fn both_ways_to_compare_agree_on_every_short_command() {
+    let texts = |letters: &[char]| {
+        let mut texts = vec![String::new()];
+        for at in 0.. {
+            if texts[at].len() == 4 {
+                return texts;
+            }
+            texts.extend(
+                letters
+                    .iter()
+                    .map(|c| format!("{}{c}", texts[at]))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        unreachable!()
+    };
+    let commands = texts(&['a', 'A', ' ']);
+    for pattern in texts(&['a', 'A', ' ', '*']) {
+        let rule = Rule {
+            text: String::new(),
+            pattern,
+        };
+        let pattern = &rule.pattern;
+        let bare = pattern.strip_suffix(" *").filter(|it| !it.contains('*'));
+        for command in &commands {
+            let agrees = |pattern: &str| overlap(pattern, command, name_length(command));
+            let expected = agrees(pattern) || bare.is_some_and(agrees);
+            assert_eq!(rule.matches(command), expected, "{pattern:?} {command:?}");
+        }
+    }
+}
+
+#[test]
+fn options_before_a_subcommand_are_a_doubt() {
+    let rules = rules(&["Bash(git push *)", "Bash(rm *)"], &["Bash(npm run a)"]);
+    let doubts = [
+        "git -C folder push x",
+        "git -c a=b push",
+        "git --no-pager push x",
+        "nice git -C folder push x",
+        "npm --prefix x run a",
+    ];
+    verdicts(&rules, &doubts, |it| *it == Verdict::Unknown);
+    let clear = ["git -C folder status", "git commit -m push", "ls -l push"];
+    verdicts(&rules, &clear, |it| *it == Verdict::Clear);
+    let denied = ["git push -f", "rm -r x"];
+    verdicts(&rules, &denied, |it| matches!(it, Verdict::Deny(_)));
+}
+
+#[test]
+fn a_protected_file_is_found_inside_a_word() {
+    let rules = rules(&["Read(notes)", "Read(caf\u{e9})"], &[]);
+    let doubts = [
+        "cat NOTES",
+        "cat note\u{17f}",
+        "cat cafe\u{301}",
+        "dd if=notes",
+        "tool --file=notes",
+        "tool -fnotes",
+        "tool -f=notes",
+        "tool -d @notes",
+        "git show HEAD:notes",
+        "tool a,notes",
+    ];
+    verdicts(&rules, &doubts, |it| *it == Verdict::Unknown);
+    let clear = ["ls -la", "tool --note=x", "tool a:b"];
+    verdicts(&rules, &clear, |it| *it == Verdict::Clear);
+    let all = super::tests::rules(&["Read(**)"], &[]);
+    verdicts(&all, &["tool --file=a"], |it| *it == Verdict::Unknown);
+    verdicts(&all, &["ls -la"], |it| *it == Verdict::Clear);
+}
+
+#[test]
 fn an_argument_that_could_expand_to_a_match_is_a_doubt() {
     let rules = rules(
         &["Bash(git push *)", "Bash(rm -rf *)"],
@@ -528,12 +650,12 @@ fn an_argument_that_could_expand_to_a_match_is_a_doubt() {
 
     let patterns = ["", "a", "ab", "*", "a*", "*b", "a*b", "*a*", "a*b*c", "**"];
     let texts = ["", "a", "b", "ab", "aab", "abc", "axbxc", "ba"];
-    let matches = |pattern: &str, text: &str| overlap(pattern, text);
+    let overlap = |left: &str, right: &str| overlap(left, right, 0);
     for left in patterns {
         for right in patterns {
             let share = texts
                 .iter()
-                .any(|it| matches(left, it) && matches(right, it));
+                .any(|it| overlap(left, it) && overlap(right, it));
             assert!(!share || overlap(left, right), "{left} {right}");
         }
     }
