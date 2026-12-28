@@ -340,6 +340,73 @@ fn a_line_built_to_take_long_is_a_doubt() {
 }
 
 #[test]
+fn nested_commands_stay_within_one_limit() {
+    let nested = |start: &str, end: &str, count| start.repeat(count) + "x" + &end.repeat(count);
+    let long_value = format!("a={};", "x".repeat(MAX_VALUE_BYTES));
+    let mut lines = vec![
+        // Few bytes that become many.
+        format!("{long_value} c {}", "$a".repeat(6000)),
+        format!(
+            "{long_value} timeout {}{}",
+            "--b ".repeat(300),
+            "$a ".repeat(4000)
+        ),
+        long_value + &nested("c $a$a$a $(", ")", 150),
+        format!("eval {}", "$(eval a) ".repeat(1500)),
+    ];
+    for count in [8, 16, 20, 22, 26, 40, 100, 1000] {
+        lines.push(nested("eval $(", ")", count));
+    }
+    for (start, end) in [
+        ("sh -c $(", ")"),
+        ("trap $(", ")"),
+        ("alias $(", ")"),
+        ("eval \"$(", ")\""),
+        ("eval <(", ")"),
+        ("eval a=$(", ")"),
+        ("timeout 1 eval $(", ")"),
+        ("env sh -c $(", ")"),
+        ("a=$(eval $a ", ")"),
+        ("eval $(cat <<E\n", "\nE\n)"),
+    ] {
+        lines.push(nested(start, end, 30));
+    }
+    for script in lines {
+        let mut line = Line::default();
+        line.read(&script, 0);
+        let found = line.commands.iter().chain(&line.arguments);
+        let bytes: usize = found.map(String::len).sum();
+        assert!(line.is_unclear, "{script:.40}");
+        assert!(line.work <= MAX_WORK, "{script:.40}: {}", line.work);
+        assert!(bytes <= 2 * MAX_WORK, "{script:.40}: {bytes}");
+    }
+}
+
+#[test]
+fn a_denied_command_is_found_next_to_nested_ones() {
+    let nested = "eval $(".repeat(40) + "x" + &")".repeat(40);
+    let inside = "eval $(".repeat(40) + "no1 a" + &")".repeat(40);
+    let lines = [
+        format!("no1 a; {nested}"),
+        format!("{nested}; no1 a"),
+        format!("ask1 a; {nested}; no1 a"),
+        inside,
+    ];
+    let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+    verdicts(&table(), &lines, |it| matches!(it, Verdict::Deny(_)));
+    let asks = format!("{nested}; ask1 a");
+    verdicts(&table(), &[&asks], |it| matches!(it, Verdict::Ask(_)));
+}
+
+#[test]
+fn a_long_line_without_nesting_is_compared_whole() {
+    let script = "a;".repeat(8 * 1024 - 4);
+    assert_eq!(table().check(&script, None), Verdict::Clear);
+    let verdict = table().check(&(script + "no1 a"), None);
+    assert!(matches!(verdict, Verdict::Deny(_)));
+}
+
+#[test]
 fn an_ask_rule_is_named_and_comes_after_a_deny_rule() {
     let ask = Verdict::Ask("Bash(ask1 *)".into());
     for line in ["ask1 a", "echo a && ask1 b", "echo $(ask1 a)", "sudo ask1"] {
