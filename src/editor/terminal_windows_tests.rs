@@ -164,6 +164,44 @@ impl Harness {
     }
 }
 
+/// `Ctrl-w Enter` and `Ctrl-w Tab` as the user bound them.
+fn bind_own_keys(config: &mut Config) {
+    let Some(KeyAction::Nested(keys)) = config.keys.normal.get_mut("Ctrl-w") else {
+        panic!("Ctrl-w opens the window keys");
+    };
+    for key in ["Enter", "Tab"] {
+        let action = KeyAction::Single(Action::Print(key.to_string()));
+        keys.insert(key.to_string(), action);
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_that_is_not_shared_keeps_the_users_own_keys() {
+    let mut red = Harness::with_config(bind_own_keys);
+    red.run(Action::ToggleTerminal).await;
+    for is_frozen in [false, true] {
+        if is_frozen {
+            red.ctrl('w').await;
+            red.chars("[").await;
+        }
+        for (code, name) in [(KeyCode::Enter, "Enter"), (KeyCode::Tab, "Tab")] {
+            red.ctrl('w').await;
+            red.press(code, KeyModifiers::NONE).await;
+            assert_eq!(red.editor.last_error.as_deref(), Some(name), "{is_frozen}");
+            red.editor.last_error = None;
+        }
+    }
+
+    // In frozen output, a prefix that means something else in Normal mode keeps that.
+    let mut red = Harness::with_config(|config| config.terminal.prefix = "Ctrl-b".into());
+    red.run(Action::ToggleTerminal).await;
+    red.ctrl('b').await;
+    assert!(red.editor.is_waiting_for_key_sequence());
+    red.chars("[").await;
+    red.ctrl('b').await;
+    assert!(!red.editor.is_waiting_for_key_sequence());
+}
+
 #[tokio::test]
 async fn every_key_but_the_prefix_reaches_the_program() {
     let mut red = Harness::new();
