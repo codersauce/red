@@ -2,7 +2,6 @@
 
 use std::{
     num::NonZeroUsize,
-    os::unix::fs::PermissionsExt as _,
     sync::{Arc, Mutex},
 };
 
@@ -14,6 +13,10 @@ use red::{
     codex::{start_codex, CodexCommand, CodexEvent, CodexProcessSpec, CodexToolHost},
 };
 use serde_json::{json, Value};
+
+#[path = "../src/test_program.rs"]
+mod test_program;
+use test_program::write_program;
 
 static MOCK_CODEX_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -55,7 +58,7 @@ impl CodexToolHost for RecordingHost {
 
 fn mock_codex(directory: &std::path::Path) -> std::path::PathBuf {
     let path = directory.join("codex");
-    std::fs::write(
+    write_program(
         &path,
         r#"#!/usr/bin/env python3
 import json, os, sys
@@ -169,11 +172,7 @@ for line in sys.stdin:
             "turn": {"id": "turn-red", "status": "completed"}
         }})
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    );
     path
 }
 
@@ -190,7 +189,7 @@ fn mock_session_codex(directory: &std::path::Path) -> std::path::PathBuf {
         ),
     )
     .unwrap();
-    std::fs::write(
+    write_program(
         &path,
         r#"#!/usr/bin/env python3
 import json, os, sys
@@ -328,11 +327,7 @@ for line in sys.stdin:
         ]
         send({"id": ident, "result": {}})
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    );
     path
 }
 
@@ -542,7 +537,7 @@ async fn direct_app_server_lists_searches_and_continues_sessions_for_red() {
 
 fn mock_inline_codex(directory: &std::path::Path) -> std::path::PathBuf {
     let path = directory.join("codex-inline");
-    std::fs::write(
+    write_program(
         &path,
         r#"#!/usr/bin/env python3
 import json, sys
@@ -607,11 +602,7 @@ for line in sys.stdin:
             "turn": {"id": f"inline-turn-{current}", "status": "interrupted" if current == "5" else "completed"}
         }})
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    );
     path
 }
 
@@ -731,7 +722,7 @@ async fn inline_app_server_is_ephemeral_tool_limited_and_supports_followups() {
 
 fn mock_commit_codex(directory: &std::path::Path) -> std::path::PathBuf {
     let path = directory.join("codex-commit");
-    std::fs::write(
+    write_program(
         &path,
         r#"#!/usr/bin/env python3
 import json, sys
@@ -775,11 +766,7 @@ for line in sys.stdin:
             "turn": {"id": "turn-commit", "status": "completed"}
         }})
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    );
     path
 }
 
@@ -1044,14 +1031,10 @@ async fn direct_app_server_reports_live_startup_failure_and_stderr_availability(
     let _serial = MOCK_CODEX_TEST_LOCK.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let codex = directory.path().join("codex-fails");
-    std::fs::write(
+    write_program(
         &codex,
         "#!/bin/sh\necho 'workplace policy rejected app-server startup' >&2\nexit 23\n",
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&codex).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&codex, permissions).unwrap();
+    );
     let host = RecordingHost {
         writes: Arc::new(Mutex::new(Vec::new())),
     };
@@ -1082,7 +1065,9 @@ async fn direct_app_server_reports_live_startup_failure_and_stderr_availability(
 
 fn mock_model_codex(directory: &std::path::Path) -> std::path::PathBuf {
     let path = directory.join("codex-models");
-    std::fs::write(&path, r#"#!/usr/bin/env python3
+    write_program(
+        &path,
+        r#"#!/usr/bin/env python3
 import json, sys
 def send(value):
     print(json.dumps(value), flush=True)
@@ -1133,10 +1118,8 @@ for line in sys.stdin:
         send({"id":ident,"result":{"data":[],"nextCursor":None}})
     elif method == "turn/interrupt":
         raise AssertionError("changing the model must not interrupt the running turn")
-"#).unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+"#,
+    );
     path
 }
 
@@ -1273,7 +1256,9 @@ async fn direct_app_server_previews_workspace_model_without_creating_a_thread() 
     let _serial = MOCK_CODEX_TEST_LOCK.lock().await;
     let directory = tempfile::tempdir().unwrap();
     let executable = directory.path().join("codex-default-model");
-    std::fs::write(&executable, r#"#!/usr/bin/env python3
+    write_program(
+        &executable,
+        r#"#!/usr/bin/env python3
 import json, os, sys
 mode = None
 def send(ident, result):
@@ -1301,8 +1286,8 @@ for line in sys.stdin:
             assert params["cursor"] == "page-2"
             send(ident,{"data":[{"model":"catalog-default","isDefault":mode!="missing","defaultReasoningEffort":"medium"}],"nextCursor":None})
     else: raise AssertionError("preview must be read-only: "+str(method))
-"#).unwrap();
-    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+"#,
+    );
     let (mut bridge, mut task) = start_codex(
         CodexProcessSpec::new(executable, directory.path()),
         RecordingHost {

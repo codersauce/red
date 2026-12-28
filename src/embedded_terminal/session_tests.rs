@@ -645,9 +645,7 @@ fn a_command_typed_for_the_user_runs_in_their_shell() {
             home.path().display(),
             program.display()
         );
-        std::fs::write(&run, script).unwrap();
-        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .unwrap();
+        crate::test_program::write_program(&run, script);
         let mut session = TerminalSession::spawn(SpawnOptions {
             shell: run.to_string_lossy().into_owned(),
             command: None,

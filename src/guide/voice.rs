@@ -708,16 +708,13 @@ mod tests {
     /// A session with a stand-in, and the directory that has to outlive it.
     #[cfg(unix)]
     fn stand_in(kind: BackendKind, model: Option<&str>) -> (Voice, TempDir) {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = tempfile::tempdir().unwrap();
         let script = directory.path().join("program");
         let program = match kind {
             BackendKind::Claude => include_str!("tests/claude.py"),
             BackendKind::Codex => include_str!("tests/codex.py"),
         };
-        std::fs::write(&script, program).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_program::write_program(&script, program);
         let choice = Choice {
             kind,
             command: script.to_string_lossy().into(),

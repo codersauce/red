@@ -250,17 +250,12 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn runs_local_formatter_with_placeholders() {
-        use std::os::unix::fs::PermissionsExt;
-
         let temp = tempfile::tempdir().unwrap();
         let bin = temp.path().join("node_modules/.bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(temp.path().join("project.toml"), "").unwrap();
         let script = bin.join("test-format");
-        std::fs::write(&script, "#!/bin/sh\ncat | tr 'a-z' 'A-Z'\n").unwrap();
-        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&script, permissions).unwrap();
+        crate::test_program::write_program(&script, "#!/bin/sh\ncat | tr 'a-z' 'A-Z'\n");
         let file = temp.path().join("src/main.test");
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         let config = LanguageFormatterConfig {

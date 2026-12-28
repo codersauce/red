@@ -16305,10 +16305,8 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
 
         // Hold only the blob read. The diff for a new selection can finish
         // before it, without relying on the scheduler or Git's speed.
-        use std::os::unix::fs::PermissionsExt;
         let wrapper = root.join(".git/git-wrapper");
-        fs::write(&wrapper,"#!/bin/sh\nif [ \"$1\" = cat-file ]; then\n  while [ -f .git/hold ]; do sleep 0.01; done\nfi\nexec git \"$@\"\n").unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_program::write_program(&wrapper, "#!/bin/sh\nif [ \"$1\" = cat-file ]; then\n  while [ -f .git/hold ]; do sleep 0.01; done\nfi\nexec git \"$@\"\n");
         let source = include_str!("../../plugins/git.lua").replace(
             "M.program = \"git\"",
             &format!("M.program = {:?}", wrapper.to_str().unwrap()),
@@ -17275,16 +17273,10 @@ red.command { name = "Read", run = function(ctx) ctx.buffers.text(2, 7) end }
         resolve_active_buffer(&mut runtime, 70).await;
 
         let hook = root.join(".git/hooks/pre-commit");
-        fs::write(
+        crate::test_program::write_program(
             &hook,
             "#!/bin/sh\necho blocked by commit feedback test >&2\nexit 1\n",
-        )
-        .unwrap();
-        assert!(Command::new("chmod")
-            .args(["+x", hook.to_str().unwrap()])
-            .status()
-            .unwrap()
-            .success());
+        );
 
         // Force the stdin writer to observe the hook's early rejection instead
         // of relying on whether a short message fits in the pipe before Git exits.

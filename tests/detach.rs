@@ -1,7 +1,6 @@
 #![cfg(unix)]
 
 use std::{
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -19,9 +18,12 @@ use red::{
 };
 use tokio::net::UnixStream;
 
+#[path = "../src/test_program.rs"]
+mod test_program;
+
 fn mock_codex(directory: &Path) -> PathBuf {
     let path = directory.join("codex");
-    std::fs::write(
+    test_program::write_program(
         &path,
         r#"#!/usr/bin/env python3
 import json, os, sys
@@ -51,11 +53,7 @@ for line in sys.stdin:
     elif method == "thread/start":
         send({"id": ident, "result": {"thread": {"id": "detach-thread"}}})
 "#,
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&path, permissions).unwrap();
+    );
     path
 }
 

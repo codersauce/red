@@ -6675,7 +6675,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_git_status_does_not_hold_up_the_screen() {
-        use std::os::unix::fs::PermissionsExt;
         const WIDTH: usize = 80;
         const HEIGHT: usize = 5;
 
@@ -6703,8 +6702,7 @@ mod tests {
             running.display(),
             release.display()
         );
-        fs::write(&hook, script).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write_program(&hook, script);
         let filename = directory.join("new.md");
         fs::write(&filename, "new").unwrap();
 

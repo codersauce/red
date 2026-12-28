@@ -108,6 +108,9 @@ mod window_types;
 mod workspace_access;
 mod workspace_paths;
 
+#[cfg(all(test, unix))]
+mod test_program;
+
 // Test utilities for integration tests
 #[doc(hidden)]
 pub mod test_utils;
