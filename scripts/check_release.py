@@ -3,6 +3,7 @@
 
     check_release.py program PROGRAM    the program's size and the glibc it needs
     check_release.py package DIRECTORY  the same, and the third-party notices beside it
+    check_release.py glibc PROGRAM      only the glibc it needs, for Revide
 """
 
 import re
@@ -17,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MAX_PROGRAM_BYTES = 128 * 1024 * 1024
 
 # The DEB and RPM packages in packaging/linux require this version, and Rocky Linux 9 has it.
+# Revide for Linux supports the same systems.
 OLDEST_GLIBC = (2, 34)
 
 # The terminal engine that the notices below were copied for. After an update of
@@ -69,22 +71,25 @@ def glibc_errors(listing: str) -> list[str]:
             continue
         symbols = re.findall(rf" UND (\S+?)@+{re.escape(version)}(?!\S)", listing)
         errors.append(
-            f"{', '.join(sorted(set(symbols))) or 'The program'} needs {version}, but Red "
-            f"supports glibc {oldest}. It would not start there. See src/glibc.rs."
+            f"{', '.join(sorted(set(symbols))) or 'The program'} needs {version}, but "
+            f"releases support glibc {oldest}. It would not start there. See src/glibc.rs."
         )
     return errors
+
+
+def linked_glibc_errors(program: Path) -> list[str]:
+    with program.open("rb") as file:
+        if file.read(4) != b"\x7fELF":
+            return []
+    command = ["readelf", "-W", "--dyn-syms", "--version-info", str(program)]
+    listing = subprocess.run(command, check=True, capture_output=True, text=True).stdout
+    return glibc_errors(listing)
 
 
 def program_errors(program: Path) -> list[str]:
     size = program.stat().st_size
     print(f"{program}: {size / 2**20:.1f} of {MAX_PROGRAM_BYTES / 2**20:.0f} MiB")
-    errors = []
-    with program.open("rb") as file:
-        is_linux = file.read(4) == b"\x7fELF"
-    if is_linux:
-        command = ["readelf", "-W", "--dyn-syms", "--version-info", str(program)]
-        listing = subprocess.run(command, check=True, capture_output=True, text=True).stdout
-        errors += glibc_errors(listing)
+    errors = linked_glibc_errors(program)
     if size <= MAX_PROGRAM_BYTES:
         return errors
     return errors + [
@@ -118,12 +123,14 @@ def engine_errors(lock: str) -> list[str]:
 
 
 def main() -> int:
-    if len(sys.argv) != 3 or sys.argv[1] not in ("program", "package"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("program", "package", "glibc"):
         print(__doc__, file=sys.stderr)
         return 2
     path = Path(sys.argv[2])
     if sys.argv[1] == "program":
         errors = program_errors(path)
+    elif sys.argv[1] == "glibc":
+        errors = linked_glibc_errors(path)
     else:
         program = path / ("red.exe" if (path / "red.exe").is_file() else "red")
         lock = (ROOT / "Cargo.lock").read_text(encoding="utf-8")
