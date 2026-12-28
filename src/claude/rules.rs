@@ -459,8 +459,12 @@ const PLAIN: [&str; 18] = [
 /// Limits for a line that is built to take long. Beyond them it is a doubt.
 const MAX_DEPTH: usize = 8;
 const MAX_TREE_DEPTH: usize = 200;
-const MAX_COMMANDS: usize = 1000;
 const MAX_VALUE_BYTES: usize = 1024;
+/// All the work on a line, about as many bytes as Red reads and writes for it. A command
+/// that runs another one is read again, so nested ones can multiply a short line.
+const MAX_WORK: usize = 1024 * 1024;
+const WORK_PER_NODE: usize = 8;
+const WORK_PER_READ: usize = 64;
 
 /// The commands of a line, wherever they are in it.
 #[derive(Default)]
@@ -477,10 +481,34 @@ struct Line {
     folders: Vec<String>,
     /// Variables that the line itself sets.
     variables: HashMap<String, String>,
+    /// How much of `MAX_WORK` is used up.
+    work: usize,
 }
 
 impl Line {
+    /// Whether this much more work is within the limit. What runs inside a command gets only
+    /// half of it, so that Red still sees the commands after it.
+    fn spend(&mut self, work: usize, depth: usize) -> bool {
+        let limit = if depth == 0 { MAX_WORK } else { MAX_WORK / 2 };
+        let fits = self.work + work <= limit;
+        if fits {
+            self.work += work;
+        } else {
+            self.is_unclear = true;
+        }
+        fits
+    }
+
+    fn push(&mut self, command: &str, depth: usize) {
+        if self.spend(command.len(), depth) {
+            self.commands.push(command.to_string());
+        }
+    }
+
     fn read(&mut self, script: &str, depth: usize) {
+        if !self.spend(script.len() + WORK_PER_READ, depth) {
+            return;
+        }
         let mut parser = Parser::new();
         let tree = parser
             .set_language(&tree_sitter_bash::LANGUAGE.into())
@@ -508,7 +536,7 @@ impl Line {
                 let words = piece
                     .split_whitespace()
                     .skip_while(|word| KEYWORDS.contains(word));
-                self.add(words.map(str::to_string).collect(), depth);
+                self.add(&words.map(str::to_string).collect::<Vec<_>>(), depth);
             }
         }
         if !is_deep {
@@ -517,6 +545,9 @@ impl Line {
     }
 
     fn walk(&mut self, node: Node, script: &str, depth: usize) {
+        if !self.spend(WORK_PER_NODE, depth) {
+            return;
+        }
         self.is_unclear |= node.is_named() && !PLAIN.contains(&node.kind());
         // `$"push"` is `push` to Bash. In `"x$"` the `$` is only itself.
         // Looking up the parent takes time in a deep tree.
@@ -527,18 +558,17 @@ impl Line {
         if matches!(node.kind(), "variable_assignment" | "variable_assignments")
             || node.kind() == "redirected_statement" && node.child_by_field_name("body").is_none()
         {
-            self.commands.push(script[node.byte_range()].to_string());
+            self.push(&script[node.byte_range()], depth);
         }
         let mut cursor = node.walk();
         match node.kind() {
             "command" => {
-                self.commands.push(script[node.byte_range()].to_string());
+                self.push(&script[node.byte_range()], depth);
                 if let Some(name) = node.child_by_field_name("name") {
-                    let as_written = &script[name.start_byte()..node.end_byte()];
-                    self.commands.push(as_written.to_string());
-                    let mut words = vec![self.word(name, script)];
+                    self.push(&script[name.start_byte()..node.end_byte()], depth);
+                    let mut words = vec![self.word(name, script, depth)];
                     for argument in node.children_by_field_name("argument", &mut cursor) {
-                        words.push(self.word(argument, script));
+                        words.push(self.word(argument, script, depth));
                     }
                     // `git > log push`: only the first word after `>` is the file.
                     if let Some(whole) = node
@@ -549,22 +579,22 @@ impl Line {
                         {
                             let mut inside = redirect.walk();
                             let files = redirect.children_by_field_name("destination", &mut inside);
-                            words.extend(files.skip(1).map(|word| self.word(word, script)));
+                            words.extend(files.skip(1).map(|it| self.word(it, script, depth)));
                         }
                     }
-                    self.add(words, depth);
+                    self.add(&words, depth);
                 }
             }
             "declaration_command" | "unset_command" | "test_command" => {
                 let words = script[node.byte_range()].split_whitespace();
-                self.add(words.map(str::to_string).collect(), depth);
+                self.add(&words.map(str::to_string).collect::<Vec<_>>(), depth);
             }
             "variable_assignment" => {
                 if let (Some(name), Some(value)) = (
                     node.child_by_field_name("name"),
                     node.child_by_field_name("value"),
                 ) {
-                    let value = self.word(value, script);
+                    let value = self.word(value, script, depth);
                     let name = script[name.byte_range()].to_string();
                     if value.len() <= MAX_VALUE_BYTES {
                         self.variables.insert(name, value);
@@ -575,7 +605,7 @@ impl Line {
             }
             "file_redirect" => {
                 if let Some(file) = node.child_by_field_name("destination") {
-                    let file = self.word(file, script);
+                    let file = self.word(file, script, depth);
                     if file != "/dev/null" && file.parse::<u32>().is_err() {
                         // It is a file, whatever its name looks like.
                         self.arguments.push(format!("./{file}"));
@@ -590,7 +620,16 @@ impl Line {
     }
 
     /// A word as the command gets it, as far as that can be told.
-    fn word(&self, node: Node, script: &str) -> String {
+    fn word(&mut self, node: Node, script: &str, depth: usize) -> String {
+        let word = self.expand(node, script, depth);
+        if self.spend(word.len(), depth) {
+            word
+        } else {
+            script[node.byte_range()].to_string()
+        }
+    }
+
+    fn expand(&mut self, node: Node, script: &str, depth: usize) -> String {
         let text = &script[node.byte_range()];
         match node.kind() {
             "raw_string" => return text.trim_matches('\'').to_string(),
@@ -622,7 +661,7 @@ impl Line {
             // Spaces inside quotes can belong to no node.
             word.push_str(&script[end..child.start_byte()]);
             if child.kind() != "\"" {
-                word.push_str(&self.word(child, script));
+                word.push_str(&self.word(child, script, depth));
             }
             end = child.end_byte();
         }
@@ -630,15 +669,19 @@ impl Line {
     }
 
     /// Adds a command and those that it runs in turn.
-    fn add(&mut self, words: Vec<String>, depth: usize) {
+    fn add(&mut self, words: &[String], depth: usize) {
         let Some(name) = words.first() else {
             return;
         };
-        self.commands.push(words.join(" "));
+        let bytes = words.iter().map(|word| word.len() + 1).sum();
+        if !self.spend(bytes, depth) {
+            return;
+        }
+        let command = words.join(" ");
+        self.push(&command, depth);
         let name = name.rsplit('/').next().unwrap_or(name);
         if name.len() < words[0].len() {
-            self.commands
-                .push(format!("{name}{}", &words.join(" ")[words[0].len()..]));
+            self.push(&command[words[0].len() - name.len()..], depth);
         }
         // Another shell may expand these. Braces can also hide a whole word, and an
         // interactive shell replaces `!git` with an earlier command.
@@ -695,6 +738,9 @@ impl Line {
         let mut own_words = wrapper.words;
         let mut is_value = false;
         for (at, word) in words.iter().enumerate().skip(1) {
+            if !self.spend(1, depth) {
+                return;
+            }
             if std::mem::take(&mut is_value) {
                 continue;
             }
@@ -719,7 +765,7 @@ impl Line {
                 name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
             });
             if assigns {
-                self.commands.push(words[at..].join(" "));
+                self.push(&words[at..].join(" "), depth);
                 continue;
             }
             self.add_next(&words[at..], depth);
@@ -737,8 +783,8 @@ impl Line {
     }
 
     fn add_next(&mut self, words: &[String], depth: usize) {
-        if depth < MAX_DEPTH && self.commands.len() < MAX_COMMANDS {
-            self.add(words.to_vec(), depth + 1);
+        if depth < MAX_DEPTH {
+            self.add(words, depth + 1);
         } else {
             self.is_unclear = true;
         }
