@@ -288,6 +288,9 @@ start with `red-`, so the release signs their checksums with the other assets.
 Use `packaging/linux/build.sh VERSION EXTRACTED_ARCHIVE OUTPUT_DIRECTORY`
 with nFPM 2.48.0 to reproduce them from the Linux release tarball.
 
+Revide for Linux supports glibc 2.34 too. `packaging/revide/linux.sh` checks this in
+CI. If a function needs a newer version, add it to `src/glibc.rs`.
+
 After publishing a stable release, update the Scoop manifest in
 `bucket/red-editor.json` with its Windows ZIP checksum. Update
 `packaging/arch/PKGBUILD` with the Linux tarball checksum, regenerate

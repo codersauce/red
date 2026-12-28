@@ -608,6 +608,9 @@ class CiGateTest(unittest.TestCase):
         for name in ("ci.yml", "release.yml"):
             workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
             self.assertIn("rockylinux:9 /red/red --self-check", workflow, name)
+        # Revide has no size limit here, but its package has to start there too.
+        script = (REPOSITORY_ROOT / "packaging/revide/linux.sh").read_text(encoding="utf-8")
+        self.assertIn('check_release.py glibc "$program"', script)
 
     def test_release_builds_must_have_a_working_terminal(self) -> None:
         for name, count in [("ci.yml", 1), ("release.yml", 2)]:

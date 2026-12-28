@@ -41,9 +41,10 @@ and finish active agent turns before restarting. Your normal workspace
 reopening preference applies. The terminal editor keeps its own update policy.
 
 On macOS, move Revide.app into a writable Applications folder. On Windows,
-use the default per-user installer location. On Linux, extract the official
-archive and run `sh install-linux.sh` from the extracted folder for a managed
-installation in `~/.local/opt/revide`. Include `~/.local/bin` on your PATH.
+use the default per-user installer location. On Linux with glibc 2.34 or newer,
+such as Ubuntu 22.04 or Debian 12, extract the official archive and run
+`sh install-linux.sh` from the extracted folder for a managed installation in
+`~/.local/opt/revide`. Include `~/.local/bin` on your PATH.
 The script refuses to overwrite existing launchers. For portable Linux
 archives and package manager builds, use your original installation method.
 

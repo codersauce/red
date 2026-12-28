@@ -1,4 +1,5 @@
-//! Keeps Red running on glibc 2.34, the oldest version that its Linux packages support.
+//! Keeps Red and Revide running on glibc 2.34, the oldest version that Red's Linux packages
+//! support.
 //!
 //! A program needs the glibc in which a function last changed, as the build machine knows
 //! it. The functions here take the place of those that changed later:
@@ -6,6 +7,7 @@
 //! - `hypot` and `hypotf` in 2.35. `f64::hypot` calls the first, for example in merman, and
 //!   `f32::hypot` the second.
 //! - `atan2f` in 2.43, which `f32::atan2` calls.
+//! - `acosf`, `acoshf`, `asinf`, `coshf` and `sinhf` in 2.43. Only Revide needs them.
 //!
 //! Each can go when the packages require that glibc or a newer one.
 //! `scripts/check_release.py` fails when another function needs too much.
@@ -25,9 +27,34 @@ extern "C" fn atan2f(y: f32, x: f32) -> f32 {
     libm::atan2f(y, x)
 }
 
+#[no_mangle]
+extern "C" fn acosf(x: f32) -> f32 {
+    libm::acosf(x)
+}
+
+#[no_mangle]
+extern "C" fn acoshf(x: f32) -> f32 {
+    libm::acoshf(x)
+}
+
+#[no_mangle]
+extern "C" fn asinf(x: f32) -> f32 {
+    libm::asinf(x)
+}
+
+#[no_mangle]
+extern "C" fn coshf(x: f32) -> f32 {
+    libm::coshf(x)
+}
+
+#[no_mangle]
+extern "C" fn sinhf(x: f32) -> f32 {
+    libm::sinhf(x)
+}
+
 #[cfg(test)]
 mod tests {
-    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI};
     use std::f64::consts::SQRT_2;
 
     const INFINITY: f64 = f64::INFINITY;
@@ -158,5 +185,93 @@ mod tests {
         for (y, x) in [(NAN, 1.0), (0.0, NAN), (NAN, NAN), (NAN, INFINITY)] {
             assert!(super::atan2f(y, x).is_nan(), "atan2f({y}, {x})");
         }
+    }
+
+    #[test]
+    fn functions_of_one_number_are_right_at_the_limits() {
+        const INFINITY: f32 = f32::INFINITY;
+        const NAN: f32 = f32::NAN;
+        type Function = extern "C" fn(f32) -> f32;
+        let check = |name: &str, function: Function, cases: &[(f32, f32)]| {
+            for &(x, expected) in cases {
+                let actual = function(std::hint::black_box(x));
+                if expected.is_nan() {
+                    assert!(actual.is_nan(), "{name}({x:e}) = {actual:e}");
+                    continue;
+                }
+                let step = actual.to_bits().abs_diff(expected.to_bits());
+                assert!(step <= 1, "{name}({x:e}) = {actual:e}, not {expected:e}");
+            }
+            assert!(function(NAN).is_nan(), "{name}(NaN)");
+        };
+        // Below zero, it is the same with the other sign, also for zero.
+        let odd = |cases: &[(f32, f32)]| {
+            let mirrored = cases.iter().map(|&(x, expected)| (-x, -expected));
+            cases.iter().copied().chain(mirrored).collect::<Vec<_>>()
+        };
+        let tiny = f32::from_bits(1);
+
+        check(
+            "acosf",
+            super::acosf,
+            &[
+                (1.0, 0.0),
+                (0.5, FRAC_PI_3),
+                (0.0, FRAC_PI_2),
+                (-0.5, 2.094_395_2),
+                (-1.0, PI),
+                (1.1, NAN),
+                (INFINITY, NAN),
+            ],
+        );
+        check(
+            "asinf",
+            super::asinf,
+            &odd(&[
+                (0.0, 0.0),
+                (tiny, tiny),
+                (0.5, FRAC_PI_6),
+                (1.0, FRAC_PI_2),
+                (1.1, NAN),
+            ]),
+        );
+        check(
+            "acoshf",
+            super::acoshf,
+            &[
+                (1.0, 0.0),
+                (2.0, 1.316_958),
+                (f32::MAX, 89.415_99),
+                (INFINITY, INFINITY),
+                (0.5, NAN),
+                (-2.0, NAN),
+            ],
+        );
+        // The last number before each of these two grows too large is about 89.4.
+        check(
+            "coshf",
+            super::coshf,
+            &[
+                (0.0, 1.0),
+                (tiny, 1.0),
+                (1.0, 1.543_080_6),
+                (-1.0, 1.543_080_6),
+                (89.0, 2.244_806_4e38),
+                (90.0, INFINITY),
+                (-INFINITY, INFINITY),
+            ],
+        );
+        check(
+            "sinhf",
+            super::sinhf,
+            &odd(&[
+                (0.0, 0.0),
+                (tiny, tiny),
+                (1.0, 1.175_201_2),
+                (89.0, 2.244_806_4e38),
+                (90.0, INFINITY),
+                (INFINITY, INFINITY),
+            ]),
+        );
     }
 }
