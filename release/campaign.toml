@@ -1,108 +1,60 @@
 schema_version = 1
-version = "0.18.0"
-headline = "Talk to your editor. Watch your agent."
-summary = "Red now has terminal windows. Open your shell beside your file, and watch Codex or Claude Code run builds and tests right there. And with Flare, you tell the editor what you want in your own words, and Red does it."
+version = "0.18.1"
+headline = "Your rules apply, and your unsaved text comes back"
+summary = "Claude Code now follows your Bash rules in Red's terminals too. After a crash, Red tells you that it still has your unsaved text. This release also fixes a folder listing that locked the keyboard, and Revide starts on more Linux systems."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Terminals live next to your code, and you can watch your agent run commands in them. Or press Alt-g and tell the editor what you want in your own words.
+x_post = """{launch}. Claude Code's deny and ask rules for Bash now apply in Red's terminals, and after a crash Red tells you how to get unsaved text back. Revide starts on more Linux systems.
 
 {url}"""
-bluesky_post = """{launch}. Terminals live next to your code, and you can watch your agent run commands in them. Or press Alt-g and tell the editor what you want in your own words.
+bluesky_post = """{launch}. Claude Code's deny and ask rules for Bash now apply in Red's terminals, and after a crash Red tells you how to get unsaved text back. Revide starts on more Linux systems.
 
 {url}"""
 
 [[stories]]
-id = "terminals"
-title = "Work with terminals, and share them with your agent"
-summary = "Ctrl-w t opens your shell beside your file, and Ctrl-w [ lets you search and copy its output. On macOS and Linux, Codex and Claude Code run builds, tests and servers in terminals that you can watch. Ctrl-w Enter lets you take over. An agent reads your own shell only when you mention it, and runs commands there only after you hand it over. Your Codex rules apply in these terminals, but your Claude Code rules for Bash don't. Terminals need macOS 13 or later."
+id = "claude-bash-rules"
+title = "Use your Claude Code rules in Red's terminals"
+summary = "Your deny and ask rules for Bash now also apply to the commands that Claude Code runs in Red's terminals, including a shell that you handed over. Red refuses a command that you denied and names the rule when it asks. If it can't tell whether a rule matches, it asks. As in Claude Code, a rule can't see what a script runs. Agents run commands in Red's terminals on macOS and Linux."
 status = "new"
-pull_requests = [587, 603, 605]
+pull_requests = [650, 653, 660, 661]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "flare"
-title = "Tell the editor what you want with Flare"
-summary = "Press Alt-g and say \"open a terminal next to my file\" or \"comment out the main function\". Flare does it, points at it or names the key, and u takes it back. It asks before it saves, deletes or quits. It uses the agent you configured and never sends what is in your files or terminals."
-status = "new"
-pull_requests = [599]
+id = "crash-recovery"
+title = "Get your unsaved text back after a crash"
+summary = "After a crash, the next start says that red --resume can bring back unsaved text. In Revide it's revide --resume. The command now also finds that text if you started Red normally in between, and it no longer loses scratchpads that you kept from an earlier session."
+status = "improved"
+pull_requests = [648, 655]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "agent-pictures"
-title = "Show pictures to your agent"
-summary = "Paste a screenshot into a message with Ctrl-V, or paste the path of an image. Pictures that you send and that the agent opens appear in the conversation, if your terminal can draw them."
-status = "new"
-pull_requests = [586, 592]
-channels = ["github", "discord", "in_app"]
-
-[[stories]]
-id = "long-answers"
-title = "Find your way through long answers"
-summary = "Your question stays pinned above its answer, and one key takes you to the start or the live end. Drag over text to copy it, and a short notice confirms it."
+id = "revide-linux"
+title = "Start Revide on more Linux systems"
+summary = "Revide 0.18.0 didn't start on Debian 12, Debian 13 or Ubuntu 24.04. Revide for Linux now starts on systems with glibc 2.34 or newer, like Red itself."
 status = "improved"
-pull_requests = [578, 579]
-channels = ["github", "in_app"]
-
-[[stories]]
-id = "mermaid"
-title = "See more Mermaid diagrams"
-summary = "Red now draws 15 kinds of Mermaid diagrams as text, in Markdown files and in the agent's conversation."
-status = "improved"
-pull_requests = [585]
-channels = ["github", "discord", "in_app"]
-
-[[stories]]
-id = "blood"
-title = "Spill blood over the page"
-summary = "Type :blood and blood runs over your file until the new Blood theme is in place. From then on, deleted text bleeds away, new errors drip and heal when you fix them, and saving makes the cursor beat. In Revide it's a glossy liquid. Your text stays readable and never changes. Type :blood again to end it. The first .blood file you open bleeds once by itself, calmly, and your theme stays. Warning: by default, :blood flashes red quickly over large parts of the window, which can be dangerous for people with photosensitive epilepsy. Set calm_blood = true for a calmer version, or reduced_motion = true under [agent] for no motion."
-status = "new"
-pull_requests = [619, 630, 633, 635, 636]
+pull_requests = [657]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "revide-cursor"
-title = "Pick from six new cursor effects in Revide"
-summary = "Blood, portal, tesla, silk, wake and shatter join the six that were there. They are off by default and only paint, so your text never changes."
-status = "new"
-pull_requests = [620]
+id = "folder-listing"
+title = "Keep typing in a folder listing"
+summary = "Pressing d, y, c or > in a folder listing no longer locks the keyboard. And when Red finds no definition, it now also shows the problem that the language server reported."
+status = "improved"
+pull_requests = [649]
 channels = ["github", "discord", "in_app"]
 
 [[stories]]
-id = "local-files"
-title = "Open projects from others more safely"
-summary = "Red now picks pictures, repositories and previews only on your computer or on the network share that your project is on. Flare asks before it follows a link to another computer. We recommend this update to everyone who uses Red on Windows."
+id = "shared-terminals"
+title = "Decide when the agent sees your terminal"
+summary = "If a message that names your terminal has to wait, the agent can read the terminal only once the message is sent. Until then, Ctrl-w Enter in that terminal takes it back. On a very busy computer, the agent no longer misses the last output of a command. If you gave Ctrl-w Tab a command of your own, it now works in terminals that you don't share."
 status = "improved"
-pull_requests = [617, 626]
+pull_requests = [651, 653, 654]
 channels = ["github", "discord", "in_app"]
 
 [[stories]]
-id = "insert-keys"
-title = "Use Vim's Insert mode keys"
-summary = "Ctrl-w deletes a word, Ctrl-u deletes back to the start of the line, Ctrl-r inserts a register and Ctrl-c leaves Insert mode, as in Neovim. Escape now also cancels a number that you started to type."
+id = "detached-sessions"
+title = "End a detached session cleanly"
+summary = "Quitting in an attached terminal, for example with :wq, no longer reports \"Broken pipe\". red --stop now waits until the session has ended, so you can start it again right away. Detached sessions need macOS or Linux."
 status = "improved"
-pull_requests = [591, 601, 621]
-channels = ["github", "in_app"]
-
-[[stories]]
-id = "suggestions"
-title = "Get suggestions while a project is still loading"
-summary = "When a language server breaks off a question because a file has changed, Red asks again instead of showing nothing. In large Rust projects, methods after a dot appear much sooner. rust-analyzer uses more memory for that, and the language guide shows how to switch it off."
-status = "improved"
-pull_requests = [623]
-channels = ["github", "in_app"]
-
-[[stories]]
-id = "claude-worktrees"
-title = "Use Claude Code in Git worktrees"
-summary = "If you've told Claude Code to trust a repository, Red now also starts it in that repository's worktrees."
-status = "improved"
-pull_requests = [622]
-channels = ["github", "in_app"]
-
-[[stories]]
-id = "reliability"
-title = "Lose less when something goes wrong"
-summary = "Red keeps running and keeps your unsaved text in many more cases, such as damaged files, stuck language servers and crashes. :LspRestart replaces a language server that got stuck."
-status = "improved"
-pull_requests = [576, 577, 580, 588, 589, 612, 613]
+pull_requests = [637, 652, 662]
 channels = ["github", "in_app"]

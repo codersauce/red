@@ -2,6 +2,37 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.18.1](https://github.com/codersauce/red/compare/v0.18.0...v0.18.1)
+
+### Features
+
+- **claude:** Follow the user's Bash permission rules in Red's terminals ([#650](https://github.com/codersauce/red/issues/650)) ([8983d24](https://github.com/codersauce/red/commit/8983d2414e6bc8ac0d1d0f7fef62be8e50bcb2cc))
+
+### Bug Fixes
+
+- **detach:** Keep a session running if red --stop can't save its unsaved text ([#662](https://github.com/codersauce/red/issues/662)) ([69f0af6](https://github.com/codersauce/red/commit/69f0af6e4ef4e675d7e064947e2a3c3c5099c012))
+- **claude:** Compare command names with the bash rules in any letter case ([#661](https://github.com/codersauce/red/issues/661)) ([ac77eb8](https://github.com/codersauce/red/commit/ac77eb88194c81a04ab82520037f7ab8b77f9798))
+- **claude:** Limit how long red checks deeply nested commands ([#660](https://github.com/codersauce/red/issues/660)) ([80fc24c](https://github.com/codersauce/red/commit/80fc24c2ad3352b706c10b6741b67a1f36f2a5b0))
+- **deps:** Update zbus to 5.19.1 for RUSTSEC-2026-0724 ([#656](https://github.com/codersauce/red/issues/656)) ([fefc084](https://github.com/codersauce/red/commit/fefc084fe4caae5db8b18c2d8aed6a40d861f0e7))
+- **revide:** Start on Linux systems with glibc 2.34 or newer ([#657](https://github.com/codersauce/red/issues/657)) ([00ed410](https://github.com/codersauce/red/commit/00ed41099b0495c3977c1ebfd8eba8ed50b9a9b6))
+- **session:** Keep scratchpads that a resumed editor never had open ([#655](https://github.com/codersauce/red/issues/655)) ([2432fab](https://github.com/codersauce/red/commit/2432fabb9d6a38dec8ec558e1e0f09196db1a82a))
+- **terminal:** Keep the user's own keys in terminals that are not shared ([#654](https://github.com/codersauce/red/issues/654)) ([e03a709](https://github.com/codersauce/red/commit/e03a7092d14bfb3865843f514a4c1a5b12b72020))
+- **terminal:** Withdraw a waiting share with ctrl-w enter, keep a program's last output, and close two bash rule gaps ([#653](https://github.com/codersauce/red/issues/653)) ([d9c5bcd](https://github.com/codersauce/red/commit/d9c5bcd409c7e29351e7b5042f5e6126c4b3ffc6))
+- **detach:** Make red --stop wait for the end and leave attached terminals without an error ([#652](https://github.com/codersauce/red/issues/652)) ([64f6b64](https://github.com/codersauce/red/commit/64f6b643beb0ef423bbf44e4cfb39c791aa850ec))
+- **detach:** Exit successfully when an attached client quits ([#637](https://github.com/codersauce/red/issues/637)) ([6979b17](https://github.com/codersauce/red/commit/6979b17590b8cda3224feb76fa59e025d15d959e))
+- **agent:** Share a terminal only when the message that names it is sent ([#651](https://github.com/codersauce/red/issues/651)) ([b8c1e59](https://github.com/codersauce/red/commit/b8c1e59f8142ba9662be7d0a91c83c1d22977d48))
+- **editor:** Free a stuck folder listing and say why there is no definition ([#649](https://github.com/codersauce/red/issues/649)) ([9adf71f](https://github.com/codersauce/red/commit/9adf71fff32d2f9d976986e61aada63e07874b61))
+- **session:** Point out unsaved text after a crash and bring all of it back ([#648](https://github.com/codersauce/red/issues/648)) ([bf8d02c](https://github.com/codersauce/red/commit/bf8d02c2011b8c3fc6fc1c5e6189e35cf101e989))
+- **packaging:** Update Scoop and Arch packages to v0.18.0 ([#647](https://github.com/codersauce/red/issues/647)) ([c9de53d](https://github.com/codersauce/red/commit/c9de53dd12874627efa74a7cf5785951472c6a8e))
+
+### Testing
+
+- Keep stand-in programs from failing with "Text file busy" ([#658](https://github.com/codersauce/red/issues/658)) ([b4459e2](https://github.com/codersauce/red/commit/b4459e2061c252c69d00ce72237dd7a0e9d3fbb6))
+
+### Continuous Integration
+
+- **release:** Allow a manual release build on WarpBuild Macs ([#646](https://github.com/codersauce/red/issues/646)) ([bbf7648](https://github.com/codersauce/red/commit/bbf764858fd75b104db7baa2c18beae93aea9857))
+
 ## [0.18.0](https://github.com/codersauce/red/compare/v0.17.0...v0.18.0)
 
 ### Features
