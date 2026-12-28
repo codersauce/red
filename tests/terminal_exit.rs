@@ -393,10 +393,12 @@ fn a_deleted_start_folder_is_only_an_error() {
     assert!(terminal.end().success());
 }
 
+/// Of the message that text can be brought back. Red may move the cursor over a space
+/// instead of writing it.
+const HINT: &str = "--resume`";
+
 #[test]
 fn a_start_after_a_lost_session_says_how_to_get_its_text_back() {
-    // Red may move the cursor over a space instead of writing it.
-    const HINT: &str = "--resume`";
     let home = tempfile::tempdir().unwrap();
     let folder = tempfile::tempdir().unwrap();
     let file = folder.path().join("a.txt");
@@ -433,4 +435,76 @@ fn a_start_after_a_lost_session_says_how_to_get_its_text_back() {
     last.keys(":q!\r");
     assert!(last.end().success());
     assert!(!last.wrote(HINT), "nothing is left to bring back");
+}
+
+/// The owner of a detached session, which would outlive a test that fails.
+struct DetachedOwner(Pid);
+
+impl Drop for DetachedOwner {
+    fn drop(&mut self) {
+        let _ = kill(self.0, Signal::SIGKILL);
+    }
+}
+
+#[test]
+fn stopping_a_session_from_elsewhere_ends_its_terminal_without_an_error() {
+    enum End {
+        Stop,
+        StopWhileFrozen,
+        Crash,
+    }
+    for end in [End::Stop, End::StopWhileFrozen, End::Crash] {
+        // Socket paths are limited to about 100 bytes.
+        let home = tempfile::tempdir_in("/tmp").unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
+        let mut terminal = Terminal::start(home.path(), folder.path(), &["--detach=work", "a.txt"]);
+        let run = home.path().join(".config/red/run");
+        let pid = std::fs::read_to_string(run.join("work.pid")).unwrap();
+        let owner = DetachedOwner(Pid::from_raw(pid.trim().parse().unwrap()));
+        let client = Pid::from_raw(terminal.red.id().try_into().unwrap());
+
+        if matches!(end, End::Stop) {
+            terminal.keys("iunsaved ");
+            terminal.leave_insert_mode();
+        }
+        if matches!(end, End::StopWhileFrozen) {
+            kill(client, Signal::SIGSTOP).unwrap();
+        }
+        if matches!(end, End::Crash) {
+            kill(owner.0, Signal::SIGKILL).unwrap();
+        } else {
+            let stop = Command::new(env!("CARGO_BIN_EXE_red"))
+                .arg("--stop=work")
+                .env("HOME", home.path())
+                .env("XDG_CONFIG_HOME", home.path().join(".config"))
+                .status()
+                .unwrap();
+            assert!(stop.success());
+        }
+        if matches!(end, End::StopWhileFrozen) {
+            // The session does not wait until the connection expires after 15 seconds.
+            let start = Instant::now();
+            terminal.wait_for("the end of the session", |_| {
+                !run.join("work.sock").exists()
+            });
+            assert!(start.elapsed() < Duration::from_secs(10));
+            continue;
+        }
+
+        let crashed = matches!(end, End::Crash);
+        assert_eq!(terminal.end().code(), Some(i32::from(crashed)));
+        assert!(!terminal.is_raw(), "raw mode is still on");
+        if crashed {
+            terminal.wait_for("the lost connection", |terminal| terminal.wrote("Error:"));
+        }
+        assert_eq!(terminal.wrote("Error:"), crashed);
+        if matches!(end, End::Stop) {
+            // Nobody has agreed to lose the text.
+            let mut next = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+            next.wait_for("the hint", |terminal| terminal.wrote(HINT));
+            next.keys(":q\r");
+            assert!(next.end().success());
+        }
+    }
 }

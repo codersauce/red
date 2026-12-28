@@ -31,6 +31,10 @@ const ATTACHED_CLIENT_GRACE: Duration = Duration::from_millis(500);
 #[cfg(unix)]
 const LEAVING_CLIENT_LIMIT: Duration = Duration::from_secs(3);
 
+/// How long an attached client may take to hear that another one has stopped the session.
+#[cfg(unix)]
+const STOPPED_CLIENT_LIMIT: Duration = Duration::from_secs(1);
+
 #[cfg(unix)]
 enum Attachment {
     Free,
@@ -117,6 +121,16 @@ pub async fn serve_editor_session(
                 tokio::select! {
                     biased;
                     Some(()) = stop_receiver.recv() => {
+                        core.lock().await.stop();
+                        // An attached client leaves once it has received its next render.
+                        _ = tokio::time::timeout(
+                            STOPPED_CLIENT_LIMIT,
+                            attachment
+                                .subscribe()
+                                .wait_for(|attachment| matches!(attachment, Attachment::Free)),
+                        )
+                        .await;
+                        session.withdraw();
                         core.lock().await.shutdown().await;
                         return Ok(());
                     }
@@ -155,6 +169,7 @@ pub async fn serve_editor_session(
                         }
                         // Let an attached client receive the final render on its next poll.
                         if core.stopped() && matches!(*attachment.borrow(), Attachment::Free) {
+                            session.withdraw();
                             core.shutdown().await;
                             return Ok(());
                         }
@@ -1304,6 +1319,45 @@ mod tests {
         };
         let (stop, ()) = tokio::join!(serve_editor_connection(server, "token", owner), reconnect);
         assert!(!stop.unwrap());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_name_is_free_only_when_its_owner_is_gone() {
+        const SHORT: Duration = Duration::from_millis(30);
+        let directory = tempfile::tempdir().unwrap();
+        let directory = directory.path();
+        // Nobody has ever used it.
+        wait_for_free_session(directory, "work", SHORT)
+            .await
+            .unwrap();
+        let session = bind_session(directory, "work").unwrap();
+
+        let refused = wait_for_free_session(directory, "work", CLIENT_RESPONSE_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("already running"), "{refused}");
+        assert!(!wait_for_session_end(directory, "work", SHORT)
+            .await
+            .unwrap());
+
+        session.withdraw();
+        let ending = wait_for_free_session(directory, "work", SHORT)
+            .await
+            .unwrap_err();
+        assert!(ending.to_string().contains("still ending"), "{ending}");
+        let end = async {
+            tokio::time::sleep(SHORT).await;
+            drop(session);
+        };
+        let (free, ended, ()) = tokio::join!(
+            wait_for_free_session(directory, "work", CLIENT_RESPONSE_TIMEOUT),
+            wait_for_session_end(directory, "work", CLIENT_RESPONSE_TIMEOUT),
+            end
+        );
+        free.unwrap();
+        assert!(ended.unwrap());
+        bind_session(directory, "work").unwrap();
     }
 
     #[cfg(unix)]

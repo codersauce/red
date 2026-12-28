@@ -2,6 +2,8 @@
 
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
 use tokio::net::UnixListener;
 
 #[cfg(unix)]
@@ -59,14 +61,20 @@ impl BoundSession {
     pub fn token(&self) -> &str {
         &self.token
     }
+
+    /// Takes the session out of reach once it begins to end. The name stays claimed until
+    /// this value drops.
+    pub(crate) fn withdraw(&self) {
+        _ = std::fs::remove_file(&self.paths.socket);
+        _ = std::fs::remove_file(&self.paths.token);
+        _ = std::fs::remove_file(&self.paths.pid);
+    }
 }
 
 #[cfg(unix)]
 impl Drop for BoundSession {
     fn drop(&mut self) {
-        _ = std::fs::remove_file(&self.paths.socket);
-        _ = std::fs::remove_file(&self.paths.token);
-        _ = std::fs::remove_file(&self.paths.pid);
+        self.withdraw();
     }
 }
 
@@ -90,7 +98,7 @@ pub fn bind_session(directory: &Path, name: &str) -> anyhow::Result<BoundSession
     let paths = SessionPaths::new(directory, name)?;
     // The PID and token appear after the socket, so liveness alone cannot
     // protect an owner that is still starting.
-    let owner = WorkspaceLock::try_acquire(&directory.join(format!("{name}.lock")))?
+    let owner = WorkspaceLock::try_acquire(&owner_lock_path(directory, name))?
         .ok_or_else(|| anyhow::anyhow!("detach session `{name}` is already running"))?;
     if std::fs::symlink_metadata(&paths.socket).is_ok() {
         let active = session_is_active(directory, name)?;
@@ -114,6 +122,67 @@ pub fn bind_session(directory: &Path, name: &str) -> anyhow::Result<BoundSession
         token,
         _owner: owner,
     })
+}
+
+#[cfg(unix)]
+fn owner_lock_path(directory: &Path, name: &str) -> PathBuf {
+    directory.join(format!("{name}.lock"))
+}
+
+#[cfg(unix)]
+/// Waits until no owner holds this name any more. Returns `false` if one still does after
+/// `limit`.
+///
+/// An owner that has been asked to stop still saves its work and ends its programs.
+pub async fn wait_for_session_end(
+    directory: &Path,
+    name: &str,
+    limit: Duration,
+) -> anyhow::Result<bool> {
+    SessionPaths::new(directory, name)?;
+    let deadline = tokio::time::Instant::now() + limit;
+    while owner_is_present(directory, name)? {
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(true)
+}
+
+#[cfg(unix)]
+/// Waits until a new owner can use this name. An owner that is just ending gets time until
+/// `limit`; one that runs is an error at once.
+pub async fn wait_for_free_session(
+    directory: &Path,
+    name: &str,
+    limit: Duration,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        anyhow::ensure!(
+            !session_is_active(directory, name)?,
+            "detach session `{name}` is already running; use `red --attach {name}`"
+        );
+        if !owner_is_present(directory, name)? {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "detach session `{name}` is still ending; try again in a moment"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[cfg(unix)]
+fn owner_is_present(directory: &Path, name: &str) -> anyhow::Result<bool> {
+    let lock = owner_lock_path(directory, name);
+    // Looking must not create the file.
+    if std::fs::symlink_metadata(&lock).is_err() {
+        return Ok(false);
+    }
+    Ok(WorkspaceLock::try_acquire(&lock)?.is_none())
 }
 
 #[cfg(unix)]

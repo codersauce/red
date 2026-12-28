@@ -774,11 +774,11 @@ fn saved_texts(home: &Path) -> Vec<String> {
         .collect()
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn restarting_a_crashed_session_keeps_its_unsaved_text() {
+/// Creates a folder for the settings and files of a real owner.
+fn detached_home() -> tempfile::TempDir {
     // Socket paths are limited to about 100 bytes.
-    let home = tempfile::tempdir_in("/tmp").unwrap();
-    let home = home.path().canonicalize().unwrap();
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let home = directory.path();
     std::fs::create_dir(home.join("red")).unwrap();
     // No language server, welcome or release screen, or system clipboard.
     std::fs::write(
@@ -795,7 +795,34 @@ async fn restarting_a_crashed_session_keeps_its_unsaved_text() {
     )
     .unwrap();
     std::fs::write(home.join("a.txt"), "on disk\n").unwrap();
+    directory
+}
 
+#[tokio::test(flavor = "current_thread")]
+async fn stopping_a_session_waits_until_its_name_is_free() {
+    let home = detached_home();
+    let home = home.path().canonicalize().unwrap();
+    let (owner, mut client) = DetachedOwner::start(&home).await;
+    type_text(&mut client, "iunsaved ").await;
+
+    let stop = std::process::Command::new(env!("CARGO_BIN_EXE_red"))
+        .arg("--stop=work")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(stop.status.success(), "{stop:?}");
+    bind_session(&owner.run, "work").expect("the old owner still holds the name");
+    assert!(saved_texts(&home)
+        .iter()
+        .any(|text| text.contains("unsaved on disk")));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn restarting_a_crashed_session_keeps_its_unsaved_text() {
+    let home = detached_home();
+    let home = home.path().canonicalize().unwrap();
     let (owner, mut client) = DetachedOwner::start(&home).await;
     type_text(&mut client, "ilost ").await;
     wait_for_saved_text(&mut client, &home, "lost on disk").await;
