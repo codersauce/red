@@ -28569,10 +28569,10 @@ impl Editor {
 
         (
             SessionSnapshot {
-                workspace_generation: self
+                opened_session: self
                     .workspace_session
                     .as_ref()
-                    .and_then(|session| session.opened_generation()),
+                    .and_then(|session| session.opened()),
                 registers: self.registers.clone(),
                 jumps,
                 jump_index,

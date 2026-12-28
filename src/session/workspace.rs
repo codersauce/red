@@ -11,7 +11,7 @@ use sha2::{Digest as _, Sha256};
 use crate::private_storage::WorkspaceLock;
 
 use super::{
-    SessionBufferSnapshot, SessionSnapshot, SessionStore, SnapshotWriteDirectory,
+    SavedSessionId, SessionBufferSnapshot, SessionSnapshot, SessionStore, SnapshotWriteDirectory,
     MAX_SESSION_SNAPSHOT_BYTES,
 };
 
@@ -21,8 +21,8 @@ pub struct WorkspaceSession {
     workspace: PathBuf,
     owner: String,
     lock: Option<WorkspaceLock>,
-    /// Generation of the saved session that this editor may replace, 0 if there was none.
-    opened: Option<u64>,
+    /// The saved session that this editor may replace.
+    opened: Option<SavedSessionId>,
     /// Scratchpads of the saved session that a resumed editor didn't have open.
     unopened: Vec<SessionBufferSnapshot>,
 }
@@ -97,7 +97,7 @@ impl WorkspaceSession {
             return Ok(None);
         }
         let mut snapshot = self.load_claimed()?;
-        self.opened = Some(snapshot.as_ref().map_or(0, |snapshot| snapshot.generation));
+        self.opened = Some(SavedSessionId::of(snapshot.as_ref()));
         if let Some(snapshot) = &mut snapshot {
             refresh_workspace_files(snapshot);
         }
@@ -113,8 +113,8 @@ impl WorkspaceSession {
             return Ok(());
         }
         let saved = self.load_claimed()?;
-        let generation = saved.as_ref().map_or(0, |saved| saved.generation);
-        if resumed.workspace_generation != Some(generation) {
+        let id = SavedSessionId::of(saved.as_ref());
+        if resumed.opened_session != Some(id) {
             self.unopened = saved
                 .into_iter()
                 .flat_map(|saved| saved.buffers)
@@ -127,12 +127,12 @@ impl WorkspaceSession {
                 .collect();
         }
         // After another crash, the next resume has to look for them again.
-        self.opened = self.unopened.is_empty().then_some(generation);
+        self.opened = self.unopened.is_empty().then_some(id);
         Ok(())
     }
 
     /// The saved session that this editor may replace, for its recovery snapshots.
-    pub(crate) fn opened_generation(&self) -> Option<u64> {
+    pub(crate) fn opened(&self) -> Option<SavedSessionId> {
         self.opened
     }
 
@@ -200,6 +200,8 @@ impl WorkspaceSession {
             if let Some(mut existing) = self.load(&store)?.or_else(legacy_snapshot) {
                 let scratchpads = snapshot.buffers.into_iter().filter(is_filled_scratchpad);
                 add_scratchpads(&mut existing, scratchpads)?;
+                // With its old time, two such sessions could look like the same one.
+                existing.saved_at_ms = snapshot.saved_at_ms;
                 snapshot = existing;
             }
         }

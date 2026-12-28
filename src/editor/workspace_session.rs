@@ -454,4 +454,65 @@ mod tests {
         resume_and_quit(session(), &snapshot).await;
         assert_eq!(saved_scratchpads(), ["!new\n", "!kept\n"]);
     }
+
+    /// The number of a saved session can come round again, but its scratchpads are others.
+    #[tokio::test]
+    async fn a_resumed_editor_keeps_scratchpads_of_a_session_with_the_same_number() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Loss {
+            Damaged,
+            DamagedThenAdded,
+            Deleted,
+        }
+        for loss in [Loss::Damaged, Loss::DamagedThenAdded, Loss::Deleted] {
+            let temp = tempfile::tempdir().unwrap();
+            let workspace = temp.path().canonicalize().unwrap();
+            let session = || WorkspaceSession::new(temp.path(), workspace.clone());
+            // `opens` is an editor that shows the saved session. Another only adds to it.
+            let save = async |text: &str, opens: bool| {
+                let mut session = session();
+                if opens {
+                    session.claim_and_load().unwrap();
+                }
+                let mut editor = editor(vec![Buffer::new(None, text.into())]);
+                editor.set_workspace_session(session, None);
+                assert!(quit(&mut editor, false).await);
+            };
+            let store = workspace.join("workspace-sessions");
+
+            save("first\n", true).await;
+            save("second\n", loss != Loss::DamagedThenAdded).await;
+            let mut opened = session();
+            let saved = opened.claim_and_load().unwrap().unwrap();
+            assert_eq!(saved.generation, 2);
+            let mut lost = editor(Editor::buffers_from_session_snapshot(&saved));
+            lost.set_workspace_session(opened, Some(&saved));
+            let snapshot = lost.test_session_snapshot();
+            drop(lost);
+
+            if loss == Loss::Deleted {
+                std::fs::remove_dir_all(&store).unwrap();
+                save("again\n", true).await;
+            } else {
+                let folder = std::fs::read_dir(&store).unwrap().next().unwrap();
+                std::fs::write(folder.unwrap().path().join("latest.json"), "{").unwrap();
+            }
+            save("later\n", loss != Loss::DamagedThenAdded).await;
+
+            let mut resuming = session();
+            resuming.claim_for_resume(&snapshot).unwrap();
+            let mut resumed = editor(Editor::buffers_from_session_snapshot(&snapshot));
+            resumed.set_workspace_session(resuming, None);
+            assert!(quit(&mut resumed, true).await);
+            drop(resumed);
+            let saved = session().claim_and_load().unwrap().unwrap();
+            let texts: Vec<_> = saved
+                .buffers
+                .iter()
+                .map(|it| it.contents.as_str())
+                .collect();
+            assert!(texts.contains(&"later\n"), "{loss:?}: {texts:?}");
+            assert!(texts.contains(&"second\n"), "{loss:?}: {texts:?}");
+        }
+    }
 }
