@@ -549,7 +549,13 @@ impl Editor {
         {
             // Control can change hands while the user reads frozen output.
             let (prefix, _) = self.terminal_prefix();
-            if Self::key_string_for_event(event).as_deref() == Some(prefix.as_str()) {
+            // Where nothing is shared, the key keeps what it means in Normal mode.
+            let is_free = self.active_terminal_control().is_some()
+                || matches!(
+                    self.normal_keys().get(&prefix),
+                    None | Some(KeyAction::Nested(_))
+                );
+            if is_free && Self::key_string_for_event(event).as_deref() == Some(prefix.as_str()) {
                 let mut keys = self.window_keys(&prefix);
                 self.add_control_keys(&mut keys);
                 return Some(Some(KeyAction::Nested(keys)));
@@ -694,15 +700,20 @@ impl Editor {
         is_own && !self.config.disable_ai || self.active_terminal_control().is_some()
     }
 
-    /// Keys for terminals, and for one that can change hands.
+    /// Keys for terminals, and for one that can change hands. Where nothing is shared, the
+    /// user's own bindings come first.
     fn add_control_keys(&self, keys: &mut HashMap<String, KeyAction>) {
+        let is_shared = self.active_terminal_control().is_some();
+        let mut add = |key: &str, action| {
+            if is_shared || !keys.contains_key(key) {
+                keys.insert(key.to_string(), KeyAction::Single(action));
+            }
+        };
         if self.window_terminal(self.window()).is_some() {
-            let action = KeyAction::Single(Action::NextTerminal);
-            keys.insert("Tab".to_string(), action);
+            add("Tab", Action::NextTerminal);
         }
         if self.has_control_key() {
-            let action = KeyAction::Single(Action::ToggleTerminalControl);
-            keys.insert("Enter".to_string(), action);
+            add("Enter", Action::ToggleTerminalControl);
         }
     }
 
