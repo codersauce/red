@@ -5,7 +5,7 @@
 //! would: a doubt becomes a question. What a script, an alias or `make` runs is out of
 //! sight for both.
 
-use crate::agent_tools::presentation::label;
+use crate::agent_tools::{presentation::label, terminal::fold_case};
 use serde_json::Value;
 use std::{collections::HashMap, path::Path};
 use tree_sitter::{Node, Parser};
@@ -76,6 +76,15 @@ impl Rule {
     }
 }
 
+/// The command, or a rule's pattern, with its name in small letters if it isn't already. On
+/// a Mac, `GIT` starts `git`. The name ends before `end`.
+fn fold_name(command: &str, end: fn(char) -> bool) -> Option<String> {
+    let (name, rest) = command.split_at(command.find(end).unwrap_or(command.len()));
+    let folded = fold_case(name);
+    // The case of a variable counts, as in `X=1`.
+    (folded != name && !name.contains('=')).then(|| folded + rest)
+}
+
 const GLOB: [char; 3] = ['*', '?', '['];
 
 /// Puts `*` in place of every wildcard.
@@ -104,8 +113,17 @@ fn names(path: &str) -> Vec<&str> {
 /// Whether a name of a file rule could mean this file or folder. Case doesn't count on
 /// every disk.
 fn fits(name: &str, file: &str) -> bool {
-    let name = widen(&name.to_lowercase().replace('\\', "*"));
-    overlap(&name, &file.to_lowercase())
+    let name = widen(&fold_case(name).replace('\\', "*"));
+    overlap(&name, &fold_case(file))
+}
+
+/// A word and the parts of it that could be a file, as in `if=file`, `@file` and `-ffile`.
+fn values(word: &str) -> impl Iterator<Item = &str> {
+    let option = word.strip_prefix('-').filter(|it| !it.starts_with('-'));
+    let attached = option.and_then(|option| option.get(1..));
+    let parts = word.split(['=', '@', ':', ',']);
+    let parts = attached.into_iter().chain(parts);
+    std::iter::once(word).chain(parts.filter(move |part| !part.is_empty() && *part != word))
 }
 
 /// Whether a text exists that both patterns match. `*` stands for any text.
@@ -189,10 +207,16 @@ impl Rules {
             } else {
                 &mut self.ask
             };
-            rules.push(Rule {
+            let ends: [fn(char) -> bool; 2] =
+                [char::is_whitespace, |c| c == '*' || c.is_whitespace()];
+            let folded = ends.map(|end| fold_name(&pattern, end));
+            let mut patterns: Vec<_> = folded.into_iter().flatten().collect();
+            patterns.dedup();
+            patterns.push(pattern);
+            rules.extend(patterns.into_iter().map(|pattern| Rule {
                 text: label(text, 128),
                 pattern,
-            });
+            }));
         } else if let (true, "Read" | "Edit", Some(path)) = (denies, tool.pattern.as_str(), content)
         {
             self.files.push(path.trim_end_matches(')').to_string());
@@ -236,6 +260,7 @@ impl Rules {
             || line.is_unclear
             || self.may_name_file(&line)
             || self.may_expand_to_match(&line)
+            || self.may_match_without_options(&line)
             || self.protects(folder)
             || folder.is_some_and(|folder| self.may_follow_link(&line, folder));
         let mut verdict = if doubt {
@@ -266,8 +291,12 @@ impl Rules {
             let any_name = names.iter().all(|name| name.contains(GLOB));
             line.arguments.iter().any(|word| {
                 word.contains(['/', '.', '~', '*', '?', '['])
-                    || any_name && !word.starts_with('-')
-                    || names.iter().any(|name| fits(name, word))
+                    || any_name && (!word.starts_with('-') || word.contains('='))
+                    || names.iter().any(|name| {
+                        // The same accent can be written in two ways.
+                        !name.is_ascii() && !word.is_ascii()
+                            || values(word).any(|value| fits(name, value))
+                    })
             })
         }) || self.protects_files() && line.changes_folder
     }
@@ -285,7 +314,7 @@ impl Rules {
             }
             folders.push(folders[folders.len() - 1].join(target));
         }
-        let mut words: Vec<_> = line.arguments.iter().collect();
+        let mut words: Vec<_> = line.arguments.iter().flat_map(|it| values(it)).collect();
         words.sort_unstable();
         words.dedup();
         words.len() > 1000
@@ -311,6 +340,33 @@ impl Rules {
                         .chain(&self.ask)
                         .any(|rule| rule.may_match(command))
             })
+    }
+
+    /// Whether a rule would match if the command had no options before its subcommand, as
+    /// in `git -C folder push`. Which of them take the next word is not known.
+    fn may_match_without_options(&self, line: &Line) -> bool {
+        let has_options = |command: &&String| {
+            let second = command.split_whitespace().nth(1);
+            second.is_some_and(|word| word.starts_with(['-', '+']))
+        };
+        let mut commands = line.commands.iter().filter(has_options).peekable();
+        if commands.peek().is_none() {
+            return false;
+        }
+        let rules = self.deny.iter().chain(&self.ask);
+        let patterns: Vec<_> = rules
+            .filter_map(|rule| {
+                let (name, rest) = rule.pattern.split_once(' ')?;
+                let rest = rest.strip_suffix(" *").unwrap_or(rest);
+                (rest != "*").then(|| format!("{name} * {rest}"))
+            })
+            .flat_map(|pattern| [format!("{pattern} *"), pattern])
+            .map(|pattern| Rule {
+                text: String::new(),
+                pattern,
+            })
+            .collect();
+        commands.any(|command| patterns.iter().any(|rule| rule.matches(command)))
     }
 
     /// Whether a rule covers the files in `folder`. A command there can use one without
@@ -500,8 +556,11 @@ impl Line {
     }
 
     fn push(&mut self, command: &str, depth: usize) {
-        if self.spend(command.len(), depth) {
+        let folded = fold_name(command, char::is_whitespace);
+        let bytes = command.len() + folded.as_ref().map_or(0, String::len);
+        if self.spend(bytes, depth) {
             self.commands.push(command.to_string());
+            self.commands.extend(folded);
         }
     }
 
@@ -683,6 +742,11 @@ impl Line {
         if name.len() < words[0].len() {
             self.push(&command[words[0].len() - name.len()..], depth);
         }
+        // The shell's own `r` repeats a command, but `R` is a language.
+        self.is_unclear |= RUNNERS.contains(&name) || !name.is_ascii();
+        let name = fold_case(name);
+        let name = name.as_str();
+        self.is_unclear |= RUNNERS.contains(&name) && name != "r";
         // Another shell may expand these. Braces can also hide a whole word, and an
         // interactive shell replaces `!git` with an earlier command.
         self.is_unclear |= name.contains(['*', '?', '[', '{', '$', '`'])
@@ -717,7 +781,6 @@ impl Line {
                 None => self.changes_folder = true,
             }
         }
-        self.is_unclear |= RUNNERS.contains(&name);
         if matches!(name, "eval" | "trap" | "alias") {
             self.is_unclear = true;
             self.read(&words[1..].join(" "), depth + 1);

@@ -213,6 +213,9 @@ fn deleting_by_force_and_sudo_are_found_anywhere() {
         "echo $(sudo id)",
         "bash -c 'rm -f x'",
         "sudo ls",
+        "SUDO ls",
+        "\u{17f}udo ls",
+        "/bin/RM -f x",
     ] {
         assert!(tools::looks_destructive(script), "{script}");
     }
