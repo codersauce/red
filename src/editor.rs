@@ -45884,20 +45884,14 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
     #[cfg(unix)]
     #[tokio::test]
     async fn save_trims_trailing_whitespace_before_external_formatting() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("document.testfmt");
         std::fs::write(&path, "hello  \n").unwrap();
         let formatter = root.path().join("reject-trailing-whitespace");
-        std::fs::write(
+        crate::test_program::write_program(
             &formatter,
             "#!/bin/sh\ncontents=$(cat)\nif printf '%s' \"$contents\" | grep -q '[[:blank:]]$'; then exit 9; fi\nprintf '%s\\n' \"$contents\" | tr 'a-z' 'A-Z'\n",
-        )
-        .unwrap();
-        let mut permissions = std::fs::metadata(&formatter).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&formatter, permissions).unwrap();
+        );
 
         let mut config = Config::default();
         config.lsp.enabled = false;
@@ -45935,16 +45929,11 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
     #[cfg(unix)]
     #[tokio::test]
     async fn external_formatter_is_undoable_and_runs_before_save_by_default() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("document.testfmt");
         std::fs::write(&path, "hello\n").unwrap();
         let formatter = root.path().join("uppercase-format");
-        std::fs::write(&formatter, "#!/bin/sh\ntr 'a-z' 'A-Z'\n").unwrap();
-        let mut permissions = std::fs::metadata(&formatter).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&formatter, permissions).unwrap();
+        crate::test_program::write_program(&formatter, "#!/bin/sh\ntr 'a-z' 'A-Z'\n");
 
         let mut config = Config::default();
         config.lsp.enabled = false;
@@ -46023,16 +46012,14 @@ require("red").on("buffer:changed", function(ctx) ctx.ui.message("changed") end)
     #[cfg(unix)]
     #[tokio::test]
     async fn failing_external_formatter_saves_unformatted_without_lsp_fallback() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("document.testfmt");
         std::fs::write(&path, "unformatted\n").unwrap();
         let formatter = root.path().join("failing-format");
-        std::fs::write(&formatter, "#!/bin/sh\necho 'invalid syntax' >&2\nexit 7\n").unwrap();
-        let mut permissions = std::fs::metadata(&formatter).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&formatter, permissions).unwrap();
+        crate::test_program::write_program(
+            &formatter,
+            "#!/bin/sh\necho 'invalid syntax' >&2\nexit 7\n",
+        );
 
         let mut config = Config::default();
         config.lsp.enabled = false;

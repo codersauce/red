@@ -9,7 +9,7 @@ use crate::{
     agent_tools::{editor_tool_channel, EditorToolCall, PendingEditorTool},
 };
 use serde_json::{json, Value};
-use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+use std::{fs, time::Duration};
 
 struct Rig {
     dir: tempfile::TempDir,
@@ -27,8 +27,7 @@ impl Rig {
     fn configured(trusted: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("claude");
-        fs::write(&script, include_str!("tests/cli.py")).unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_program::write_program(&script, include_str!("tests/cli.py"));
         let config = AgentConfig {
             backend: BackendKind::Claude,
 

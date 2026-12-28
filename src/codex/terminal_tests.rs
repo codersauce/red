@@ -224,14 +224,12 @@ fn deleting_by_force_and_sudo_are_found_anywhere() {
 /// A stand-in for `codex execpolicy check` that records what it was asked.
 #[cfg(unix)]
 fn checker(root: &Path, answer: &str, rules: &str) -> RuleChecker {
-    use std::os::unix::fs::PermissionsExt as _;
     let codex = root.join("codex");
     let script = format!(
         "#!/bin/sh\necho \"$*\" >> {}/asked\n{answer}\n",
         root.display()
     );
-    std::fs::write(&codex, script).unwrap();
-    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::write_program(&codex, script);
     let home = root.join("home");
     std::fs::create_dir_all(home.join("rules")).unwrap();
     if !rules.is_empty() {

@@ -5,7 +5,6 @@ use super::tests::{drain_requests, load_git_runtime_source, pump_process_events}
 use super::*;
 use serde_json::json;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 const GOOD_STATUS: &[u8] = b"# branch.oid abcd\0# branch.head main\0? pending.txt\0";
@@ -23,7 +22,7 @@ impl GitHarness {
         let root = tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap();
         prepare(root.path());
         let command = root.path().join("fake-git");
-        fs::write(
+        crate::test_program::write_program(
             &command,
             r#"#!/bin/sh
 case "$1" in
@@ -42,9 +41,7 @@ case "$1" in
         ;;
 esac
 "#,
-        )
-        .unwrap();
-        fs::set_permissions(&command, fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let specifier = crate::assets::bundled_plugin_specifier("git.lua").unwrap();
         let source = crate::assets::bundled_plugin_contents(&specifier)
             .unwrap()
@@ -294,8 +291,7 @@ async fn git_refresh_failed_output_preserves_the_last_successful_status() {
         .await
         .is_err());
     assert_ne!(h.state()["status_error"], "");
-    fs::write(&h.command, executable).unwrap();
-    fs::set_permissions(&h.command, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::write_program(&h.command, executable);
     let poll = h.state()["poll_timer"].as_str().unwrap().to_owned();
     h.timer(&poll).await;
     h.wait(|h| h.state()["process"] == "").await;
@@ -317,8 +313,7 @@ async fn git_refresh_spawn_failure_keeps_a_retry_timer() {
     assert_eq!(h.state()["process"], "");
     assert_ne!(h.state()["poll_timer"], "");
     assert_eq!(h.state()["state"], good);
-    fs::write(&h.command, executable).unwrap();
-    fs::set_permissions(&h.command, fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::write_program(&h.command, executable);
     let poll = h.state()["poll_timer"].as_str().unwrap().to_owned();
     h.timer(&poll).await;
     h.wait(|h| h.state()["process"] == "").await;

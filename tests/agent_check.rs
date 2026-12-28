@@ -2,16 +2,14 @@
 
 use std::{fs, process::Command};
 
-#[cfg(unix)]
-use std::os::unix::fs::PermissionsExt as _;
+#[path = "../src/test_program.rs"]
+mod test_program;
+use test_program::write_program;
 
 #[cfg(unix)]
 fn fake_codex(directory: &std::path::Path, version: &str) -> std::path::PathBuf {
     let path = directory.join("codex");
-    fs::write(&path, format!("#!/bin/sh\necho 'codex-cli {version}'\n")).unwrap();
-    let mut permissions = fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&path, permissions).unwrap();
+    write_program(&path, format!("#!/bin/sh\necho 'codex-cli {version}'\n"));
     path
 }
 
@@ -102,14 +100,12 @@ fn claude_check_gates_only_the_selected_provider() {
     let tmp = tempfile::tempdir().unwrap();
     let claude = tmp.path().join("claude");
     for (version, ready) in [("2.1.319", false), ("2.1.322", true)] {
-        fs::write(
+        write_program(
             &claude,
             format!(
                 "#!/bin/sh\n[ \"$1\" = --version ] || exit 2\necho '{version} (Claude Code)'\n"
             ),
-        )
-        .unwrap();
-        fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
+        );
         let out = Command::new(env!("CARGO_BIN_EXE_red"))
             .args([
                 "--agent-check",
