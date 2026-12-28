@@ -2511,6 +2511,10 @@ impl DetachedEditorCore {
         columns: u16,
         rows: u16,
     ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
+        // Plugins and agents must not change the text once it is saved for good.
+        if self.stopped {
+            return self.finish_render();
+        }
         self.editor
             .process_editor_event(
                 Event::Resize(columns, rows),
@@ -2527,6 +2531,9 @@ impl DetachedEditorCore {
         &mut self,
         focused: bool,
     ) -> anyhow::Result<crate::session_ipc::RenderDelta> {
+        if self.stopped {
+            return self.finish_render();
+        }
         let event = if focused {
             Event::FocusGained
         } else {
@@ -2564,9 +2571,16 @@ impl DetachedEditorCore {
     }
 
     /// Ends the editor for `red --stop`. The next render tells the client.
-    pub fn stop(&mut self) {
-        self.stopped_from_outside = !self.stopped;
-        self.stopped = true;
+    ///
+    /// Fails and leaves the editor running if that would lose unsaved text, because no
+    /// recovery snapshot can be written.
+    pub fn stop(&mut self) -> anyhow::Result<()> {
+        if !self.stopped {
+            self.editor.save_unsaved_text_for_recovery()?;
+            self.stopped_from_outside = true;
+            self.stopped = true;
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -28728,12 +28742,26 @@ impl Editor {
         warning_changed
     }
 
+    /// Fails only if there is unsaved text that `red --resume` could not bring back.
+    fn save_unsaved_text_for_recovery(&mut self) -> anyhow::Result<()> {
+        self.persist_session_snapshot(/*force*/ true);
+        let Some(error) = self.session_manager.last_error() else {
+            return Ok(());
+        };
+        let loses_text = self.buffer_manager.iter().any(|buffer| {
+            !buffer.terminal && buffer.is_dirty() && !(buffer.is_unnamed() && buffer.is_blank())
+        });
+        anyhow::ensure!(!loses_text, "{error}");
+        Ok(())
+    }
+
     fn finish_session_snapshot(&mut self, writer: session_manager::SessionSnapshotWriter) -> bool {
         let previous_warning = self.session_manager.warning();
         match writer.join() {
             Ok(Ok(snapshot_generation)) => {
                 self.session_manager.record_generation(snapshot_generation);
                 self.session_manager.set_warning(None);
+                self.session_manager.set_last_error(None);
             }
             Ok(Err(error)) => {
                 self.session_manager
@@ -28748,6 +28776,7 @@ impl Editor {
                         "error": error.to_string(),
                     })
                 );
+                self.session_manager.set_last_error(Some(error.to_string()));
             }
             Err(_) => {
                 self.session_manager
@@ -28762,6 +28791,8 @@ impl Editor {
                         "error": "snapshot worker panicked",
                     })
                 );
+                self.session_manager
+                    .set_last_error(Some("snapshot worker panicked".to_string()));
             }
         }
         let changed = previous_warning != self.session_manager.warning();
@@ -32498,6 +32529,88 @@ mod test {
             editor.handle_command("tutorial next", &runtime),
             vec![Action::FinishLearnLesson]
         );
+    }
+
+    #[tokio::test]
+    async fn nothing_changes_the_text_after_the_session_was_stopped() {
+        drain_plugin_requests();
+        let directory = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(directory.path().join("recovery"));
+        let mut editor = test_editor(80, 24);
+        editor.set_session_store(store.clone());
+        let mut core = DetachedEditorCore::new(editor).await.unwrap();
+        core.editor.mode = Mode::Insert;
+        core.stop().unwrap();
+        let saved = store.load().unwrap().buffers[0].contents.clone();
+
+        // An attached client can still send these until its next render tells it to leave.
+        for step in 0..4 {
+            ACTION_DISPATCHER.send_request(PluginRequest::BufferInsert {
+                x: 0,
+                y: 0,
+                text: "late ".to_string(),
+            });
+            match step {
+                0 => core.resize(60, 20).await,
+                1 => core.focus(false).await,
+                2 => core.focus(true).await,
+                _ => {
+                    core.input(crate::session_ipc::InputEvent::PasteChunk {
+                        text: "late ".to_string(),
+                        final_chunk: true,
+                    })
+                    .await
+                }
+            }
+            .unwrap();
+            assert_eq!(core.editor.current_buffer().contents(), saved, "{step}");
+        }
+
+        core.shutdown().await;
+        assert_eq!(store.load().unwrap().buffers[0].contents, saved);
+        drain_plugin_requests();
+    }
+
+    #[tokio::test]
+    async fn stopping_goes_by_the_newest_snapshot() {
+        let directory = tempfile::tempdir().unwrap();
+        let sessions = directory.path().join("sessions");
+        let away = directory.path().join("away");
+        std::fs::create_dir(&sessions).unwrap();
+        let store = SessionStore::new(&sessions);
+        let mut editor = test_editor(80, 24);
+        editor.set_session_store(store.clone());
+        let mut core = DetachedEditorCore::new(editor).await.unwrap();
+        core.editor.mode = Mode::Insert;
+        let mut text = String::new();
+        for writable in [false, true] {
+            core.input(crate::session_ipc::InputEvent::PasteChunk {
+                text: "typed ".to_string(),
+                final_chunk: true,
+            })
+            .await
+            .unwrap();
+            // An older snapshot that nobody has looked at yet ends the other way round.
+            core.editor
+                .test_persist_session_snapshot(false, /*due*/ true);
+            let writer = core.editor.session_manager.take_writer().unwrap();
+            while !writer.is_finished() {
+                std::thread::yield_now();
+            }
+            core.editor.session_manager.set_writer(writer);
+            if writable {
+                std::fs::remove_file(&sessions).unwrap();
+                std::fs::rename(&away, &sessions).unwrap();
+            } else {
+                std::fs::rename(&sessions, &away).unwrap();
+                std::fs::write(&sessions, "").unwrap();
+            }
+
+            assert_eq!(core.stop().is_ok(), writable);
+            text = core.editor.current_buffer().contents();
+        }
+        assert_eq!(store.load().unwrap().buffers[0].contents, text);
+        core.shutdown().await;
     }
 
     #[tokio::test]

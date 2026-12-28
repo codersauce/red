@@ -796,6 +796,82 @@ fn detached_home() -> tempfile::TempDir {
     directory
 }
 
+fn run_stop(home: &Path) -> std::process::Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_red"))
+        .arg("--stop=work")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home)
+        .output()
+        .unwrap()
+}
+
+/// Makes every recovery snapshot fail, also for root, until this value drops.
+struct UnwritableSessions(PathBuf);
+
+impl UnwritableSessions {
+    fn new(home: &Path) -> Self {
+        let sessions = home.join("red/sessions");
+        std::fs::rename(&sessions, sessions.with_extension("away")).unwrap();
+        std::fs::write(&sessions, "").unwrap();
+        Self(sessions)
+    }
+}
+
+impl Drop for UnwritableSessions {
+    fn drop(&mut self) {
+        std::fs::remove_file(&self.0).unwrap();
+        std::fs::rename(self.0.with_extension("away"), &self.0).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_that_cannot_save_its_text_is_not_stopped() {
+    let home = detached_home();
+    let home = home.path().canonicalize().unwrap();
+    let (owner, mut client) = DetachedOwner::start(&home).await;
+    type_text(&mut client, "ifirst ").await;
+    wait_for_saved_text(&mut client, &home, "first on disk").await;
+
+    let unwritable = UnwritableSessions::new(&home);
+    type_text(&mut client, "second ").await;
+    let while_attached = run_stop(&home);
+    type_text(&mut client, "third ").await;
+    client.detach().await.unwrap();
+    let while_detached = run_stop(&home);
+    for refused in [while_attached, while_detached] {
+        let message = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{message}");
+        assert!(message.contains("was not stopped"), "{message}");
+        let kill = format!("`kill {}`", owner.process.id());
+        assert!(message.contains(&kill), "{message}");
+    }
+
+    drop(unwritable);
+    let stop = run_stop(&home);
+    assert!(stop.status.success(), "{stop:?}");
+    let saved = saved_texts(&home);
+    assert!(
+        saved
+            .iter()
+            .any(|text| text.contains("first second third on disk")),
+        "{saved:?}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_without_unsaved_text_stops_even_if_it_cannot_save() {
+    let home = detached_home();
+    let home = home.path().canonicalize().unwrap();
+    let (owner, mut client) = DetachedOwner::start(&home).await;
+    wait_for_saved_text(&mut client, &home, "on disk").await;
+    let _unwritable = UnwritableSessions::new(&home);
+
+    let stop = run_stop(&home);
+
+    assert!(stop.status.success(), "{stop:?}");
+    bind_session(&owner.run, "work").expect("the old owner still holds the name");
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn stopping_a_session_waits_until_its_name_is_free() {
     let home = detached_home();
@@ -803,12 +879,7 @@ async fn stopping_a_session_waits_until_its_name_is_free() {
     let (owner, mut client) = DetachedOwner::start(&home).await;
     type_text(&mut client, "iunsaved ").await;
 
-    let stop = std::process::Command::new(env!("CARGO_BIN_EXE_red"))
-        .arg("--stop=work")
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", &home)
-        .output()
-        .unwrap();
+    let stop = run_stop(&home);
 
     assert!(stop.status.success(), "{stop:?}");
     bind_session(&owner.run, "work").expect("the old owner still holds the name");

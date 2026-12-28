@@ -120,8 +120,9 @@ pub async fn serve_editor_session(
             loop {
                 tokio::select! {
                     biased;
+                    // The editor has saved its work and stopped already, by itself or for
+                    // `red --stop`.
                     Some(()) = stop_receiver.recv() => {
-                        core.lock().await.stop();
                         // An attached client leaves once it has received its next render.
                         _ = tokio::time::timeout(
                             STOPPED_CLIENT_LIMIT,
@@ -145,7 +146,7 @@ pub async fn serve_editor_session(
                                 .await
                                 .unwrap_or(false)
                             {
-                                reject_busy_connection(stream, token, stop_sender).await;
+                                reject_busy_connection(stream, token, &core, stop_sender).await;
                                 return;
                             }
                             let stop = serve_editor_connection(stream, &token, Rc::clone(&core))
@@ -200,8 +201,7 @@ async fn serve_editor_connection(
     }) = &handshake
     {
         if *protocol_version == IPC_PROTOCOL_VERSION && reconnect_token == expected_token {
-            write_frame(&mut writer, &ServerMessage::Stopped).await?;
-            return Ok(true);
+            return stop_for_client(&core, &mut writer).await;
         }
         write_frame(
             &mut writer,
@@ -325,8 +325,10 @@ async fn serve_editor_connection(
                 return Ok(false);
             }
             ClientMessage::Stop => {
-                write_frame(&mut writer, &ServerMessage::Stopped).await?;
-                return Ok(true);
+                if stop_for_client(&core, &mut writer).await? {
+                    return Ok(true);
+                }
+                continue;
             }
             ClientMessage::Connect { .. } | ClientMessage::ClipboardReadResult { .. } => {
                 write_frame(
@@ -367,10 +369,35 @@ async fn serve_editor_connection(
     }
 }
 
+/// Stops the editor and answers the client that asked for it. Returns `false` if the
+/// session goes on, because its unsaved text would be lost.
+#[cfg(any(unix, test))]
+async fn stop_for_client(
+    core: &tokio::sync::Mutex<crate::editor::DetachedEditorCore>,
+    writer: &mut (impl AsyncWrite + Unpin),
+) -> anyhow::Result<bool> {
+    let result = core.lock().await.stop();
+    let stopped = result.is_ok();
+    let answer = match result {
+        Ok(()) => ServerMessage::Stopped,
+        Err(error) => ServerMessage::Error {
+            message: format!(
+                "the session was not stopped, because its unsaved text can't be kept for \
+                 `red --resume`: {error}. Fix that and try again, or attach and save the text \
+                 somewhere else. To end the session without the text, run `kill {}`",
+                std::process::id()
+            ),
+        },
+    };
+    write_frame(writer, &answer).await?;
+    Ok(stopped)
+}
+
 #[cfg(unix)]
 async fn reject_busy_connection(
     stream: UnixStream,
     expected_token: String,
+    core: &tokio::sync::Mutex<crate::editor::DetachedEditorCore>,
     stop_sender: tokio::sync::mpsc::UnboundedSender<()>,
 ) {
     let (reader, mut writer) = tokio::io::split(stream);
@@ -386,8 +413,9 @@ async fn reject_busy_connection(
     }))) = message
     {
         if protocol_version == IPC_PROTOCOL_VERSION && reconnect_token == expected_token {
-            _ = write_frame(&mut writer, &ServerMessage::Stopped).await;
-            _ = stop_sender.send(());
+            if stop_for_client(core, &mut writer).await.unwrap_or(false) {
+                _ = stop_sender.send(());
+            }
             return;
         }
     }
@@ -419,6 +447,9 @@ pub async fn connect_session(
 
 #[cfg(unix)]
 /// Authenticates a control connection and asks a named owner to shut down.
+///
+/// The owner saves its work before it answers. If it can't, this fails and the session
+/// goes on.
 pub async fn stop_session(directory: &Path, name: &str) -> anyhow::Result<()> {
     let paths = SessionPaths::new(directory, name)?;
     let token = std::fs::read_to_string(&paths.token)?;
@@ -435,7 +466,7 @@ pub async fn stop_session(directory: &Path, name: &str) -> anyhow::Result<()> {
     let mut reader = BufReader::new(reader);
     match read_frame_with_timeout(
         &mut reader,
-        CLIENT_HANDSHAKE_TIMEOUT,
+        CLIENT_RESPONSE_TIMEOUT,
         "detach IPC stop response timed out",
     )
     .await?
@@ -813,12 +844,13 @@ where
         write_frame(&mut self.writer, &ClientMessage::Stop).await?;
         match read_frame_with_timeout(
             &mut self.reader,
-            CLIENT_HANDSHAKE_TIMEOUT,
+            CLIENT_RESPONSE_TIMEOUT,
             "detach IPC stop response timed out",
         )
         .await?
         {
             Some(ServerMessage::Stopped) => Ok(()),
+            Some(ServerMessage::Error { message }) => anyhow::bail!(message),
             other => anyhow::bail!("unexpected stop response: {other:?}"),
         }
     }
