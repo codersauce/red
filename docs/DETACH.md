@@ -30,6 +30,11 @@ The command returns when the owner has saved its work and ended, so you can use 
 name again at once. If the owner needs more than 10 seconds, the command says so and
 fails. `red --detach` also waits for an owner that is just ending, for example after `:q`.
 
+If the session has unsaved text and can't write it to its recovery snapshot, for example
+because the disk is full, `red --stop` names the reason and fails, and the session goes on.
+Make room and stop it again, or attach and save the text somewhere else. The message also
+names the `kill` command that ends the session without the text.
+
 Use `red --detach src/main.rs` to open a file in the `default` session. Named sessions
 use the unambiguous `--detach=SESSION` form so the first file is never parsed as a
 session name. Only one TUI may attach to a session at a time. Sessions are local to the

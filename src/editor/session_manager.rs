@@ -17,6 +17,7 @@ pub struct SessionManager {
     last_generation: Option<SessionSnapshotGeneration>,
     writer: Option<SessionSnapshotWriter>,
     warning: Option<&'static str>,
+    last_error: Option<String>,
 }
 
 impl Default for SessionManager {
@@ -35,6 +36,7 @@ impl SessionManager {
             last_generation: None,
             writer: None,
             warning: None,
+            last_error: None,
         }
     }
 
@@ -98,6 +100,16 @@ impl SessionManager {
     /// Sets an active session recovery warning.
     pub fn set_warning(&mut self, warning: Option<&'static str>) {
         self.warning = warning;
+    }
+
+    /// Why the latest snapshot could not be written, if it failed.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    /// Notes how the latest attempt to write a snapshot ended.
+    pub fn set_last_error(&mut self, error: Option<String>) {
+        self.last_error = error;
     }
 }
 
