@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -14,13 +14,12 @@ use uuid::Uuid;
 use crate::{
     agent_backend::types::{
         RestoredHistory, RestoredItem, RestoredTurn, SessionPage, SessionPreview, SessionQuery,
-        SessionScope, SessionSummary,
+        SessionSummary,
     },
     agent_conversation::typed_prompt,
     agent_tools::presentation::label,
 };
 
-const FILE_LIMIT: u64 = 64 * 1024 * 1024;
 const LIST_LIMIT: usize = 100;
 const SCAN_LIMIT: usize = 4 * 1024 * 1024;
 
@@ -101,7 +100,8 @@ pub(super) fn sessions(root: &Path, query: SessionQuery) -> Result<SessionPage> 
         if recorded_id != id {
             continue;
         }
-        if query.scope != SessionScope::All && !same_workspace(&cwd, &query.cwd) {
+        // Preview and restore refuse another workspace, so listing one would only fail later.
+        if !same_workspace(&cwd, &query.cwd) {
             continue;
         }
         let mut snippet = String::new();
@@ -194,17 +194,23 @@ fn find(root: &Path, id: &str) -> Result<Option<PathBuf>> {
 }
 
 fn read_file(path: &Path) -> Result<RestoredHistory> {
-    let file = fs::File::open(path)?;
-    let mut history = RestoredHistory::default();
-    let mut seen = 0usize;
-    for line in BufReader::new(file.take(FILE_LIMIT)).split(b'\n') {
-        let line = line?;
-        seen += line.len();
-        if seen > SCAN_LIMIT {
-            history.truncated = true;
-            break;
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let start = len.saturating_sub(SCAN_LIMIT as u64);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(SCAN_LIMIT as u64).read_to_end(&mut bytes)?;
+    let mut history = RestoredHistory {
+        truncated: start > 0,
+        ..RestoredHistory::default()
+    };
+    let mut lines = bytes.split(|byte| *byte == b'\n');
+    // The seek can land inside a line. That fragment is not a record.
+    if start > 0 {
+        lines.next();
+    }
+    for line in lines {
+        let Ok(value) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
         if value["type"] != "message" {
@@ -297,20 +303,22 @@ mod tests {
         write_session(root.path(), cwd.path(), id, "local", "hello", "world");
         write_session(root.path(), other.path(), foreign, "away", "no", "no");
 
-        let page = sessions(
-            root.path(),
-            SessionQuery {
-                cwd: cwd.path().to_path_buf(),
-                scope: SessionScope::Workspace,
-                query: String::new(),
-                exclude_session_id: None,
-                search_contents: false,
-            },
-        )
-        .unwrap();
-        assert_eq!(page.sessions.len(), 1);
-        assert_eq!(page.sessions[0].id, id);
-        assert_eq!(page.sessions[0].label, "local");
+        for scope in [SessionScope::Workspace, SessionScope::All] {
+            let page = sessions(
+                root.path(),
+                SessionQuery {
+                    cwd: cwd.path().to_path_buf(),
+                    scope,
+                    query: String::new(),
+                    exclude_session_id: None,
+                    search_contents: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(page.sessions.len(), 1, "{scope:?}");
+            assert_eq!(page.sessions[0].id, id);
+            assert_eq!(page.sessions[0].label, "local");
+        }
 
         let history = read(root.path(), cwd.path(), id).unwrap();
         assert_eq!(history.turns.len(), 1);
@@ -320,5 +328,35 @@ mod tests {
         assert!(read(root.path(), other.path(), id).is_err());
         assert!(read(root.path(), cwd.path(), "not-a-session").is_err());
         assert!(!valid_id("11111111-1111-4111-8111-11111111111Z"));
+    }
+
+    #[test]
+    fn a_long_session_restores_its_latest_exchange() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let id = "33333333-3333-4333-8333-333333333333";
+        let dir = root.path().join("workspace");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("2026-01-01_{id}.jsonl"));
+        let mut body = format!(
+            "{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":{cwd}}}\n\
+             {{\"type\":\"message\",\"id\":\"old\",\"message\":{{\"role\":\"user\",\"content\":\"old\"}}}}\n",
+            cwd = serde_json::to_string(&cwd.path().to_string_lossy()).unwrap(),
+        );
+        let pad = "x".repeat(64 * 1024);
+        while body.len() <= SCAN_LIMIT {
+            body.push_str(&format!("{{\"type\":\"note\",\"text\":\"{pad}\"}}\n"));
+        }
+        body.push_str(
+            "{\"type\":\"message\",\"id\":\"u2\",\"message\":{\"role\":\"user\",\"content\":\"recent\"}}\n\
+             {\"type\":\"message\",\"id\":\"a2\",\"message\":{\"role\":\"assistant\",\"content\":\"now\"}}\n",
+        );
+        std::fs::write(&path, body).unwrap();
+
+        let history = read(root.path(), cwd.path(), id).unwrap();
+        assert!(history.truncated);
+        let preview = preview(id, &history);
+        assert_eq!(preview.prompt, "recent");
+        assert_eq!(preview.response, "now");
     }
 }

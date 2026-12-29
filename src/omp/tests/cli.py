@@ -29,6 +29,7 @@ send({
 })
 
 pending = None
+refuse_stop = False
 for line in sys.stdin:
     frame = json.loads(line)
     kind = frame.get("type")
@@ -59,7 +60,8 @@ for line in sys.stdin:
             send({"id": ident, "type": "response", "command": "prompt", "success": False, "error": "nope"})
             continue
         send({"id": ident, "type": "response", "command": "prompt", "success": True})
-        if message == "stop":
+        if message == "stop" or message == "hold":
+            refuse_stop = message == "hold"
             pending = ident
             continue
         if message == "ask":
@@ -95,6 +97,16 @@ for line in sys.stdin:
         send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
         pending = None
     elif kind == "abort":
+        if refuse_stop and pending:
+            send({"id": ident, "type": "response", "command": "abort", "success": False, "error": "busy"})
+            send({
+                "type": "host_tool_call",
+                "id": "host-2",
+                "toolCallId": "call-2",
+                "toolName": "write_file",
+                "arguments": {"path": "note", "content": "edit", "expected_revision": 2},
+            })
+            continue
         send({"id": ident, "type": "response", "command": "abort", "success": True})
         if pending:
             send({"type": "prompt_result", "id": pending, "status": "aborted", "agentInvoked": True, "sessionSettled": True})

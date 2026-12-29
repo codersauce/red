@@ -176,6 +176,72 @@ async fn omp_stop_ends_the_turn() {
 }
 
 #[tokio::test]
+async fn omp_keeps_tools_working_when_stop_is_refused() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "hold");
+    loop {
+        if matches!(
+            rig.next().await,
+            Event::Turn(crate::agent_backend::events::TurnEvent {
+                kind: TurnEventKind::Accepted,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    rig.backend.stop(&session, id).unwrap();
+    loop {
+        if matches!(
+            rig.next().await,
+            Event::Turn(crate::agent_backend::events::TurnEvent {
+                kind: TurnEventKind::StopFailed { .. },
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    let call = timeout(Duration::from_secs(10), rig.tools.recv())
+        .await
+        .expect("a refused stop must leave the turn able to use editor tools")
+        .unwrap();
+    call.response.send(Ok(json!({"saved": false}))).unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+}
+
+#[tokio::test]
+async fn omp_rejects_an_oversized_prompt_without_dropping_the_session() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let first = rig.dir.path().join("one.png");
+    let second = rig.dir.path().join("two.png");
+    std::fs::write(&first, vec![1; 4 * 1024 * 1024]).unwrap();
+    std::fs::write(&second, vec![2; 4 * 1024 * 1024]).unwrap();
+    let id = TurnId::mint();
+    rig.backend
+        .prompt(
+            &session,
+            id,
+            Prompt {
+                text: "look".into(),
+                context: None,
+                recap: None,
+                images: vec![first, second],
+            },
+        )
+        .unwrap();
+    let TurnEnd::Failed(failure) = rig.end(id).await else {
+        panic!("oversized images must fail the turn")
+    };
+    assert!(failure.message.contains("too large"), "{}", failure.message);
+
+    let id = rig.prompt(&session, "hello");
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+}
+
+#[tokio::test]
 async fn omp_reports_a_rejected_prompt_and_an_old_binary() {
     let mut rig = Rig::new();
     let session = rig.open().await;

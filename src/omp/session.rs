@@ -2,7 +2,7 @@
 
 use super::{
     history,
-    launch::{catalog, split_model, validate_model, Launch, Process, SETUP_TIMEOUT},
+    launch::{catalog, split_model, validate_model, Launch, Process, FRAME_LIMIT, SETUP_TIMEOUT},
 };
 use crate::{
     agent_backend::{
@@ -273,6 +273,14 @@ impl Actor {
         if !images.is_empty() {
             payload["images"] = Value::Array(images);
         }
+        // A frame over the limit would drop the worker. Fail only this turn.
+        if serde_json::to_vec(&payload)?.len() >= FRAME_LIMIT {
+            return self
+                .close(failed(
+                    "This prompt and its images are too large for oh-my-pi",
+                ))
+                .await;
+        }
         self.process.write(payload).await
     }
 
@@ -484,6 +492,8 @@ impl Actor {
         }
         if turn.stopping && frame["command"] == "abort" && frame["success"] != true {
             turn.stopping = false;
+            // Calls already running keep the cancelled token. Later calls get a fresh one.
+            turn.cancelled = Arc::new(AtomicBool::new(false));
             let id = turn.id;
             let message = frame["error"]
                 .as_str()
