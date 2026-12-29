@@ -2448,7 +2448,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_undo_trees_fall_back_to_the_previous_snapshot() {
+    fn corrupt_undo_trees_do_not_cost_the_newest_text() {
         use crate::undo::{CursorSnapshot, TextRange};
 
         for corruption in [
@@ -2468,7 +2468,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let store = SessionStore::new(directory.path());
             store.write(&mut snapshot("known good")).unwrap();
-            let mut latest = snapshot("corrupt latest");
+            let mut latest = snapshot("newest text");
             let history = &mut latest.buffers[0].undo_history;
             history.begin_transaction("insert", CursorSnapshot::default());
             history.record_replace(
@@ -2534,11 +2534,11 @@ mod tests {
             let recovered = store.load().unwrap();
             let latest_recovered = SessionStore::load_latest(directory.path()).unwrap();
 
-            assert_eq!(recovered.buffers[0].contents, "known good", "{corruption}");
-            assert_eq!(
-                latest_recovered.buffers[0].contents, "known good",
-                "{corruption}"
-            );
+            for recovered in [recovered, latest_recovered] {
+                let buffer = &recovered.buffers[0];
+                assert_eq!(buffer.contents, "newest text", "{corruption}");
+                assert_eq!(buffer.undo_history.node_count(), 0, "{corruption}");
+            }
 
             store.write(&mut snapshot("replacement")).unwrap();
             assert_eq!(

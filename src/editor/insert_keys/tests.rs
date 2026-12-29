@@ -1024,3 +1024,101 @@ async fn an_emptied_file_keeps_its_line_ending_for_a_put() {
         assert_eq!(editor.current_buffer().contents(), expected, "{keys}");
     }
 }
+
+/// An editor with `Ctrl-z` for undo and `Ctrl-y` for redo in Insert mode.
+fn editor_with_insert_undo(text: &str) -> Editor {
+    let mut editor = editor(text, (0, 0));
+    for (key, action) in [("Ctrl-z", Action::Undo), ("Ctrl-y", Action::Redo)] {
+        let action = KeyAction::Single(action);
+        editor.config.keys.insert.insert(key.into(), action);
+    }
+    editor
+}
+
+#[tokio::test]
+async fn undo_in_insert_mode_takes_back_what_was_just_typed() {
+    let text = "file a.txt\n";
+    for (keys, expected) in [
+        ("AFIRST<Esc>0iXYZ<C-z>", "file a.txtFIRST"),
+        ("AFIRST<Esc>0iXYZ<C-z>new<Esc>", "newfile a.txtFIRST"),
+        ("AFIRST<Esc>0iXYZ<C-z><C-z>", "file a.txt"),
+        ("AFIRST<Esc>0iXYZ<C-z><C-z>new<Esc>u", "file a.txt"),
+        ("AFIRST<Esc>0iXYZ<C-z><C-z><C-z>new", "newfile a.txt"),
+        // Nothing was typed yet, so the change before it is the newest one.
+        ("AFIRST<Esc>0i<C-z>new<Esc>", "newfile a.txt"),
+        ("AFIRST<Esc>0iXYZ<C-z><C-y>", "XYZfile a.txtFIRST"),
+        // New text is the newest change, so there is nothing to redo.
+        ("AFIRST<Esc>0iXYZ<C-z>new<C-y>", "newfile a.txtFIRST"),
+        ("AFIRST<Esc>0iXYZ<C-z>new<Esc>uu", "file a.txt"),
+        ("AFIRST<Esc>0iXYZ<C-z>new<Esc>.", "nenewwfile a.txtFIRST"),
+        ("oone<CR>two<C-z>new<Esc>", "newfile a.txt"),
+    ] {
+        let mut editor = editor_with_insert_undo(text);
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor).0, expected, "{keys}");
+        let history = &editor.current_buffer().undo_history;
+        history
+            .validate()
+            .unwrap_or_else(|error| panic!("{keys}: {error}"));
+        type_keys(&mut editor, "<Esc>uuuu").await;
+        assert_eq!(editor.current_buffer().contents(), text, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_undoes_its_edit_only_while_it_is_the_newest_change() {
+    let mut editor = editor("text\n", (0, 0));
+    let mut frame = RenderBuffer::new(80, 24, &crate::theme::Style::default());
+    let mut runtime = Runtime::new();
+    let origin = crate::undo::EditOrigin::Plugin {
+        name: "mark".into(),
+    };
+    editor.begin_transaction_with_origin("mark", origin);
+    editor.replace_range(TextRange::insertion(TextPosition::new(0, 0)), "MARK ");
+    let id = editor.commit_transaction_id().unwrap();
+
+    type_keys(&mut editor, "ityped").await;
+    let typed = editor.current_buffer().contents();
+    let refused = editor
+        .undo_plugin_document_transaction(&mut frame, &mut runtime, "mark", None, &id)
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("no longer"), "{refused}");
+    assert_eq!(editor.current_buffer().contents(), typed);
+
+    type_keys(&mut editor, "<Esc>ui").await;
+    editor
+        .undo_plugin_document_transaction(&mut frame, &mut runtime, "mark", None, &id)
+        .await
+        .unwrap();
+    type_keys(&mut editor, "abc").await;
+    editor.current_buffer().undo_history.validate().unwrap();
+    type_keys(&mut editor, "<Esc>u").await;
+    assert_eq!(editor.current_buffer().contents(), "text\n");
+}
+
+#[tokio::test]
+async fn reverting_an_older_edit_counts_what_is_being_typed() {
+    let mut editor = editor("file a.txt\n", (0, 0));
+    editor.begin_transaction("plugin edit");
+    let word = TextRange::new(TextPosition::new(0, 0), TextPosition::new(0, 4));
+    editor.replace_range(word, "A");
+    let id = editor.commit_transaction_id().unwrap();
+    type_keys(&mut editor, "iA ").await;
+
+    let mut frame = RenderBuffer::new(80, 24, &crate::theme::Style::default());
+    editor
+        .revert_transaction(&id, &mut frame, &mut Runtime::new())
+        .await
+        .unwrap();
+    assert_eq!(editor.current_buffer().contents(), "A file a.txt\n");
+    assert!(editor.is_insert());
+
+    type_keys(&mut editor, "new <Esc>").await;
+    assert_eq!(editor.current_buffer().contents(), "A new file a.txt\n");
+    // The new text, the revert and the text before it are steps of their own.
+    for expected in ["A file a.txt\n", "A A a.txt\n", "A a.txt\n", "file a.txt\n"] {
+        type_keys(&mut editor, "u").await;
+        assert_eq!(editor.current_buffer().contents(), expected);
+    }
+}

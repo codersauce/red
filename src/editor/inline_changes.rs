@@ -112,12 +112,10 @@ impl Editor {
                 turn.location.buffer_id.map_or_else(
                     || buffer.file.as_deref() == Some(turn.location.file.as_str()),
                     |id| buffer.id() == id,
-                ) && buffer
-                    .undo_history
-                    .latest_transaction()
-                    .is_some_and(|transaction| {
-                        Some(transaction.id.as_str()) == turn.transaction_id.as_deref()
-                    })
+                ) && turn
+                    .transaction_id
+                    .as_deref()
+                    .is_some_and(|id| buffer.undo_history.is_newest_change(id))
             })
     }
 
