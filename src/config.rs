@@ -589,6 +589,8 @@ pub struct AgentConfig {
     /// Claude Code executable override. Codex-specific arguments and environment
     /// entries are never passed to Claude.
     pub claude_command: Option<String>,
+    /// oh-my-pi executable override. Codex-specific arguments are never passed to it.
+    pub omp_command: Option<String>,
     /// The model that Flare asks: a name that the configured provider knows, or a Codex
     /// family such as `luna`. Without it, Red chooses.
     pub flare_model: Option<String>,
@@ -631,6 +633,7 @@ impl Default for AgentConfig {
         Self {
             backend: Default::default(),
             claude_command: None,
+            omp_command: None,
             flare_model: None,
             command: None,
             args: Vec::new(),

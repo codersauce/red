@@ -1,0 +1,270 @@
+//! Read a bounded view of oh-my-pi session files for this workspace.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    time::UNIX_EPOCH,
+};
+
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::{
+    agent_backend::types::{
+        RestoredHistory, RestoredItem, RestoredTurn, SessionPage, SessionPreview, SessionQuery,
+        SessionScope, SessionSummary,
+    },
+    agent_conversation::typed_prompt,
+    agent_tools::presentation::label,
+};
+
+const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+const LIST_LIMIT: usize = 100;
+const SCAN_LIMIT: usize = 4 * 1024 * 1024;
+
+pub(super) fn valid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id)
+}
+
+fn session_id(name: &str) -> Option<&str> {
+    let stem = name.strip_suffix(".jsonl")?;
+    let id = stem.rsplit_once('_').map(|(_, id)| id).unwrap_or(stem);
+    valid_id(id).then_some(id)
+}
+
+fn header(path: &Path) -> Result<(String, String, String)> {
+    let file = fs::File::open(path)?;
+    let mut id = String::new();
+    let mut cwd = String::new();
+    let mut title = String::new();
+    for line in BufReader::new(file.take(64 * 1024)).split(b'\n') {
+        let Ok(value) = serde_json::from_slice::<Value>(&line?) else {
+            continue;
+        };
+        if value["type"] == "title" {
+            title = value["title"].as_str().unwrap_or_default().into();
+        }
+        if value["type"] == "session" {
+            id = value["id"].as_str().unwrap_or_default().into();
+            cwd = value["cwd"].as_str().unwrap_or_default().into();
+            if title.is_empty() {
+                title = value["title"].as_str().unwrap_or_default().into();
+            }
+            break;
+        }
+    }
+    ensure!(valid_id(&id) && !cwd.is_empty(), "Not an oh-my-pi session");
+    Ok((id, cwd, title))
+}
+
+fn same_workspace(recorded: &str, cwd: &Path) -> bool {
+    Path::new(recorded) == cwd || fs::canonicalize(recorded).ok().as_deref() == Some(cwd)
+}
+
+pub(super) fn sessions(root: &Path, query: SessionQuery) -> Result<SessionPage> {
+    let mut found = Vec::new();
+    if root.is_dir() {
+        for dir in fs::read_dir(root)? {
+            let dir = dir?;
+            if !dir.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(dir.path())? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(id) = session_id(name) else { continue };
+                if query.exclude_session_id.as_deref() == Some(id) {
+                    continue;
+                }
+                let modified = entry
+                    .metadata()?
+                    .modified()?
+                    .duration_since(UNIX_EPOCH)?
+                    .as_secs();
+                found.push((modified, entry.path(), id.to_string()));
+            }
+        }
+    }
+    found.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+    let needle = query.query.trim().to_lowercase();
+    let mut page = SessionPage {
+        sessions: Vec::new(),
+        more: false,
+    };
+    for (modified, path, id) in found {
+        let Ok((recorded_id, cwd, title)) = header(&path) else {
+            continue;
+        };
+        if recorded_id != id {
+            continue;
+        }
+        if query.scope != SessionScope::All && !same_workspace(&cwd, &query.cwd) {
+            continue;
+        }
+        let mut snippet = String::new();
+        if !needle.is_empty() && !title.to_lowercase().contains(&needle) {
+            if !query.search_contents {
+                continue;
+            }
+            let Ok(history) = read_file(&path) else {
+                continue;
+            };
+            let matched = history
+                .turns
+                .iter()
+                .flat_map(|turn| &turn.items)
+                .find_map(|item| match item {
+                    RestoredItem::User {
+                        text: Some(text), ..
+                    }
+                    | RestoredItem::Agent { text, .. }
+                        if text.to_lowercase().contains(&needle) =>
+                    {
+                        Some(label(text, 160))
+                    }
+                    _ => None,
+                });
+            let Some(matched) = matched else { continue };
+            snippet = matched;
+        }
+        if page.sessions.len() == LIST_LIMIT {
+            page.more = true;
+            break;
+        }
+        let date = chrono::DateTime::from_timestamp(modified as i64, 0)
+            .map(|value| {
+                value
+                    .with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
+            .unwrap_or_default();
+        page.sessions.push(SessionSummary {
+            id,
+            cwd,
+            label: if title.is_empty() {
+                "oh-my-pi".into()
+            } else {
+                label(&title, 100)
+            },
+            detail: "oh-my-pi".into(),
+            snippet,
+            source: "oh-my-pi".into(),
+            time_group: date,
+            is_red: true,
+            resumable: true,
+            updated_at: modified as i64,
+        });
+    }
+    Ok(page)
+}
+
+pub(super) fn read(root: &Path, cwd: &Path, id: &str) -> Result<RestoredHistory> {
+    ensure!(valid_id(id), "Invalid oh-my-pi session ID");
+    let path = find(root, id)?.context("oh-my-pi conversation not found")?;
+    let (_, recorded, _) = header(&path)?;
+    ensure!(
+        same_workspace(&recorded, cwd),
+        "oh-my-pi conversation belongs to another workspace"
+    );
+    read_file(&path)
+}
+
+fn find(root: &Path, id: &str) -> Result<Option<PathBuf>> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    for dir in fs::read_dir(root)? {
+        let dir = dir?;
+        if !dir.file_type()?.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(dir.path())? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.to_str().and_then(session_id) == Some(id) {
+                return Ok(Some(entry.path()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn read_file(path: &Path) -> Result<RestoredHistory> {
+    let file = fs::File::open(path)?;
+    let mut history = RestoredHistory::default();
+    let mut seen = 0usize;
+    for line in BufReader::new(file.take(FILE_LIMIT)).split(b'\n') {
+        let line = line?;
+        seen += line.len();
+        if seen > SCAN_LIMIT {
+            history.truncated = true;
+            break;
+        }
+        let Ok(value) = serde_json::from_slice::<Value>(&line) else {
+            continue;
+        };
+        if value["type"] != "message" {
+            continue;
+        }
+        let message = &value["message"];
+        let id = value["id"].as_str().map(str::to_string);
+        let text = message_text(&message["content"]);
+        match message["role"].as_str() {
+            Some("user") if !text.is_empty() => history.turns.push(RestoredTurn {
+                id: id.clone(),
+                items: vec![RestoredItem::User {
+                    id,
+                    text: Some(typed_prompt(&text).into()),
+                    images: Vec::new(),
+                }],
+            }),
+            Some("assistant") if !text.is_empty() => {
+                if let Some(turn) = history.turns.last_mut() {
+                    turn.items.push(RestoredItem::Agent { id, text });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(history)
+}
+
+fn message_text(content: &Value) -> String {
+    if let Some(text) = content.as_str() {
+        return text.to_string();
+    }
+    content
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub(super) fn preview(id: &str, history: &RestoredHistory) -> SessionPreview {
+    let mut preview = SessionPreview {
+        session_id: id.into(),
+        prompt: String::new(),
+        response: String::new(),
+    };
+    if let Some(turn) = history.turns.last() {
+        for item in &turn.items {
+            match item {
+                RestoredItem::User {
+                    text: Some(text), ..
+                } => preview.prompt = text.chars().take(2048).collect(),
+                RestoredItem::Agent { text, .. } if preview.response.is_empty() => {
+                    preview.response = text.chars().take(2048).collect();
+                }
+                _ => {}
+            }
+        }
+    }
+    preview
+}

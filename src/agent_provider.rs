@@ -6,6 +6,7 @@ use crate::{
     claude::ClaudeBackend,
     codex::CodexBackend,
     config::AgentConfig,
+    omp::OmpBackend,
 };
 
 /// Construct the backend without launching a worker until the first request.
@@ -14,5 +15,6 @@ pub(crate) fn open(config: &AgentConfig, host: EditorToolHost) -> Box<dyn AgentB
     match config.backend {
         BackendKind::Codex => codex,
         BackendKind::Claude => Box::new(Ledger::new(ClaudeBackend::new(config, host, codex))),
+        BackendKind::Omp => Box::new(Ledger::new(OmpBackend::new(config, host, codex))),
     }
 }

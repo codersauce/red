@@ -285,6 +285,7 @@ impl super::Editor {
             }
             crate::agent_backend::ids::BackendKind::Codex => directory,
             crate::agent_backend::ids::BackendKind::Claude => directory.join("claude"),
+            crate::agent_backend::ids::BackendKind::Omp => directory.join("omp"),
         };
         self.enable_agent_continuity_in(ConversationStore::new(directory), &workspace);
     }

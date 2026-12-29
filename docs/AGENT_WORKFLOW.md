@@ -1,8 +1,36 @@
 # Agent workflow and safety
 
-The Agent pane supports Codex and Claude Code. Choose the provider at startup.
-The models and conversation history belong to that provider. Both use the same
+The Agent pane supports Codex, Claude Code and oh-my-pi. Choose the provider at startup.
+The models and conversation history belong to that provider. They use the same
 Red editor tools and save decisions.
+
+## oh-my-pi
+
+Install oh-my-pi 19.8.16 or newer. Sign in and try it for one launch.
+
+```sh
+omp
+red --agent-check --strict -c agent.backend=omp
+red -c agent.backend=omp
+```
+
+To keep this choice, add the following settings to your Red `config.toml`
+and restart Red.
+
+```toml
+[agent]
+backend = "omp"
+# omp_command = "/absolute/path/to/omp"
+```
+
+`red --agent-check` checks the selected executable and version offline.
+Sign in by running `omp` and `/login`. Red starts `omp --mode rpc` and
+registers its editor tools on that process. oh-my-pi keeps its own tools and
+settings. Prefer the editor tools when a change should stay in Red's undo
+history. Native writes see saved files and sit outside that history.
+
+Inline assist, generated Git commit messages and Flare still use Codex or
+Claude Code.
 
 ## Claude Code
 

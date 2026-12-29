@@ -1,0 +1,148 @@
+use super::*;
+use crate::{
+    agent_backend::{
+        events::{Completion, TurnEnd},
+        ledger::Ledger,
+        testing::{assert_turn_discipline, open_scripted},
+    },
+    agent_tools::{editor_tool_channel, EditorToolCall, PendingEditorTool},
+};
+use serde_json::json;
+use std::time::Duration;
+
+struct Rig {
+    dir: tempfile::TempDir,
+    backend: Ledger<OmpBackend>,
+    tools: mpsc::Receiver<PendingEditorTool>,
+    trace: Vec<Event>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("omp");
+        crate::test_program::write_program(&script, include_str!("tests/cli.py"));
+        let config = AgentConfig {
+            backend: BackendKind::Omp,
+            omp_command: Some(script.to_string_lossy().into()),
+            ..Default::default()
+        };
+        let (tx, tools) = editor_tool_channel(4);
+        let (codex, _) = open_scripted();
+        let mut backend = OmpBackend::new(&config, EditorToolHost::new(tx), codex);
+        backend.launch.session_dir = Some(dir.path().join("sessions"));
+        Self {
+            dir,
+            backend: Ledger::new(backend),
+            tools,
+            trace: Vec::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Event {
+        let event = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(event) = self.backend.poll() {
+                    return event;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("mock oh-my-pi did not respond");
+        self.trace.push(event.clone());
+        event
+    }
+
+    async fn open(&mut self) -> SessionId {
+        self.backend.new_session(self.dir.path(), None).unwrap();
+        let event = self.next().await;
+        let Event::Session(SessionEvent::Created { session }) = event else {
+            panic!("{event:?}")
+        };
+        assert!(matches!(
+            self.next().await,
+            Event::Session(SessionEvent::ModelChanged { .. })
+        ));
+        session
+    }
+
+    fn prompt(&mut self, session: &SessionId, text: &str) -> TurnId {
+        let id = TurnId::mint();
+        self.backend
+            .prompt(
+                session,
+                id,
+                Prompt {
+                    text: text.into(),
+                    context: None,
+                    recap: None,
+                    images: Vec::new(),
+                },
+            )
+            .unwrap();
+        id
+    }
+
+    async fn end(&mut self, id: TurnId) -> TurnEnd {
+        loop {
+            if let Event::Turn(crate::agent_backend::events::TurnEvent {
+                turn,
+                kind: TurnEventKind::End(outcome),
+                ..
+            }) = self.next().await
+            {
+                assert_eq!(turn, id);
+                return outcome;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn omp_streams_a_reply_and_runs_a_host_tool() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "hello");
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+
+    let id = rig.prompt(&session, "write");
+    let call = timeout(Duration::from_secs(10), rig.tools.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.request.session_id, session);
+    assert_eq!(call.request.turn, Some(id));
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::WriteFile {
+            expected_revision: 2,
+            ref content,
+            ..
+        } if content == "edit"
+    ));
+    call.response.send(Ok(json!({"saved": false}))).unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+    assert_turn_discipline(&rig.trace);
+}
+
+#[tokio::test]
+async fn omp_stop_ends_the_turn() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "stop");
+    loop {
+        if matches!(
+            rig.next().await,
+            Event::Turn(crate::agent_backend::events::TurnEvent {
+                kind: TurnEventKind::Accepted,
+                ..
+            })
+        ) {
+            break;
+        }
+    }
+    rig.backend.stop(&session, id).unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Stopped);
+    assert_turn_discipline(&rig.trace);
+}

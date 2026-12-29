@@ -1399,6 +1399,8 @@ fn provider_storage_key<'a>(backend: BackendKind, plugin: &str, key: &'a str) ->
     match (backend, plugin, key) {
         (BackendKind::Claude, "agent", "transcript") => "claude.transcript",
         (BackendKind::Claude, "agent", "prompt_history") => "claude.prompt_history",
+        (BackendKind::Omp, "agent", "transcript") => "omp.transcript",
+        (BackendKind::Omp, "agent", "prompt_history") => "omp.prompt_history",
         _ => key,
     }
 }

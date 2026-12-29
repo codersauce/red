@@ -93,6 +93,7 @@ impl Choice {
         let kind = config.backend;
         let (command, args, env) = match kind {
             BackendKind::Claude => (config.claude_command.clone(), vec![], vec![]),
+            BackendKind::Omp => (config.omp_command.clone(), vec![], vec![]),
             BackendKind::Codex => (
                 config.command.clone(),
                 config.args.clone(),
@@ -104,6 +105,7 @@ impl Choice {
             command: command.unwrap_or_else(|| {
                 match kind {
                     BackendKind::Claude => "claude",
+                    BackendKind::Omp => "omp",
                     BackendKind::Codex => "codex",
                 }
                 .to_string()
@@ -118,6 +120,7 @@ impl Choice {
     fn model(&self) -> Result<&str> {
         let family = match self.kind {
             BackendKind::Claude => CLAUDE_FAMILY,
+            BackendKind::Omp => "default",
             BackendKind::Codex => CODEX_FAMILY,
         };
         let model = self.model.as_deref().unwrap_or(family).trim();
@@ -154,6 +157,7 @@ impl Voice {
             let result = match choice.kind {
                 BackendKind::Claude => claude(&choice, &briefing, &mut speaker).await,
                 BackendKind::Codex => codex(&choice, &briefing, &mut speaker).await,
+                BackendKind::Omp => Err(anyhow::anyhow!("Flare needs Codex or Claude Code")),
             };
             if let Err(error) = result {
                 let _ = speaker.heard.send(Heard::Lost(format!("{error:#}")));
@@ -183,7 +187,7 @@ struct Program {
 fn not_found(kind: BackendKind) -> String {
     let name = kind.name();
     match kind {
-        BackendKind::Claude => format!("{name} was not found"),
+        BackendKind::Claude | BackendKind::Omp => format!("{name} was not found"),
         // The default, so this can be somebody who only has the other one.
         BackendKind::Codex => format!(
             "{name} was not found. Install it, or start Red with `red -c agent.backend=claude` to use Claude Code."
@@ -713,6 +717,7 @@ mod tests {
         let program = match kind {
             BackendKind::Claude => include_str!("tests/claude.py"),
             BackendKind::Codex => include_str!("tests/codex.py"),
+            BackendKind::Omp => include_str!("tests/codex.py"),
         };
         crate::test_program::write_program(&script, program);
         let choice = Choice {
