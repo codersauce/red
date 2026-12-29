@@ -11,18 +11,21 @@ use crate::{
             TurnEnd, TurnEvent, TurnEventKind,
         },
         ids::{QueryId, SessionId, TurnId},
-        types::{Activity, ModelInfo, ModelResult, ModelSelection, Prompt},
+        types::{
+            Activity, CommandEvent, CommandOutcome, ModelInfo, ModelResult, ModelSelection, Prompt,
+        },
     },
     agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX},
     agent_tools::{
-        dispatch::{tool_timeout, ToolContext, TOOL_CONTENT_BYTES},
-        presentation, tool_error, EditorToolHost,
+        dispatch::{dispatch_turn_tool, tool_timeout, ToolContext, TOOL_CONTENT_BYTES},
+        presentation, tool_error, EditorToolCall, EditorToolHost, USER_DECISION_TOOL_TIMEOUT,
     },
 };
 use anyhow::{ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -71,6 +74,14 @@ struct Actor {
     model: ModelInfo,
     turn: Option<Running>,
     calls: JoinSet<ToolReply>,
+    approvals: JoinSet<(String, bool)>,
+    questions: HashMap<String, Question>,
+}
+
+struct Question {
+    method: String,
+    options: Vec<String>,
+    cancelled: Arc<AtomicBool>,
 }
 
 fn failed(message: impl Into<String>) -> TurnEnd {
@@ -157,6 +168,8 @@ impl Session {
             model,
             turn: None,
             calls: JoinSet::new(),
+            approvals: JoinSet::new(),
+            questions: HashMap::new(),
         }
         .run(commands)
         .await
@@ -196,6 +209,11 @@ impl Actor {
                     None => return Ok(()),
                 },
                 frame = self.process.read() => self.frame(frame?).await?,
+                Some(answer) = self.approvals.join_next(), if !self.approvals.is_empty() => {
+                    if let Ok((id, approved)) = answer {
+                        self.answer_approval(&id, approved).await?;
+                    }
+                }
                 Some(reply) = self.calls.join_next(), if !self.calls.is_empty() => {
                     let reply = reply.context("An oh-my-pi tool request failed")?;
                     if self.turn.as_ref().is_some_and(|turn| turn.id == reply.turn) {
@@ -351,13 +369,47 @@ impl Actor {
                     let id = frame["toolCallId"].as_str().unwrap_or(name);
                     let activity =
                         presentation::started(id, name, &frame["args"], &self.session.cwd);
-                    let turn = turn.id;
+                    let turn_id = turn.id;
+                    if name == "bash" {
+                        if let Some(command) = frame["args"]["command"].as_str() {
+                            self.session
+                                .emit(
+                                    turn_id,
+                                    TurnEventKind::Command(CommandEvent::Started {
+                                        id: id.into(),
+                                        command: command.into(),
+                                        cwd: self.session.cwd.to_string_lossy().into(),
+                                    }),
+                                )
+                                .await?;
+                        }
+                    }
                     self.session
                         .emit(
-                            turn,
+                            turn_id,
                             TurnEventKind::Activity(Activity::ToolStarted(activity)),
                         )
                         .await?;
+                }
+            }
+            "tool_execution_update" => {
+                let name = frame["toolName"].as_str().unwrap_or("tool");
+                if name == "bash" {
+                    if let (Some(id), Some(text)) = (
+                        frame["toolCallId"].as_str(),
+                        command_text(&frame["partialResult"]),
+                    ) {
+                        let turn_id = turn.id;
+                        self.session
+                            .emit(
+                                turn_id,
+                                TurnEventKind::Command(CommandEvent::Output {
+                                    id: id.into(),
+                                    text,
+                                }),
+                            )
+                            .await?;
+                    }
                 }
             }
             "tool_execution_end" => {
@@ -366,15 +418,39 @@ impl Actor {
                     let id = frame["toolCallId"].as_str().unwrap_or(name);
                     let mut activity =
                         presentation::started(id, name, &frame["args"], &self.session.cwd);
-                    activity.status = if frame["isError"] == true {
+                    let failed = frame["isError"] == true;
+                    activity.status = if failed {
                         crate::agent_backend::types::ToolStatus::Failed
                     } else {
                         crate::agent_backend::types::ToolStatus::Completed
                     };
-                    let turn = turn.id;
+                    let output = command_text(&frame["result"]);
+                    if let Some(text) = &output {
+                        activity.detail = presentation::label(text, 2048);
+                    }
+                    let turn_id = turn.id;
+                    if name == "bash" {
+                        self.session
+                            .emit(
+                                turn_id,
+                                TurnEventKind::Command(CommandEvent::Finished {
+                                    id: id.into(),
+                                    output,
+                                    outcome: if turn.stopping {
+                                        CommandOutcome::Cancelled
+                                    } else if failed {
+                                        CommandOutcome::Failed(None)
+                                    } else {
+                                        CommandOutcome::Passed
+                                    },
+                                    elapsed: None,
+                                }),
+                            )
+                            .await?;
+                    }
                     self.session
                         .emit(
-                            turn,
+                            turn_id,
                             TurnEventKind::Activity(Activity::ToolFinished(activity)),
                         )
                         .await?;
@@ -453,6 +529,8 @@ impl Actor {
             return Ok(());
         };
         turn.cancelled.store(true, Ordering::Relaxed);
+        self.approvals.abort_all();
+        self.questions.clear();
         self.session
             .emit(turn.id, TurnEventKind::End(outcome))
             .await
@@ -462,17 +540,108 @@ impl Actor {
         let method = frame["method"].as_str().unwrap_or_default();
         if matches!(
             method,
-            "notify" | "setStatus" | "setWidget" | "set_editor_text" | "open_url" | "cancel"
+            "notify" | "setStatus" | "setWidget" | "set_editor_text" | "open_url"
         ) {
             return Ok(());
         }
-        // The pane has no form for oh-my-pi dialogs yet. Decline rather than stall.
-        if let Some(id) = frame["id"].as_str() {
-            self.process
-                .write(json!({"type":"extension_ui_response","id": id, "cancelled": true}))
-                .await?;
+        let Some(id) = frame["id"].as_str().map(str::to_owned) else {
+            return Ok(());
+        };
+        if method == "cancel" {
+            if let Some(target) = frame["targetId"].as_str() {
+                if let Some(question) = self.questions.remove(target) {
+                    question.cancelled.store(true, Ordering::Relaxed);
+                }
+            }
+            return Ok(());
         }
+        let Some(turn) = self
+            .turn
+            .as_ref()
+            .filter(|turn| turn.accepted && !turn.stopping)
+        else {
+            return self.decline(&id).await;
+        };
+        if !matches!(method, "select" | "confirm") || self.questions.len() >= 32 {
+            return self.decline(&id).await;
+        }
+        let title = frame["title"].as_str().unwrap_or("oh-my-pi");
+        let detail = frame["message"].as_str().unwrap_or("");
+        let command = frame["title"]
+            .as_str()
+            .and_then(|title| title.split_once("\nCommand: "))
+            .map(|(_, command)| command.to_string());
+        let message = if detail.is_empty() {
+            format!("{title}\nWorkspace {:?}", self.session.cwd)
+        } else {
+            format!("{title}\n{detail}\nWorkspace {:?}", self.session.cwd)
+        };
+        if message.len() > 16 * 1024 {
+            return self.decline(&id).await;
+        }
+        let options = frame["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|option| option.as_str().map(str::to_owned))
+            .collect();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.questions.insert(
+            id.clone(),
+            Question {
+                method: method.to_owned(),
+                options,
+                cancelled: Arc::clone(&cancelled),
+            },
+        );
+        let host = self.session.host.clone();
+        let session = self.session.id.to_string();
+        let turn = turn.id;
+        self.approvals.spawn(async move {
+            let result = timeout(
+                USER_DECISION_TOOL_TIMEOUT,
+                dispatch_turn_tool(
+                    &Mutex::new(host),
+                    &cancelled,
+                    &session,
+                    Some(turn),
+                    EditorToolCall::ApproveNative {
+                        message,
+                        command,
+                        lasting: false,
+                    },
+                ),
+            )
+            .await;
+            (
+                id,
+                matches!(result, Ok(Ok(value)) if value["approved"] == true),
+            )
+        });
         Ok(())
+    }
+
+    async fn answer_approval(&mut self, id: &str, approved: bool) -> Result<()> {
+        let Some(question) = self.questions.remove(id) else {
+            return Ok(());
+        };
+        if question.cancelled.load(Ordering::Relaxed) {
+            return self.decline(id).await;
+        }
+        let reply = if question.method == "confirm" {
+            json!({"type":"extension_ui_response","id": id, "confirmed": approved})
+        } else if let Some(value) = choice(&question.options, approved) {
+            json!({"type":"extension_ui_response","id": id, "value": value})
+        } else {
+            return self.decline(id).await;
+        };
+        self.process.write(reply).await
+    }
+
+    async fn decline(&mut self, id: &str) -> Result<()> {
+        self.process
+            .write(json!({"type":"extension_ui_response","id": id, "cancelled": true}))
+            .await
     }
 
     async fn tool(&mut self, frame: Value) -> Result<()> {
@@ -561,6 +730,37 @@ impl Actor {
         });
         Ok(())
     }
+}
+
+fn choice(options: &[String], approved: bool) -> Option<&str> {
+    let wanted: &[&str] = if approved {
+        &["Approve", "Allow once", "Allow"]
+    } else {
+        &["Deny", "Reject"]
+    };
+    wanted.iter().copied().find_map(|label| {
+        options
+            .iter()
+            .find(|option| option.as_str() == label)
+            .map(String::as_str)
+    })
+}
+
+fn command_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str() {
+        return Some(text.to_string());
+    }
+    let text = value["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("");
+    if !text.is_empty() {
+        return Some(text);
+    }
+    value["output"].as_str().map(str::to_owned)
 }
 
 fn is_host_tool(name: &str) -> bool {

@@ -54,6 +54,17 @@ for line in sys.stdin:
         if message == "stop":
             pending = ident
             continue
+        if message == "ask":
+            send({
+                "type": "extension_ui_request",
+                "id": "ui-1",
+                "method": "select",
+                "title": "Allow tool: bash\nCommand: echo hi",
+                "options": ["Approve", "Approve bash for this session", "Deny"],
+                "approval": True,
+            })
+            pending = ident
+            continue
         if message == "write":
             send({
                 "type": "host_tool_call",
@@ -66,6 +77,11 @@ for line in sys.stdin:
             continue
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "ok"}})
         send({"type": "prompt_result", "id": ident, "status": "completed", "agentInvoked": True, "sessionSettled": True})
+    elif kind == "extension_ui_response" and pending:
+        allowed = frame.get("value") == "Approve"
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "yes" if allowed else "no"}})
+        send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
+        pending = None
     elif kind == "host_tool_result" and pending:
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "wrote"}})
         send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})

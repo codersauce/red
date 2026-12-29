@@ -58,7 +58,7 @@ You see the failure, the fix and the second try.
 Press `Alt-g` and ask Flare in your own words: "put a terminal on the right",
 "comment out the main function" or "where is the status line?". It does it, shows
 you or names the key, and `u` takes back what it did. It asks before it saves or
-throws something away. Flare needs Codex or Claude Code, and `disable_ai = true`
+throws something away. Flare needs Codex, Claude Code or oh-my-pi, and `disable_ai = true`
 turns it off. See [Asking the editor](docs/GETTING_STARTED.md#asking-the-editor).
 
 ### Show the problem instead of describing it

@@ -413,7 +413,7 @@ plugin, move to it and press `Enter`. If you go on typing in your file, Flare wa
 remaining steps until you are back.
 
 Flare uses the agent you [configured](#agent-workflow): the current Sonnet with Claude Code,
-or the current Sol with Codex. To choose another model, set `flare_model` in your
+the current Sol with Codex, or the current oh-my-pi model. To choose another model, set `flare_model` in your
 `config.toml` and restart Red:
 
 ```toml

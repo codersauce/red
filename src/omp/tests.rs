@@ -117,11 +117,29 @@ async fn omp_streams_a_reply_and_runs_a_host_tool() {
         call.request.call,
         EditorToolCall::WriteFile {
             expected_revision: 2,
-            ref content,
+            content,
             ..
         } if content == "edit"
     ));
     call.response.send(Ok(json!({"saved": false}))).unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+    assert_turn_discipline(&rig.trace);
+}
+
+#[tokio::test]
+async fn omp_asks_before_a_native_command() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "ask");
+    let call = timeout(Duration::from_secs(10), rig.tools.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::ApproveNative { .. }
+    ));
+    call.response.send(Ok(json!({"approved": true}))).unwrap();
     assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
     assert_turn_discipline(&rig.trace);
 }
