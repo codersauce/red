@@ -268,3 +268,57 @@ pub(super) fn preview(id: &str, history: &RestoredHistory) -> SessionPreview {
     }
     preview
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_backend::types::SessionScope;
+
+    fn write_session(root: &Path, cwd: &Path, id: &str, title: &str, user: &str, agent: &str) {
+        let dir = root.join("workspace");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = format!(
+            "{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":{cwd},\"title\":\"{title}\"}}\n\
+             not json\n\
+             {{\"type\":\"message\",\"id\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"{user}\"}}}}\n\
+             {{\"type\":\"message\",\"id\":\"a1\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{agent}\"}}]}}}}\n",
+            cwd = serde_json::to_string(&cwd.to_string_lossy()).unwrap(),
+        );
+        std::fs::write(dir.join(format!("2026-01-01_{id}.jsonl")), body).unwrap();
+    }
+
+    #[test]
+    fn history_lists_this_workspace_and_ignores_another() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+        let foreign = "22222222-2222-4222-8222-222222222222";
+        write_session(root.path(), cwd.path(), id, "local", "hello", "world");
+        write_session(root.path(), other.path(), foreign, "away", "no", "no");
+
+        let page = sessions(
+            root.path(),
+            SessionQuery {
+                cwd: cwd.path().to_path_buf(),
+                scope: SessionScope::Workspace,
+                query: String::new(),
+                exclude_session_id: None,
+                search_contents: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].id, id);
+        assert_eq!(page.sessions[0].label, "local");
+
+        let history = read(root.path(), cwd.path(), id).unwrap();
+        assert_eq!(history.turns.len(), 1);
+        let preview = preview(id, &history);
+        assert_eq!(preview.prompt, "hello");
+        assert_eq!(preview.response, "world");
+        assert!(read(root.path(), other.path(), id).is_err());
+        assert!(read(root.path(), cwd.path(), "not-a-session").is_err());
+        assert!(!valid_id("11111111-1111-4111-8111-11111111111Z"));
+    }
+}

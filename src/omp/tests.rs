@@ -1,9 +1,11 @@
 use super::*;
 use crate::{
     agent_backend::{
-        events::{Completion, TurnEnd},
+        events::{Completion, QueryKind, ReplyBody, TurnEnd},
+        ids::QueryId,
         ledger::Ledger,
         testing::{assert_turn_discipline, open_scripted},
+        types::{ModelResult, ModelSelection},
     },
     agent_tools::{editor_tool_channel, EditorToolCall, PendingEditorTool},
 };
@@ -142,6 +144,14 @@ async fn omp_asks_before_a_native_command() {
     call.response.send(Ok(json!({"approved": true}))).unwrap();
     assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
     assert_turn_discipline(&rig.trace);
+
+    let id = rig.prompt(&session, "ask");
+    let call = timeout(Duration::from_secs(10), rig.tools.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    call.response.send(Ok(json!({"approved": false}))).unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
 }
 
 #[tokio::test]
@@ -163,4 +173,78 @@ async fn omp_stop_ends_the_turn() {
     rig.backend.stop(&session, id).unwrap();
     assert_eq!(rig.end(id).await, TurnEnd::Stopped);
     assert_turn_discipline(&rig.trace);
+}
+
+#[tokio::test]
+async fn omp_reports_a_rejected_prompt_and_an_old_binary() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "reject");
+    let TurnEnd::Failed(failure) = rig.end(id).await else {
+        panic!("rejected prompt must fail the turn")
+    };
+    assert!(failure.message.contains("nope"), "{}", failure.message);
+
+    let mut old = Rig::new();
+    std::fs::write(old.dir.path().join("version"), "omp/19.8.15").unwrap();
+    old.backend.new_session(old.dir.path(), None).unwrap();
+    let event = old.next().await;
+    assert!(
+        matches!(event, Event::Session(SessionEvent::CreateFailed { .. })),
+        "{event:?}"
+    );
+}
+
+#[tokio::test]
+async fn omp_lists_models_and_rejects_a_bad_thinking_level() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = QueryId(1);
+    rig.backend.list_models(id).unwrap();
+    loop {
+        if let Event::Reply {
+            id: reply,
+            kind: QueryKind::ListModels,
+            result,
+        } = rig.next().await
+        {
+            assert_eq!(reply, id);
+            let ReplyBody::Model(ModelResult::Catalog(models)) = result.unwrap() else {
+                panic!("model list")
+            };
+            assert_eq!(models[0].model, "test/test-model");
+            assert_eq!(
+                models[0]
+                    .supported_reasoning_efforts
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|effort| effort.reasoning_effort.as_str())
+                    .collect::<Vec<_>>(),
+                ["low", "high"]
+            );
+            break;
+        }
+    }
+    let id = QueryId(2);
+    rig.backend
+        .set_model(
+            id,
+            &session,
+            ModelSelection {
+                model: "test/test-model".into(),
+                effort: Some("turbo".into()),
+            },
+        )
+        .unwrap();
+    loop {
+        if let Event::Reply {
+            id: reply, result, ..
+        } = rig.next().await
+        {
+            assert_eq!(reply, id);
+            assert!(result.unwrap_err().contains("thinking"));
+            break;
+        }
+    }
 }

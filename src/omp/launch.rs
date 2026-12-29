@@ -333,8 +333,16 @@ pub(super) async fn catalog(
                 .collect::<Vec<_>>()
         });
     let current = &state["data"]["model"];
+    let id = current["id"].as_str().unwrap_or("default");
+    let provider = current["provider"].as_str().unwrap_or_default();
+    // The picker keys models as provider/id. A bare id would not match the list.
+    let model = if provider.is_empty() || id.contains('/') {
+        id.to_string()
+    } else {
+        format!("{provider}/{id}")
+    };
     let info = ModelInfo {
-        model: current["id"].as_str().unwrap_or("default").into(),
+        model,
         provider: current["provider"].as_str().map(str::to_string),
         effort: state["data"]["thinkingLevel"].as_str().map(str::to_string),
     };
@@ -351,7 +359,7 @@ pub(super) async fn catalog(
             description: model["description"]
                 .as_str()
                 .map(|text| crate::agent_tools::presentation::label(text, 240)),
-            is_default: Some(id == info.model && current["provider"] == provider),
+            is_default: Some(format!("{provider}/{id}") == info.model),
             default_reasoning_effort: info.effort.clone(),
             supported_reasoning_efforts: efforts.clone(),
             extra: Default::default(),
@@ -364,4 +372,17 @@ pub(super) async fn catalog(
         bail!("oh-my-pi reported no models. Sign in with `omp` and `/login`.");
     }
     Ok((info, catalog))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::supported;
+
+    #[test]
+    fn version_gate_accepts_the_tested_release_and_rejects_older_or_junk() {
+        assert!(supported("omp/19.8.16"));
+        assert!(supported("omp/19.9.0"));
+        assert!(!supported("omp/19.8.15"));
+        assert!(!supported("oh-my-pi"));
+    }
 }

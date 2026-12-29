@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Stand-in for `omp --mode rpc`. No login or network."""
 import json
+import os
 import sys
 
 args = sys.argv[1:]
 if args == ["--version"]:
-    print("omp/19.8.16")
+    version = "omp/19.8.16"
+    marker = os.path.join(os.path.dirname(sys.argv[0]), "version")
+    if os.path.exists(marker):
+        version = open(marker).read().strip()
+    print(version)
     sys.exit()
 
 assert "--mode" in args and args[args.index("--mode") + 1] == "rpc"
@@ -49,8 +54,11 @@ for line in sys.stdin:
     elif kind == "set_model" or kind == "set_thinking_level":
         send({"id": ident, "type": "response", "command": kind, "success": True})
     elif kind == "prompt":
-        send({"id": ident, "type": "response", "command": "prompt", "success": True})
         message = frame.get("message", "")
+        if message == "reject":
+            send({"id": ident, "type": "response", "command": "prompt", "success": False, "error": "nope"})
+            continue
+        send({"id": ident, "type": "response", "command": "prompt", "success": True})
         if message == "stop":
             pending = ident
             continue

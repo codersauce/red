@@ -555,11 +555,7 @@ impl Actor {
             }
             return Ok(());
         }
-        let Some(turn) = self
-            .turn
-            .as_ref()
-            .filter(|turn| turn.accepted && !turn.stopping)
-        else {
+        let Some(turn) = self.turn.as_ref().filter(|turn| !turn.stopping) else {
             return self.decline(&id).await;
         };
         if !matches!(method, "select" | "confirm") || self.questions.len() >= 32 {
@@ -769,4 +765,28 @@ fn is_host_tool(name: &str) -> bool {
         .into_iter()
         .flatten()
         .any(|tool| tool["name"] == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{choice, command_text};
+    use serde_json::json;
+
+    #[test]
+    fn approval_picks_only_a_known_option() {
+        let options = ["Approve".into(), "Deny".into()];
+        assert_eq!(choice(&options, true), Some("Approve"));
+        assert_eq!(choice(&options, false), Some("Deny"));
+        assert_eq!(choice(&["Yes".into()], true), None);
+    }
+
+    #[test]
+    fn command_output_reads_text_blocks_and_ignores_empty_results() {
+        assert_eq!(command_text(&json!("done")).as_deref(), Some("done"));
+        assert_eq!(
+            command_text(&json!({"content":[{"text":"a"},{"text":"b"}]})).as_deref(),
+            Some("ab")
+        );
+        assert_eq!(command_text(&json!({"content":[]})), None);
+    }
 }
