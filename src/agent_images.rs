@@ -20,6 +20,7 @@ use sha2::{Digest as _, Sha256};
 use crate::{images::store, private_storage};
 
 const PREFIX: &str = "[Image #";
+const SOURCE: &str = "[Image source: ";
 /// How many numbers a restored conversation may skip at once.
 const MAX_GAP: usize = 100;
 
@@ -291,6 +292,26 @@ pub(crate) fn absolute(path: &str) -> PathBuf {
     } else {
         path.into()
     }
+}
+
+/// Tells the model which file it sees, and Red which one to show when the
+/// conversation is restored.
+pub(crate) fn source(path: &Path) -> String {
+    format!("{SOURCE}{}]", path.display())
+}
+
+/// The file that `source` named.
+pub(crate) fn source_file(text: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(text.strip_prefix(SOURCE)?.strip_suffix(']')?);
+    path.is_absolute().then_some(path)
+}
+
+/// Tells the model about an image that it does not get.
+pub(crate) fn not_attached(path: &Path, reason: &str) -> String {
+    format!(
+        "(The image {} could not be attached: {reason})",
+        path.display()
+    )
 }
 
 /// Whether Red can show a file, by its name.

@@ -11,6 +11,7 @@ use anyhow::{ensure, Context, Result};
 use serde_json::Value;
 use uuid::Uuid;
 
+use super::content::split_images;
 use crate::{
     agent_backend::types::{
         RestoredHistory, RestoredItem, RestoredTurn, SessionPage, SessionPreview, SessionQuery,
@@ -242,14 +243,17 @@ fn read_file(path: &Path) -> Result<RestoredHistory> {
         let id = value["id"].as_str().map(str::to_string);
         let text = message_text(&message["content"]);
         match message["role"].as_str() {
-            Some("user") if !text.is_empty() => history.turns.push(RestoredTurn {
-                id: id.clone(),
-                items: vec![RestoredItem::User {
-                    id,
-                    text: Some(typed_prompt(&text).into()),
-                    images: Vec::new(),
-                }],
-            }),
+            Some("user") if !text.is_empty() => {
+                let (text, images) = split_images(&text);
+                history.turns.push(RestoredTurn {
+                    id: id.clone(),
+                    items: vec![RestoredItem::User {
+                        id,
+                        text: Some(typed_prompt(text).into()),
+                        images,
+                    }],
+                });
+            }
             Some("assistant") if !text.is_empty() => {
                 if let Some(turn) = history.turns.last_mut() {
                     turn.items.push(RestoredItem::Agent { id, text });
@@ -416,16 +420,18 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let id = "44444444-4444-4444-8444-444444444444";
+        let picture = crate::agent_images::absolute("/shot.png");
         let body = format!(
             "{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":{cwd}}}\n\
              {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"first\"}}}}\n\
              {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":\"old answer\"}}}}\n\
-             {{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"again\"}}}}\n\
+             {{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":{again}}},{{\"type\":\"image\",\"data\":\"blob:sha256:0\",\"mimeType\":\"image/png\"}}]}}}}\n\
              {{\"type\":\"custom\",\"id\":\"c1\",\"parentId\":\"u2\"}}\n\
              {{\"type\":\"model_change\",\"id\":\"m1\",\"parentId\":\"c1\"}}\n\
              {{\"type\":\"thinking_level_change\",\"id\":\"t1\",\"parentId\":\"m1\"}}\n\
              {{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"t1\",\"message\":{{\"role\":\"assistant\",\"content\":\"new answer\"}}}}\n",
             cwd = serde_json::to_string(&cwd.path().to_string_lossy()).unwrap(),
+            again = Value::from(format!("again\n\n{}", crate::agent_images::source(&picture))),
         );
         std::fs::write(root.path().join(format!("2026-01-01_{id}.jsonl")), body).unwrap();
         let page = sessions(
@@ -444,6 +450,10 @@ mod tests {
         let preview = preview(id, &history);
         assert_eq!(preview.prompt, "again");
         assert_eq!(preview.response, "new answer");
+        assert!(matches!(
+            &history.turns.last().unwrap().items[0],
+            RestoredItem::User { images, .. } if *images == [picture]
+        ));
         assert!(!history
             .turns
             .iter()

@@ -1,7 +1,7 @@
 //! One oh-my-pi RPC process and one ordered event stream per conversation.
 
 use super::{
-    history,
+    content, history,
     launch::{catalog, split_model, validate_model, Launch, Process, LOGICAL_LIMIT, SETUP_TIMEOUT},
 };
 use crate::{
@@ -22,7 +22,6 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -259,34 +258,17 @@ impl Actor {
 
     async fn prompt(&mut self, id: TurnId, prompt: Prompt) -> Result<()> {
         ensure!(self.turn.is_none(), "Overlapping oh-my-pi turns");
-        let mut text = match prompt.recap {
+        let text = match prompt.recap {
             Some(recap) => format!("{RECAP_PREFIX}\n{recap}{RECAP_FOLLOW_UP}{}", prompt.text),
             None => prompt.text,
         };
-        if let Some(context) = prompt.context {
-            text.push_str(&format!(
+        let context = prompt.context.map_or_else(String::new, |context| {
+            format!(
                 "\n\n{EDITOR_CONTEXT_PREFIX}{}:\n{}",
                 context.uri, context.text
-            ));
-        }
-        let mut images = Vec::new();
-        for path in prompt.images {
-            let bytes = tokio::fs::read(&path).await.unwrap_or_default();
-            if bytes.is_empty() || bytes.len() > 4 * 1024 * 1024 {
-                continue;
-            }
-            let mime = match path.extension().and_then(|ext| ext.to_str()) {
-                Some("jpg" | "jpeg") => "image/jpeg",
-                Some("gif") => "image/gif",
-                Some("webp") => "image/webp",
-                _ => "image/png",
-            };
-            images.push(json!({
-                "type":"image",
-                "data": STANDARD.encode(bytes),
-                "mimeType": mime,
-            }));
-        }
+            )
+        });
+        let (text, images) = content::message(text, &context, prompt.images).await;
         self.turn = Some(Running {
             id,
             accepted: false,

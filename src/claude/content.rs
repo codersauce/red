@@ -6,9 +6,10 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 
 use super::launch::FRAME_LIMIT;
-use crate::images::upload;
-
-const SOURCE: &str = "[Image source: ";
+use crate::{
+    agent_images::{not_attached, source, source_file},
+    images::upload,
+};
 
 /// The longest reason for leaving out an image, to know how much room it needs.
 const LONGEST_REASON: &str = "a reason that is longer than any that can really happen here";
@@ -64,15 +65,13 @@ fn image_parts(paths: &[PathBuf], used: usize) -> Vec<Value> {
         .collect()
 }
 
-/// Tells Claude which file it sees, and Red which one to show when the
-/// conversation is resumed.
 fn source_part(path: &Path) -> Value {
-    json!({"type":"text","text":format!("{SOURCE}{}]", path.display())})
+    json!({"type":"text","text":source(path)})
 }
 
 /// The files that `source_part` named in a message.
 pub(super) fn image_files(content: &Value) -> Vec<PathBuf> {
-    text_parts(content).filter_map(image_file).collect()
+    text_parts(content).filter_map(source_file).collect()
 }
 
 /// The image file that a call of the Read tool opens.
@@ -87,7 +86,7 @@ pub(super) fn message_text(content: &Value) -> String {
         return text.to_string();
     }
     text_parts(content)
-        .filter(|text| image_file(text).is_none())
+        .filter(|text| source_file(text).is_none())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -99,16 +98,8 @@ fn text_parts(content: &Value) -> impl Iterator<Item = &str> {
         .filter_map(|part| part["text"].as_str())
 }
 
-fn image_file(text: &str) -> Option<PathBuf> {
-    let path = PathBuf::from(text.strip_prefix(SOURCE)?.strip_suffix(']')?);
-    path.is_absolute().then_some(path)
-}
-
 fn note(path: &Path, reason: &str) -> Value {
-    json!({"type":"text","text":format!(
-        "(The image {} could not be attached: {reason})",
-        path.display()
-    )})
+    json!({"type":"text","text":not_attached(path, reason)})
 }
 
 /// Copies a transcript without its image data, so that a few pictures don't

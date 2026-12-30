@@ -215,27 +215,21 @@ async fn omp_keeps_tools_working_when_stop_is_refused() {
 async fn omp_rejects_an_oversized_prompt_without_dropping_the_session() {
     let mut rig = Rig::new();
     let session = rig.open().await;
-    let mut images = Vec::new();
-    for index in 0..13 {
-        let path = rig.dir.path().join(format!("{index}.png"));
-        std::fs::write(&path, vec![1; 4 * 1024 * 1024]).unwrap();
-        images.push(path);
-    }
     let id = TurnId::mint();
     rig.backend
         .prompt(
             &session,
             id,
             Prompt {
-                text: "look".into(),
+                text: "x".repeat(super::launch::LOGICAL_LIMIT),
                 context: None,
                 recap: None,
-                images,
+                images: Vec::new(),
             },
         )
         .unwrap();
     let TurnEnd::Failed(failure) = rig.end(id).await else {
-        panic!("oversized images must fail the turn")
+        panic!("an oversized prompt must fail the turn")
     };
     assert!(failure.message.contains("too large"), "{}", failure.message);
 

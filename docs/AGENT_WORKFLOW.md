@@ -573,8 +573,8 @@ Red saves pictures from the clipboard in `agent-images` in its configuration
 directory. Pasting another one removes those older than 30 days, except pictures
 attached in the current session. Prompt history keeps the text of a message, not
 its pictures. A file that you attach by its path stays where
-it is. Codex reads the files itself. For Claude, Red sends the picture, and
-scales down one that is longer than 2,000 pixels. Several large pictures are
+it is. Codex reads the files itself. For Claude and oh-my-pi, Red sends the picture,
+and scales down one that is longer than 2,000 pixels. Several large pictures are
 scaled down further to fit into one message, and the message names any that still
 find no room.
 
