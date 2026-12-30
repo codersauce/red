@@ -78,6 +78,7 @@ pub enum BackendKind {
     #[default]
     Codex,
     Claude,
+    Omp,
 }
 
 impl BackendKind {
@@ -94,7 +95,7 @@ impl BackendKind {
     pub(crate) fn worker(self) -> &'static str {
         match self {
             Self::Codex => "Codex app-server",
-            Self::Claude => self.name(),
+            Self::Claude | Self::Omp => self.name(),
         }
     }
 
@@ -103,6 +104,7 @@ impl BackendKind {
         match self {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
+            Self::Omp => "oh-my-pi",
         }
     }
 }

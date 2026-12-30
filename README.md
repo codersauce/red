@@ -7,7 +7,7 @@
 
 <p align="center">
 <strong>A Vim-style terminal editor that your coding agent works inside.</strong><br>
-Open a file and start editing, without configuration. Bring Codex or Claude Code if you like.
+Open a file and start editing, without configuration. Bring Codex, Claude Code or oh-my-pi if you like.
 </p>
 
 <div align="center">
@@ -43,7 +43,7 @@ newer. Revide opens Red in a native window and runs without a separate Red insta
 
 ### Watch your agent work
 
-Codex and Claude Code can edit through Red's own buffers. The change appears in the
+Codex, Claude Code and oh-my-pi can edit through Red's own buffers. The change appears in the
 open file, your cursor stays where you left it, and `u` takes the edit back. Press
 `Alt-f` in the Agent pane to follow each edit as it lands.
 
@@ -58,7 +58,7 @@ You see the failure, the fix and the second try.
 Press `Alt-g` and ask Flare in your own words: "put a terminal on the right",
 "comment out the main function" or "where is the status line?". It does it, shows
 you or names the key, and `u` takes back what it did. It asks before it saves or
-throws something away. Flare needs Codex or Claude Code, and `disable_ai = true`
+throws something away. Flare needs Codex, Claude Code or oh-my-pi, and `disable_ai = true`
 turns it off. See [Asking the editor](docs/GETTING_STARTED.md#asking-the-editor).
 
 ### Show the problem instead of describing it
@@ -272,13 +272,13 @@ versioned behavior contract.
 | What you want | Start here | What gets saved |
 | --- | --- | --- |
 | Change a selection or function | `Space i` with Codex | Inline edits stay unsaved. Press `u` to undo. |
-| Work across files | `Space A` with Codex or Claude Code | Red saves edits to clean files and asks before saving your unsaved work. |
+| Work across files | `Space A` with Codex, Claude Code or oh-my-pi | Red saves edits to clean files and asks before saving your unsaved work. |
 | Run tests | Ask the Agent after saving | Commands see files on disk. Native writes bypass Red’s undo history. |
 
 **Watch an edit** with `Alt-f`. Your cursor stays put. **Changes** opens the
 edited lines. Use `:AgentHistory` to review or revert edits made through Red.
 
-**Set up the Agent** with `codex login` or [Claude Code](docs/AGENT_WORKFLOW.md#claude-code).
+**Set up the Agent** with `codex login`, [Claude Code](docs/AGENT_WORKFLOW.md#claude-code) or [oh-my-pi](docs/AGENT_WORKFLOW.md#oh-my-pi).
 Run `red --agent-check` to check the selected CLI. Inline assist and commit
 messages require Codex.
 
@@ -448,7 +448,7 @@ platform details.
 | [Husk language server](docs/HUSK_LSP.md) | Husk editor features, external crates, configuration, and safety boundaries |
 | [Language extensions](docs/LANGUAGES.md) | Automatic filetype detection, syntax, trusted grammars, language packs, LSP settings and live reload |
 | [Vim compatibility](docs/VIM_COMPATIBILITY.md) | Supported behavior and intentional differences |
-| [Agent workflow](docs/AGENT_WORKFLOW.md) | Codex and Claude Code setup, commands, and edit safety |
+| [Agent workflow](docs/AGENT_WORKFLOW.md) | Codex, Claude Code and oh-my-pi setup, commands, and edit safety |
 | [Plugin system](docs/PLUGIN_SYSTEM.md) | Lua authoring, fixtures, runtime and agent skills |
 | [Plugin API](docs/PLUGIN_API.md) | Versioned host API for plugin authors |
 | [Detach and attach](docs/DETACH.md) | Persistent Unix sessions |

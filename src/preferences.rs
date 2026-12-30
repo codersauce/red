@@ -117,6 +117,8 @@ pub struct Preferences {
     command_history: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     native_codex_workspaces: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    omp_workspaces: Vec<PathBuf>,
     #[serde(default)]
     search_history: Vec<String>,
     #[serde(default)]
@@ -147,6 +149,7 @@ impl Preferences {
         let Self {
             command_history,
             native_codex_workspaces,
+            omp_workspaces,
             search_history,
             picker_history,
             plugin_storage,
@@ -203,6 +206,11 @@ impl Preferences {
             native_codex_workspaces,
             &base.native_codex_workspaces,
             &mut current.native_codex_workspaces,
+        );
+        merge_set(
+            omp_workspaces,
+            &base.omp_workspaces,
+            &mut current.omp_workspaces,
         );
         merge_set(
             learn_completed_lessons,
@@ -321,6 +329,19 @@ impl PreferencesStore {
     pub(crate) fn trust_native_codex(&mut self, root: PathBuf) -> anyhow::Result<()> {
         if !self.trusts_native_codex(&root) {
             self.preferences.native_codex_workspaces.push(root);
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    /// Exact physical paths only. oh-my-pi trust stays separate from Codex.
+    pub(crate) fn trusts_omp(&self, root: &Path) -> bool {
+        self.preferences.omp_workspaces.iter().any(|p| p == root)
+    }
+
+    pub(crate) fn trust_omp(&mut self, root: PathBuf) -> anyhow::Result<()> {
+        if !self.trusts_omp(&root) {
+            self.preferences.omp_workspaces.push(root);
             self.save()?;
         }
         Ok(())

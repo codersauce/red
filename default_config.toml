@@ -180,10 +180,11 @@ icon_style = "nerd_font"
 # Direct, reviewable integration with an installed Codex CLI.
 # Override `command` only when Codex is installed outside PATH.
 [agent]
-# Choose "claude" to use Claude Code for the Agent pane. Restart Red to switch.
-# Inline assist and commit messages continue to use the installed Codex CLI.
+# Choose "claude" or "omp" to use Claude Code or oh-my-pi for the Agent pane.
+# Restart Red to switch. Inline assist and commit messages continue to use Codex.
 backend = "codex"
 # claude_command = "/path/to/claude"
+# omp_command = "/path/to/omp"
 # The model that Flare asks. Claude Code takes "haiku", "opus" or a full name, Codex a
 # family such as "luna" or a full name. Restart Red to switch.
 # flare_model = "haiku"

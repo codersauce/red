@@ -1399,6 +1399,8 @@ fn provider_storage_key<'a>(backend: BackendKind, plugin: &str, key: &'a str) ->
     match (backend, plugin, key) {
         (BackendKind::Claude, "agent", "transcript") => "claude.transcript",
         (BackendKind::Claude, "agent", "prompt_history") => "claude.prompt_history",
+        (BackendKind::Omp, "agent", "transcript") => "omp.transcript",
+        (BackendKind::Omp, "agent", "prompt_history") => "omp.prompt_history",
         _ => key,
     }
 }
@@ -19962,6 +19964,10 @@ impl Editor {
             Action::ConfirmCodexWorkspace { id, allow } => {
                 *add_to_history = false;
                 Box::pin(self.confirm_codex_workspace(runtime, *id, *allow)).await?;
+            }
+            Action::ConfirmOmpWorkspace { id, allow } => {
+                *add_to_history = false;
+                Box::pin(self.confirm_omp_workspace(runtime, *id, *allow)).await?;
             }
             Action::AgentNativeApproval { id, accept } => {
                 *add_to_history = false;
