@@ -117,7 +117,7 @@ impl Session {
         selection: Option<ModelSelection>,
         commands: mpsc::UnboundedReceiver<Command>,
     ) -> Result<()> {
-        let opening = if resume {
+        let (opening, resume_path) = if resume {
             let root = self
                 .launch
                 .session_dir
@@ -125,27 +125,47 @@ impl Session {
                 .context("oh-my-pi session directory is unavailable")?;
             let cwd = self.cwd.clone();
             let id = self.id.clone();
-            let history =
-                tokio::task::spawn_blocking(move || history::read(&root, &cwd, id.as_str()))
-                    .await??;
-            SessionEvent::Restored {
-                session: self.id.clone(),
-                history,
-            }
+            let (history, path) = tokio::task::spawn_blocking(move || {
+                let path = history::locate(&root, &cwd, id.as_str())?;
+                let history = history::read(&root, &cwd, id.as_str())?;
+                Ok::<_, anyhow::Error>((history, path))
+            })
+            .await??;
+            (
+                SessionEvent::Restored {
+                    session: self.id.clone(),
+                    history,
+                },
+                Some(path),
+            )
         } else {
-            SessionEvent::Created {
-                session: self.id.clone(),
-            }
+            (
+                SessionEvent::Created {
+                    session: self.id.clone(),
+                },
+                None,
+            )
         };
+        let resume_target = resume_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.id.as_str().to_string());
         let (mut process, model) = timeout(SETUP_TIMEOUT, async {
             let mut process = self
                 .launch
                 .start(
                     &self.cwd,
-                    Some((self.id.as_str(), resume)),
+                    Some((resume_target.as_str(), resume)),
                     selection.as_ref(),
                 )
-                .await?;
+                .await
+                .with_context(|| {
+                    if resume {
+                        "Could not open this oh-my-pi conversation"
+                    } else {
+                        "Could not start oh-my-pi"
+                    }
+                })?;
             process.install_tools().await?;
             let (model, _) = catalog(&mut process).await?;
             Ok::<_, anyhow::Error>((process, model))
@@ -224,13 +244,14 @@ impl Actor {
                         self.session
                             .emit(reply.turn, TurnEventKind::Activity(Activity::ToolFinished(reply.activity)))
                             .await?;
-                        self.process.write(json!({
-                            "type":"host_tool_result",
-                            "id": reply.request,
-                            "result": reply.result,
-                            "isError": reply.is_error,
-                        })).await?;
                     }
+                    // oh-my-pi is still waiting for the result after the turn has ended.
+                    self.process.write(json!({
+                        "type":"host_tool_result",
+                        "id": reply.request,
+                        "result": reply.result,
+                        "isError": reply.is_error,
+                    })).await?;
                 }
             }
         }
@@ -578,6 +599,9 @@ impl Actor {
             return Ok(());
         };
         turn.cancelled.store(true, Ordering::Relaxed);
+        for cancelled in self.call_cancel.values() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
         self.call_cancel.clear();
         self.approvals.abort_all();
         self.questions.clear();

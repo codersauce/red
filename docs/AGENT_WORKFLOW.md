@@ -29,8 +29,9 @@ registers its editor tools on that process. oh-my-pi keeps its own tools and
 settings. Prefer the editor tools when a change should stay in Red's undo
 history. Native writes see saved files and sit outside that history.
 
-Red starts oh-my-pi with `--approval-mode always-ask`, so a native tool cannot run on an inherited `yolo` setting. Red asks before a native oh-my-pi command, the same way it asks for Claude Code.
-Allow once runs that call. Decline stops it. Commands show in Follow.
+The first oh-my-pi session in a workspace asks you to trust that workspace. Red remembers the answer separately from Codex. Declining sends no prompt, and oh-my-pi is not started with the project's configuration before you accept.
+Native tools then follow your own oh-my-pi approval settings. The oh-my-pi default, `yolo`, runs commands without asking. When oh-my-pi does ask, Red shows its dialog. Allow once runs that call. Decline stops it. Commands show in Follow.
+Red's editor tools stay allowed, including when oh-my-pi would otherwise ask before `list_files`.
 
 Inline assist and generated Git commit messages still use Codex. Flare uses
 oh-my-pi when that is the configured backend.

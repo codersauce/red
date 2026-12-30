@@ -19965,6 +19965,10 @@ impl Editor {
                 *add_to_history = false;
                 Box::pin(self.confirm_codex_workspace(runtime, *id, *allow)).await?;
             }
+            Action::ConfirmOmpWorkspace { id, allow } => {
+                *add_to_history = false;
+                Box::pin(self.confirm_omp_workspace(runtime, *id, *allow)).await?;
+            }
             Action::AgentNativeApproval { id, accept } => {
                 *add_to_history = false;
                 self.answer_native_approval(*id, *accept);

@@ -5,6 +5,9 @@ function M.backend_name()
     if red.state.pane.backend == "claude" then
         return "Claude Code"
     end
+    if red.state.pane.backend == "omp" then
+        return "oh-my-pi"
+    end
     return "Codex"
 end
 

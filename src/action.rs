@@ -269,6 +269,12 @@ pub enum Action {
         id: uuid::Uuid,
         allow: bool,
     },
+    /// Bound to a pending oh-my-pi start, never available to config or plugins.
+    #[serde(skip)]
+    ConfirmOmpWorkspace {
+        id: uuid::Uuid,
+        allow: bool,
+    },
     /// Only the live confirmation dialog can grant a single native request.
     #[serde(skip)]
     AgentNativeApproval {

@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 
 args = sys.argv[1:]
 if args == ["--version"]:
@@ -14,13 +15,27 @@ if args == ["--version"]:
     sys.exit()
 
 assert "--mode" in args and args[args.index("--mode") + 1] == "rpc"
-assert args[args.index("--approval-mode") + 1] == "always-ask"
+assert "--approval-mode" not in args
+assert "--config" in args
+overlay = open(args[args.index("--config") + 1]).read()
+assert "list_files: allow" in overlay and "write_file: allow" in overlay
 session_dir = args[args.index("--session-dir") + 1] if "--session-dir" in args else None
 session_id = None
 if "--session-id" in args:
     session_id = args[args.index("--session-id") + 1]
 elif "--resume" in args:
-    session_id = args[args.index("--resume") + 1]
+    resume = args[args.index("--resume") + 1]
+    if os.path.isfile(resume):
+        session_id = os.path.basename(resume).rsplit("_", 1)[-1].removesuffix(".jsonl")
+    else:
+        # A bare id only resumes a file written directly in --session-dir.
+        direct = session_dir and any(
+            name.endswith("_" + resume + ".jsonl") or name == resume + ".jsonl"
+            for name in os.listdir(session_dir)
+        )
+        if not direct:
+            sys.exit("session is not in the session directory")
+        session_id = resume
 cwd = args[args.index("--cwd") + 1] if "--cwd" in args else os.getcwd()
 model_file = os.path.join(os.path.dirname(sys.argv[0]), "model")
 model = open(model_file).read().strip() if os.path.exists(model_file) else "test/test-model"
@@ -122,6 +137,20 @@ for line in sys.stdin:
             })
             pending = ident
             continue
+        if message == "late":
+            send({
+                "type": "host_tool_call",
+                "id": "host-late",
+                "toolCallId": "host-late",
+                "toolName": "write_file",
+                "arguments": {"path": "note", "content": "edit", "expected_revision": 2},
+            })
+            end_late = os.path.join(os.path.dirname(sys.argv[0]), "end-late")
+            while not os.path.exists(end_late):
+                time.sleep(0.01)
+            send({"type": "prompt_result", "id": ident, "status": "completed", "agentInvoked": True, "sessionSettled": True})
+            pending = ident
+            continue
         if message == "pair":
             for host in ("host-a", "host-b"):
                 send({
@@ -143,10 +172,16 @@ for line in sys.stdin:
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "yes" if allowed else "no"}})
         send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
         pending = None
+    elif kind == "host_tool_result" and frame.get("id") == "host-late":
+        marker = os.path.join(os.path.dirname(sys.argv[0]), "late-result")
+        open(marker, "w").write("error" if frame.get("isError") else "ok")
+        pending = None
     elif kind == "host_tool_result" and pending:
         if "waiting" in globals() and frame.get("id") == "host-a":
             continue
         if "waiting" in globals() and frame.get("id") in waiting:
+            if frame.get("isError"):
+                sys.exit("host-b was cancelled")
             waiting.remove(frame.get("id"))
             if waiting:
                 continue

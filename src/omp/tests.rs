@@ -333,6 +333,67 @@ async fn omp_yield_keeps_the_turn_open_until_the_session_settles() {
 }
 
 #[tokio::test]
+async fn omp_cancels_a_host_tool_left_open_when_the_turn_ends() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "late");
+    let call = timeout(Duration::from_secs(10), rig.tools.recv())
+        .await
+        .expect("late tool")
+        .unwrap();
+    std::fs::write(rig.dir.path().join("end-late"), "").unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+    call.response.send(Ok(json!({"saved": false}))).unwrap();
+    let marker = rig.dir.path().join("late-result");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !marker.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "late tool result missing"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "error");
+}
+
+#[tokio::test]
+async fn omp_resumes_a_session_stored_in_a_workspace_folder() {
+    let mut rig = Rig::new();
+    let id = "55555555-5555-4555-8555-555555555555";
+    let folder = rig.dir.path().join("sessions").join("workspace");
+    std::fs::create_dir_all(&folder).unwrap();
+    let cwd = rig.dir.path().canonicalize().unwrap();
+    std::fs::write(
+        folder.join(format!("2026-01-01_{id}.jsonl")),
+        format!(
+            "{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":{}}}\n\
+             {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"hello\"}}}}\n\
+             {{\"type\":\"custom\",\"id\":\"c1\",\"parentId\":\"u1\"}}\n\
+             {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"c1\",\"message\":{{\"role\":\"assistant\",\"content\":\"world\"}}}}\n",
+            serde_json::to_string(&cwd.to_string_lossy()).unwrap()
+        ),
+    )
+    .unwrap();
+    rig.backend
+        .restore(
+            rig.dir.path(),
+            &crate::agent_backend::ids::SavedSession {
+                backend: BackendKind::Omp,
+                session: SessionId::from_raw(id.to_string()),
+                contract: None,
+                model: None,
+            },
+        )
+        .unwrap();
+    loop {
+        if let Event::Session(SessionEvent::Restored { history, .. }) = rig.next().await {
+            assert_eq!(history.turns.len(), 1);
+            break;
+        }
+    }
+}
+
+#[tokio::test]
 async fn omp_cancels_only_the_targeted_host_tool() {
     let mut rig = Rig::new();
     let session = rig.open().await;
@@ -473,9 +534,21 @@ async fn omp_live_native_write_waits_for_approval() {
     }
     let dir = tempfile::tempdir().unwrap();
     let probe = dir.path().join("approval-probe.txt");
+    let ask = dir.path().join("always-ask.yml");
+    std::fs::write(&ask, "tools:\n  approvalMode: always-ask\n").unwrap();
+    let wrapper = dir.path().join("omp");
+    let omp = crate::utils::find_executable("omp").expect("omp");
+    crate::test_program::write_program(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nexec {} --config {} \"$@\"\n",
+            omp.display(),
+            ask.display()
+        ),
+    );
     let config = AgentConfig {
         backend: BackendKind::Omp,
-        omp_command: None,
+        omp_command: Some(wrapper.to_string_lossy().into()),
         ..Default::default()
     };
     let (tx, mut tools) = editor_tool_channel(4);

@@ -1,6 +1,7 @@
 //! oh-my-pi launch, version gate and newline-delimited RPC framing.
 
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -74,14 +75,16 @@ impl Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .args(["--mode", "rpc", "--approval-mode", "always-ask", "--cwd"])
+            .args(["--mode", "rpc", "--cwd"])
             .arg(cwd);
+        let overlay = editor_tool_overlay()?;
+        command.arg("--config").arg(overlay.path());
         if let Some(dir) = &self.session_dir {
             command.arg("--session-dir").arg(dir);
         }
         match conversation {
-            Some((id, true)) => {
-                command.args(["--resume", id]);
+            Some((target, true)) => {
+                command.args(["--resume", target]);
             }
             Some((id, false)) => {
                 command.args(["--session-id", id]);
@@ -109,6 +112,7 @@ impl Launch {
             partial: vec![],
             decoder: FrameDecoder::new(FRAME_LIMIT, LOGICAL_LIMIT),
             child,
+            _overlay: overlay,
         };
         let ready = timeout(SETUP_TIMEOUT, process.read())
             .await
@@ -148,6 +152,22 @@ pub(super) fn validate_model(choice: &ModelSelection) -> Result<()> {
     Ok(())
 }
 
+/// Host tools are `exec` to oh-my-pi, so its approval modes would prompt for them.
+fn editor_tool_overlay() -> Result<tempfile::NamedTempFile> {
+    let mut file =
+        tempfile::NamedTempFile::new().context("Cannot write the oh-my-pi tool overlay")?;
+    let mut body = String::from("tools:\n  approval:\n");
+    for tool in tool_definitions().as_array().into_iter().flatten() {
+        if let Some(name) = tool["name"].as_str() {
+            body.push_str("    ");
+            body.push_str(name);
+            body.push_str(": allow\n");
+        }
+    }
+    file.write_all(body.as_bytes())?;
+    Ok(file)
+}
+
 pub(super) fn host_tools() -> Value {
     let tools = tool_definitions();
     let Some(items) = tools.as_array() else {
@@ -173,6 +193,7 @@ pub(super) struct Process {
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
     decoder: FrameDecoder,
+    _overlay: tempfile::NamedTempFile,
 }
 
 struct FrameDecoder {

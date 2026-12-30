@@ -149,6 +149,11 @@ pub(super) fn sessions(root: &Path, query: SessionQuery) -> Result<SessionPage> 
 }
 
 pub(super) fn read(root: &Path, cwd: &Path, id: &str) -> Result<RestoredHistory> {
+    read_file(&locate(root, cwd, id)?)
+}
+
+/// Session file for this workspace. CLI sessions live in a folder under the root.
+pub(super) fn locate(root: &Path, cwd: &Path, id: &str) -> Result<PathBuf> {
     ensure!(valid_id(id), "Invalid oh-my-pi session ID");
     let path = find(root, id)?.context("oh-my-pi conversation not found")?;
     let (_, recorded, _) = header(&path)?;
@@ -156,7 +161,7 @@ pub(super) fn read(root: &Path, cwd: &Path, id: &str) -> Result<RestoredHistory>
         same_workspace(&recorded, cwd),
         "oh-my-pi conversation belongs to another workspace"
     );
-    read_file(&path)
+    Ok(path)
 }
 
 fn collect(
@@ -224,11 +229,15 @@ fn read_file(path: &Path) -> Result<RestoredHistory> {
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if value["type"] == "message" {
+        // The parent chain also holds custom, model and thinking entries.
+        if value["type"] != "session" && value["id"].as_str().is_some() {
             records.push(value);
         }
     }
     for value in active_branch(&records) {
+        if value["type"] != "message" {
+            continue;
+        }
         let message = &value["message"];
         let id = value["id"].as_str().map(str::to_string);
         let text = message_text(&message["content"]);
@@ -412,7 +421,10 @@ mod tests {
              {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"first\"}}}}\n\
              {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":\"old answer\"}}}}\n\
              {{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"again\"}}}}\n\
-             {{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"u2\",\"message\":{{\"role\":\"assistant\",\"content\":\"new answer\"}}}}\n",
+             {{\"type\":\"custom\",\"id\":\"c1\",\"parentId\":\"u2\"}}\n\
+             {{\"type\":\"model_change\",\"id\":\"m1\",\"parentId\":\"c1\"}}\n\
+             {{\"type\":\"thinking_level_change\",\"id\":\"t1\",\"parentId\":\"m1\"}}\n\
+             {{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"t1\",\"message\":{{\"role\":\"assistant\",\"content\":\"new answer\"}}}}\n",
             cwd = serde_json::to_string(&cwd.path().to_string_lossy()).unwrap(),
         );
         std::fs::write(root.path().join(format!("2026-01-01_{id}.jsonl")), body).unwrap();

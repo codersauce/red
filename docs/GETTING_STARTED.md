@@ -659,7 +659,7 @@ from either window returns to the diff.
 The Agent pane uses Codex CLI 0.144.1 or newer with a completed `codex login`,
 Claude Code 2.1.322 or newer with a completed `claude auth login` and
 `agent.backend = "claude"`, or oh-my-pi 19.8.16 or newer with
-`agent.backend = "omp"`. Inline assist and commit messages require Codex.
+`agent.backend = "omp"`. The first oh-my-pi session asks you to trust the workspace. Native tools then follow your oh-my-pi approval settings, and the default `yolo` runs commands without asking. Inline assist and commit messages require Codex.
 Run `red --agent-check` for an offline prerequisite report, or use
 `red --agent-check --strict` to return a non-zero status when setup is incomplete.
 
