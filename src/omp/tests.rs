@@ -256,11 +256,10 @@ async fn omp_reports_a_rejected_prompt_and_an_old_binary() {
     let mut old = Rig::new();
     std::fs::write(old.dir.path().join("version"), "omp/19.8.15").unwrap();
     old.backend.new_session(old.dir.path(), None).unwrap();
-    let event = old.next().await;
-    assert!(
-        matches!(event, Event::Session(SessionEvent::CreateFailed { .. })),
-        "{event:?}"
-    );
+    let Event::Session(SessionEvent::CreateFailed { message }) = old.next().await else {
+        panic!("an old oh-my-pi must not start")
+    };
+    assert!(message.contains("or newer"), "{message}");
 }
 
 #[tokio::test]

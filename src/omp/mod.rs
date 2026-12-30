@@ -123,7 +123,7 @@ impl OmpBackend {
                 let _ = tx
                     .send(Event::Lost(Lost {
                         scope,
-                        message: error.to_string(),
+                        message: format!("{error:#}"),
                         had_sessions: true,
                     }))
                     .await;
