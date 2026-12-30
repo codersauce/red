@@ -14,10 +14,32 @@ if args == ["--version"]:
     sys.exit()
 
 assert "--mode" in args and args[args.index("--mode") + 1] == "rpc"
+assert args[args.index("--approval-mode") + 1] == "always-ask"
+session_dir = args[args.index("--session-dir") + 1] if "--session-dir" in args else None
+session_id = None
+if "--session-id" in args:
+    session_id = args[args.index("--session-id") + 1]
+elif "--resume" in args:
+    session_id = args[args.index("--resume") + 1]
+cwd = args[args.index("--cwd") + 1] if "--cwd" in args else os.getcwd()
+model_file = os.path.join(os.path.dirname(sys.argv[0]), "model")
+model = open(model_file).read().strip() if os.path.exists(model_file) else "test/test-model"
+provider, model_id = model.split("/", 1)
 
 
 def send(payload):
     print(json.dumps(payload), flush=True)
+
+
+def remember(user, agent):
+    if not session_dir or not session_id:
+        return
+    os.makedirs(session_dir, exist_ok=True)
+    path = os.path.join(session_dir, "2026-01-01_" + session_id + ".jsonl")
+    with open(path, "w") as out:
+        out.write(json.dumps({"type": "session", "id": session_id, "cwd": cwd}) + "\n")
+        out.write(json.dumps({"type": "message", "id": "u1", "parentId": None, "message": {"role": "user", "content": user}}) + "\n")
+        out.write(json.dumps({"type": "message", "id": "a1", "parentId": "u1", "message": {"role": "assistant", "content": agent}}) + "\n")
 
 
 send({
@@ -42,17 +64,20 @@ for line in sys.stdin:
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"toolNames": names}})
     elif kind == "get_state":
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {
-            "model": {"id": "test-model", "provider": "test", "name": "Test"},
+            "model": {"id": model_id, "provider": provider, "name": "Test"},
             "thinkingLevel": "low",
             "sessionId": "session",
         }})
     elif kind == "get_available_models":
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"models": [
-            {"id": "test-model", "provider": "test", "name": "Test", "description": "Mock"}
+            {"id": model_id, "provider": provider, "name": "Test", "description": "Mock"}
         ]}})
     elif kind == "get_available_thinking_levels":
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"levels": ["low", "high"]}})
-    elif kind == "set_model" or kind == "set_thinking_level":
+    elif kind == "set_model":
+        assert frame.get("provider") == provider and frame.get("modelId") == model_id
+        send({"id": ident, "type": "response", "command": kind, "success": True})
+    elif kind == "set_thinking_level":
         send({"id": ident, "type": "response", "command": kind, "success": True})
     elif kind == "prompt":
         message = frame.get("message", "")
@@ -85,7 +110,33 @@ for line in sys.stdin:
             })
             pending = ident
             continue
+        if message == "yield":
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "first"}})
+            send({"type": "prompt_result", "id": ident, "status": "completed", "agentInvoked": True, "sessionSettled": False})
+            send({
+                "type": "host_tool_call",
+                "id": "host-yield",
+                "toolCallId": "call-yield",
+                "toolName": "write_file",
+                "arguments": {"path": "note", "content": "edit", "expected_revision": 2},
+            })
+            pending = ident
+            continue
+        if message == "pair":
+            for host in ("host-a", "host-b"):
+                send({
+                    "type": "host_tool_call",
+                    "id": host,
+                    "toolCallId": host,
+                    "toolName": "write_file",
+                    "arguments": {"path": "note", "content": "edit", "expected_revision": 2},
+                })
+            send({"type": "host_tool_cancel", "targetId": "host-a"})
+            pending = ident
+            waiting = {"host-b"}
+            continue
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "ok"}})
+        remember(message, "ok")
         send({"type": "prompt_result", "id": ident, "status": "completed", "agentInvoked": True, "sessionSettled": True})
     elif kind == "extension_ui_response" and pending:
         allowed = frame.get("value") == "Approve"
@@ -93,8 +144,23 @@ for line in sys.stdin:
         send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
         pending = None
     elif kind == "host_tool_result" and pending:
+        if "waiting" in globals() and frame.get("id") == "host-a":
+            continue
+        if "waiting" in globals() and frame.get("id") in waiting:
+            waiting.remove(frame.get("id"))
+            if waiting:
+                continue
+            send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "both"}})
+            remember("pair", "both")
+            send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
+            pending = None
+            continue
         send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "wrote"}})
-        send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
+        remember("write", "wrote")
+        settled = frame.get("id") != "host-yield"
+        send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": settled})
+        if not settled:
+            send({"type": "session_settled"})
         pending = None
     elif kind == "abort":
         if refuse_stop and pending:

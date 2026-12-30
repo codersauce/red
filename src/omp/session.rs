@@ -2,7 +2,7 @@
 
 use super::{
     history,
-    launch::{catalog, split_model, validate_model, Launch, Process, FRAME_LIMIT, SETUP_TIMEOUT},
+    launch::{catalog, split_model, validate_model, Launch, Process, LOGICAL_LIMIT, SETUP_TIMEOUT},
 };
 use crate::{
     agent_backend::{
@@ -56,6 +56,7 @@ struct Running {
     id: TurnId,
     accepted: bool,
     stopping: bool,
+    yielded: bool,
     cancelled: Arc<AtomicBool>,
     answer: String,
 }
@@ -74,6 +75,7 @@ struct Actor {
     model: ModelInfo,
     turn: Option<Running>,
     calls: JoinSet<ToolReply>,
+    call_cancel: HashMap<String, Arc<AtomicBool>>,
     approvals: JoinSet<(String, bool)>,
     questions: HashMap<String, Question>,
 }
@@ -168,6 +170,7 @@ impl Session {
             model,
             turn: None,
             calls: JoinSet::new(),
+            call_cancel: HashMap::new(),
             approvals: JoinSet::new(),
             questions: HashMap::new(),
         }
@@ -216,6 +219,7 @@ impl Actor {
                 }
                 Some(reply) = self.calls.join_next(), if !self.calls.is_empty() => {
                     let reply = reply.context("An oh-my-pi tool request failed")?;
+                    self.call_cancel.remove(&reply.request);
                     if self.turn.as_ref().is_some_and(|turn| turn.id == reply.turn) {
                         self.session
                             .emit(reply.turn, TurnEventKind::Activity(Activity::ToolFinished(reply.activity)))
@@ -266,6 +270,7 @@ impl Actor {
             id,
             accepted: false,
             stopping: false,
+            yielded: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             answer: String::new(),
         });
@@ -274,7 +279,7 @@ impl Actor {
             payload["images"] = Value::Array(images);
         }
         // A frame over the limit would drop the worker. Fail only this turn.
-        if serde_json::to_vec(&payload)?.len() >= FRAME_LIMIT {
+        if serde_json::to_vec(&payload)?.len() >= LOGICAL_LIMIT {
             return self
                 .close(failed(
                     "This prompt and its images are too large for oh-my-pi",
@@ -294,6 +299,9 @@ impl Actor {
         };
         turn.stopping = true;
         turn.cancelled.store(true, Ordering::Relaxed);
+        for cancelled in self.call_cancel.values() {
+            cancelled.store(true, Ordering::Relaxed);
+        }
         self.process
             .write(json!({"id": format!("stop-{id}"), "type":"abort"}))
             .await?;
@@ -333,14 +341,17 @@ impl Actor {
         match frame["type"].as_str().unwrap_or_default() {
             "host_tool_call" => return self.tool(frame).await,
             "host_tool_cancel" => {
-                if let Some(turn) = &self.turn {
-                    turn.cancelled.store(true, Ordering::Relaxed);
+                if let Some(target) = frame["targetId"].as_str() {
+                    if let Some(cancelled) = self.call_cancel.get(target) {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
                 }
                 return Ok(());
             }
             "extension_ui_request" => return self.ui(frame).await,
             "response" => return self.response(&frame).await,
             "prompt_result" => return self.finish(&frame).await,
+            "session_settled" => return self.settle().await,
             _ => {}
         }
         let Some(turn) = self.turn.as_mut() else {
@@ -516,13 +527,6 @@ impl Actor {
         let outcome = if turn.stopping || frame["status"] == "aborted" {
             TurnEnd::Stopped
         } else if frame["status"] == "completed" {
-            if !turn.answer.is_empty() {
-                let text = turn.answer.clone();
-                let id = turn.id;
-                self.session
-                    .emit(id, TurnEventKind::MessageDone(text))
-                    .await?;
-            }
             TurnEnd::Completed(Completion::EndTurn)
         } else {
             let message = frame["error"]["message"]
@@ -531,7 +535,42 @@ impl Actor {
                 .to_string();
             failed(message)
         };
+        // A yield is not the end. Background work can still wake the agent.
+        if frame["sessionSettled"] == false && matches!(outcome, TurnEnd::Completed(_)) {
+            if let Some(turn) = self.turn.as_mut() {
+                turn.yielded = true;
+            }
+            return self.deliver_answer().await;
+        }
+        self.deliver_answer().await?;
         self.close(outcome).await
+    }
+
+    async fn settle(&mut self) -> Result<()> {
+        let Some(turn) = self.turn.as_ref().filter(|turn| turn.yielded) else {
+            return Ok(());
+        };
+        let outcome = if turn.stopping {
+            TurnEnd::Stopped
+        } else {
+            TurnEnd::Completed(Completion::EndTurn)
+        };
+        self.deliver_answer().await?;
+        self.close(outcome).await
+    }
+
+    async fn deliver_answer(&mut self) -> Result<()> {
+        let Some(turn) = self.turn.as_mut() else {
+            return Ok(());
+        };
+        if turn.answer.is_empty() {
+            return Ok(());
+        }
+        let text = std::mem::take(&mut turn.answer);
+        let id = turn.id;
+        self.session
+            .emit(id, TurnEventKind::MessageDone(text))
+            .await
     }
 
     async fn close(&mut self, outcome: TurnEnd) -> Result<()> {
@@ -539,6 +578,7 @@ impl Actor {
             return Ok(());
         };
         turn.cancelled.store(true, Ordering::Relaxed);
+        self.call_cancel.clear();
         self.approvals.abort_all();
         self.questions.clear();
         self.session
@@ -683,7 +723,9 @@ impl Actor {
                 TurnEventKind::Activity(Activity::ToolStarted(activity.clone())),
             )
             .await?;
-        let cancelled = Arc::clone(&turn.cancelled);
+        let cancelled = Arc::new(AtomicBool::new(turn.cancelled.load(Ordering::Relaxed)));
+        self.call_cancel
+            .insert(request.clone(), Arc::clone(&cancelled));
         let session = self.session.id.clone();
         let host = Mutex::new(self.session.host.clone());
         let cwd = self.session.cwd.clone();

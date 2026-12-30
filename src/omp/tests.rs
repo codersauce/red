@@ -215,10 +215,12 @@ async fn omp_keeps_tools_working_when_stop_is_refused() {
 async fn omp_rejects_an_oversized_prompt_without_dropping_the_session() {
     let mut rig = Rig::new();
     let session = rig.open().await;
-    let first = rig.dir.path().join("one.png");
-    let second = rig.dir.path().join("two.png");
-    std::fs::write(&first, vec![1; 4 * 1024 * 1024]).unwrap();
-    std::fs::write(&second, vec![2; 4 * 1024 * 1024]).unwrap();
+    let mut images = Vec::new();
+    for index in 0..13 {
+        let path = rig.dir.path().join(format!("{index}.png"));
+        std::fs::write(&path, vec![1; 4 * 1024 * 1024]).unwrap();
+        images.push(path);
+    }
     let id = TurnId::mint();
     rig.backend
         .prompt(
@@ -228,7 +230,7 @@ async fn omp_rejects_an_oversized_prompt_without_dropping_the_session() {
                 text: "look".into(),
                 context: None,
                 recap: None,
-                images: vec![first, second],
+                images,
             },
         )
         .unwrap();
@@ -313,4 +315,236 @@ async fn omp_lists_models_and_rejects_a_bad_thinking_level() {
             break;
         }
     }
+}
+
+#[tokio::test]
+async fn omp_yield_keeps_the_turn_open_until_the_session_settles() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "yield");
+    let call = timeout(Duration::from_secs(10), rig.tools.recv())
+        .await
+        .expect("a yield must still accept a host tool")
+        .unwrap();
+    call.response.send(Ok(json!({"saved": false}))).unwrap();
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+    let id = rig.prompt(&session, "hello");
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+}
+
+#[tokio::test]
+async fn omp_cancels_only_the_targeted_host_tool() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "pair");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(call)) = timeout(Duration::from_millis(20), rig.tools.recv()).await {
+            call.response.send(Ok(json!({"saved": false}))).unwrap();
+        }
+        if let Some(Event::Turn(crate::agent_backend::events::TurnEvent {
+            turn,
+            kind: TurnEventKind::End(outcome),
+            ..
+        })) = rig.backend.poll()
+        {
+            assert_eq!(turn, id);
+            assert_eq!(outcome, TurnEnd::Completed(Completion::EndTurn));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "paired tools did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test]
+async fn omp_restores_a_session_written_in_the_session_dir() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    let id = rig.prompt(&session, "hello");
+    assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+    rig.backend.close(&session).unwrap();
+    std::fs::write(
+        rig.dir.path().join("model"),
+        "openrouter/openai/gpt-4o:extended",
+    )
+    .unwrap();
+
+    let script = rig.dir.path().join("omp");
+    let config = AgentConfig {
+        backend: BackendKind::Omp,
+        omp_command: Some(script.to_string_lossy().into()),
+        ..Default::default()
+    };
+    let (tx, _tools) = editor_tool_channel(4);
+    let (codex, _) = open_scripted();
+    let mut backend = OmpBackend::new(&config, EditorToolHost::new(tx), codex);
+    backend.launch.session_dir = Some(rig.dir.path().join("sessions"));
+    let mut reopened = Rig {
+        dir: tempfile::tempdir().unwrap(),
+        backend: Ledger::new(backend),
+        tools: _tools,
+        trace: Vec::new(),
+    };
+    let query = QueryId(3);
+    reopened
+        .backend
+        .list_sessions(
+            query,
+            crate::agent_backend::types::SessionQuery {
+                cwd: rig.dir.path().to_path_buf(),
+                scope: crate::agent_backend::types::SessionScope::Workspace,
+                query: String::new(),
+                exclude_session_id: None,
+                search_contents: false,
+            },
+        )
+        .unwrap();
+    loop {
+        if let Event::Reply { id, result, .. } = reopened.next().await {
+            assert_eq!(id, query);
+            let crate::agent_backend::events::ReplyBody::Sessions(page) = result.unwrap() else {
+                panic!("session list")
+            };
+            assert_eq!(page.sessions[0].id, session.as_str());
+            break;
+        }
+    }
+    reopened
+        .backend
+        .restore(
+            rig.dir.path(),
+            &crate::agent_backend::ids::SavedSession {
+                backend: BackendKind::Omp,
+                session: session.clone(),
+                contract: None,
+                model: Some(ModelSelection {
+                    model: "openrouter/openai/gpt-4o:extended".into(),
+                    effort: None,
+                }),
+            },
+        )
+        .unwrap();
+    loop {
+        if let Event::Session(SessionEvent::Restored {
+            session: restored,
+            history,
+        }) = reopened.next().await
+        {
+            assert_eq!(restored, session);
+            assert!(!history.turns.is_empty());
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn omp_restores_a_model_id_that_contains_a_slash() {
+    let mut rig = Rig::new();
+    std::fs::write(
+        rig.dir.path().join("model"),
+        "openrouter/openai/gpt-4o:extended",
+    )
+    .unwrap();
+    rig.backend
+        .default_model(QueryId(4), rig.dir.path())
+        .unwrap();
+    loop {
+        if let Event::Reply { result, .. } = rig.next().await {
+            let ModelResult::Default(model) = (match result.unwrap() {
+                ReplyBody::Model(model) => model,
+                other => panic!("{other:?}"),
+            }) else {
+                panic!("default model")
+            };
+            assert_eq!(model.model, "openrouter/openai/gpt-4o:extended");
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn omp_live_native_write_waits_for_approval() {
+    if std::env::var_os("RED_OMP_LIVE").is_none() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let probe = dir.path().join("approval-probe.txt");
+    let config = AgentConfig {
+        backend: BackendKind::Omp,
+        omp_command: None,
+        ..Default::default()
+    };
+    let (tx, mut tools) = editor_tool_channel(4);
+    let (codex, _) = open_scripted();
+    let mut backend = Ledger::new(OmpBackend::new(&config, EditorToolHost::new(tx), codex));
+    backend.new_session(dir.path(), None).unwrap();
+    let session = loop {
+        if let Some(Event::Session(SessionEvent::Created { session })) = backend.poll() {
+            break session;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let prompt = |backend: &mut Ledger<OmpBackend>, text: &str| {
+        let id = TurnId::mint();
+        backend
+            .prompt(
+                &session,
+                id,
+                Prompt {
+                    text: text.into(),
+                    context: None,
+                    recap: None,
+                    images: Vec::new(),
+                },
+            )
+            .unwrap();
+        id
+    };
+    let _id = prompt(
+        &mut backend,
+        "Use the write tool to create approval-probe.txt containing no. Do nothing else.",
+    );
+    let call = timeout(Duration::from_secs(90), tools.recv())
+        .await
+        .expect("omp did not ask before the native write")
+        .unwrap();
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::ApproveNative { .. }
+    ));
+    assert!(!probe.exists(), "native write ran before approval");
+    call.response.send(Ok(json!({"approved": false}))).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if matches!(
+            backend.poll(),
+            Some(Event::Turn(crate::agent_backend::events::TurnEvent {
+                kind: TurnEventKind::End(_),
+                ..
+            }))
+        ) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!probe.exists(), "denied native write still ran");
+
+    let id = prompt(
+        &mut backend,
+        "Use the write tool to create approval-probe.txt containing no. Do nothing else.",
+    );
+    let call = timeout(Duration::from_secs(90), tools.recv())
+        .await
+        .expect("omp did not ask before the second native write")
+        .unwrap();
+    assert!(!probe.exists());
+    backend.stop(&session, id).unwrap();
+    call.response.send(Ok(json!({"approved": false}))).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(!probe.exists(), "stopped native write still ran");
 }

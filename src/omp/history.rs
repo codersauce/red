@@ -65,25 +65,11 @@ fn same_workspace(recorded: &str, cwd: &Path) -> bool {
 pub(super) fn sessions(root: &Path, query: SessionQuery) -> Result<SessionPage> {
     let mut found = Vec::new();
     if root.is_dir() {
+        collect(root, query.exclude_session_id.as_deref(), &mut found)?;
         for dir in fs::read_dir(root)? {
             let dir = dir?;
-            if !dir.file_type()?.is_dir() {
-                continue;
-            }
-            for entry in fs::read_dir(dir.path())? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else { continue };
-                let Some(id) = session_id(name) else { continue };
-                if query.exclude_session_id.as_deref() == Some(id) {
-                    continue;
-                }
-                let modified = entry
-                    .metadata()?
-                    .modified()?
-                    .duration_since(UNIX_EPOCH)?
-                    .as_secs();
-                found.push((modified, entry.path(), id.to_string()));
+            if dir.file_type()?.is_dir() {
+                collect(&dir.path(), query.exclude_session_id.as_deref(), &mut found)?;
             }
         }
     }
@@ -173,24 +159,48 @@ pub(super) fn read(root: &Path, cwd: &Path, id: &str) -> Result<RestoredHistory>
     read_file(&path)
 }
 
+fn collect(
+    dir: &Path,
+    exclude: Option<&str>,
+    found: &mut Vec<(u64, PathBuf, String)>,
+) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = session_id(name) else { continue };
+        if exclude == Some(id) {
+            continue;
+        }
+        let modified = entry
+            .metadata()?
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_secs();
+        found.push((modified, entry.path(), id.to_string()));
+    }
+    Ok(())
+}
+
 fn find(root: &Path, id: &str) -> Result<Option<PathBuf>> {
     if !root.is_dir() {
         return Ok(None);
     }
+    let mut found = Vec::new();
+    collect(root, None, &mut found)?;
     for dir in fs::read_dir(root)? {
         let dir = dir?;
-        if !dir.file_type()?.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(dir.path())? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if name.to_str().and_then(session_id) == Some(id) {
-                return Ok(Some(entry.path()));
-            }
+        if dir.file_type()?.is_dir() {
+            collect(&dir.path(), None, &mut found)?;
         }
     }
-    Ok(None)
+    Ok(found
+        .into_iter()
+        .find(|(_, _, found_id)| found_id == id)
+        .map(|(_, path, _)| path))
 }
 
 fn read_file(path: &Path) -> Result<RestoredHistory> {
@@ -209,13 +219,16 @@ fn read_file(path: &Path) -> Result<RestoredHistory> {
     if start > 0 {
         lines.next();
     }
+    let mut records = Vec::new();
     for line in lines {
         let Ok(value) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if value["type"] != "message" {
-            continue;
+        if value["type"] == "message" {
+            records.push(value);
         }
+    }
+    for value in active_branch(&records) {
         let message = &value["message"];
         let id = value["id"].as_str().map(str::to_string);
         let text = message_text(&message["content"]);
@@ -237,6 +250,34 @@ fn read_file(path: &Path) -> Result<RestoredHistory> {
         }
     }
     Ok(history)
+}
+
+/// Sessions are append-only trees. The last message is the active tip; siblings off that path were abandoned.
+fn active_branch(records: &[Value]) -> Vec<&Value> {
+    let Some(last) = records.last() else {
+        return Vec::new();
+    };
+    if last["parentId"].as_str().is_none()
+        && records.iter().all(|record| record["parentId"].is_null())
+    {
+        return records.iter().collect();
+    }
+    let by_id: std::collections::HashMap<&str, &Value> = records
+        .iter()
+        .filter_map(|record| record["id"].as_str().map(|id| (id, record)))
+        .collect();
+    let mut path = Vec::new();
+    let mut current = last["id"].as_str();
+    while let Some(id) = current {
+        let Some(record) = by_id.get(id) else { break };
+        path.push(*record);
+        current = record["parentId"].as_str();
+        if path.len() > records.len() {
+            break;
+        }
+    }
+    path.reverse();
+    path
 }
 
 fn message_text(content: &Value) -> String {
@@ -281,6 +322,7 @@ mod tests {
     use crate::agent_backend::types::SessionScope;
 
     fn write_session(root: &Path, cwd: &Path, id: &str, title: &str, user: &str, agent: &str) {
+        // Default omp sessions live in a cwd folder. An explicit --session-dir is flat; both are listed.
         let dir = root.join("workspace");
         std::fs::create_dir_all(&dir).unwrap();
         let body = format!(
@@ -358,5 +400,43 @@ mod tests {
         let preview = preview(id, &history);
         assert_eq!(preview.prompt, "recent");
         assert_eq!(preview.response, "now");
+    }
+
+    #[test]
+    fn a_flat_session_dir_is_listed_and_a_branch_keeps_the_active_path() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let id = "44444444-4444-4444-8444-444444444444";
+        let body = format!(
+            "{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":{cwd}}}\n\
+             {{\"type\":\"message\",\"id\":\"u1\",\"parentId\":null,\"message\":{{\"role\":\"user\",\"content\":\"first\"}}}}\n\
+             {{\"type\":\"message\",\"id\":\"a1\",\"parentId\":\"u1\",\"message\":{{\"role\":\"assistant\",\"content\":\"old answer\"}}}}\n\
+             {{\"type\":\"message\",\"id\":\"u2\",\"parentId\":\"u1\",\"message\":{{\"role\":\"user\",\"content\":\"again\"}}}}\n\
+             {{\"type\":\"message\",\"id\":\"a2\",\"parentId\":\"u2\",\"message\":{{\"role\":\"assistant\",\"content\":\"new answer\"}}}}\n",
+            cwd = serde_json::to_string(&cwd.path().to_string_lossy()).unwrap(),
+        );
+        std::fs::write(root.path().join(format!("2026-01-01_{id}.jsonl")), body).unwrap();
+        let page = sessions(
+            root.path(),
+            SessionQuery {
+                cwd: cwd.path().to_path_buf(),
+                scope: SessionScope::Workspace,
+                query: String::new(),
+                exclude_session_id: None,
+                search_contents: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        let history = read(root.path(), cwd.path(), id).unwrap();
+        let preview = preview(id, &history);
+        assert_eq!(preview.prompt, "again");
+        assert_eq!(preview.response, "new answer");
+        assert!(!history
+            .turns
+            .iter()
+            .any(|turn| turn.items.iter().any(|item| {
+                matches!(item, RestoredItem::Agent { text, .. } if text == "old answer")
+            })));
     }
 }

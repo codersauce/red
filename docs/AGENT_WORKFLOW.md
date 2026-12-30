@@ -29,7 +29,7 @@ registers its editor tools on that process. oh-my-pi keeps its own tools and
 settings. Prefer the editor tools when a change should stay in Red's undo
 history. Native writes see saved files and sit outside that history.
 
-Red asks before a native oh-my-pi command, the same way it asks for Claude Code.
+Red starts oh-my-pi with `--approval-mode always-ask`, so a native tool cannot run on an inherited `yolo` setting. Red asks before a native oh-my-pi command, the same way it asks for Claude Code.
 Allow once runs that call. Decline stops it. Commands show in Follow.
 
 Inline assist and generated Git commit messages still use Codex. Flare uses

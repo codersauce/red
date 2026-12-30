@@ -19,7 +19,8 @@ use crate::{agent_backend::types::ModelSelection, agent_tools::dispatch::tool_de
 
 pub(crate) const MINIMUM_VERSION: &str = "19.8.16";
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const FRAME_LIMIT: usize = 8 * 1024 * 1024;
+pub(super) const FRAME_LIMIT: usize = 1024 * 1024;
+pub(super) const LOGICAL_LIMIT: usize = 64 * 1024 * 1024;
 const GUIDANCE: &str = "You are working in Red. Prefer Red's editor tools for reading and editing open buffers so the user can follow changes and undo them. Respect unsaved edits. Native tools see saved files on disk.";
 
 pub(crate) fn supported(version: &str) -> bool {
@@ -73,7 +74,7 @@ impl Launch {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
-            .args(["--mode", "rpc", "--cwd"])
+            .args(["--mode", "rpc", "--approval-mode", "always-ask", "--cwd"])
             .arg(cwd);
         if let Some(dir) = &self.session_dir {
             command.arg("--session-dir").arg(dir);
@@ -106,7 +107,7 @@ impl Launch {
             output: BufReader::new(child.stdout.take().unwrap()),
             input: child.stdin.take().unwrap(),
             partial: vec![],
-            chunks: None,
+            decoder: FrameDecoder::new(FRAME_LIMIT, LOGICAL_LIMIT),
             child,
         };
         let ready = timeout(SETUP_TIMEOUT, process.read())
@@ -116,6 +117,7 @@ impl Launch {
             ready["type"] == "ready",
             "oh-my-pi did not start its RPC session"
         );
+        process.decoder.adopt(&ready)?;
         process
             .request(
                 "protocol",
@@ -170,6 +172,12 @@ pub(super) struct Process {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
     partial: Vec<u8>,
+    decoder: FrameDecoder,
+}
+
+struct FrameDecoder {
+    physical: usize,
+    logical: usize,
     chunks: Option<Chunks>,
 }
 
@@ -177,7 +185,45 @@ struct Chunks {
     id: String,
     count: usize,
     bytes: usize,
+    decoded: usize,
     parts: Vec<Vec<u8>>,
+}
+
+impl FrameDecoder {
+    fn new(physical: usize, logical: usize) -> Self {
+        Self {
+            physical,
+            logical,
+            chunks: None,
+        }
+    }
+
+    fn adopt(&mut self, ready: &Value) -> Result<()> {
+        let physical = ready["maxFrameBytes"]
+            .as_u64()
+            .unwrap_or(FRAME_LIMIT as u64) as usize;
+        let logical = ready["maxReassembledFrameBytes"]
+            .as_u64()
+            .unwrap_or(LOGICAL_LIMIT as u64) as usize;
+        ensure!(
+            physical > 0 && physical <= FRAME_LIMIT && logical > 0 && logical <= LOGICAL_LIMIT,
+            "oh-my-pi advertised an unsupported frame limit"
+        );
+        self.physical = physical;
+        self.logical = logical;
+        Ok(())
+    }
+
+    fn push(&mut self, value: Value) -> Result<Option<Value>> {
+        if value["type"] != "rpc_chunk" {
+            ensure!(
+                self.chunks.is_none(),
+                "oh-my-pi interrupted an RPC chunk sequence"
+            );
+            return Ok(Some(value));
+        }
+        self.push_chunk(&value)
+    }
 }
 
 impl Drop for Process {
@@ -190,7 +236,7 @@ impl Process {
     pub async fn write(&mut self, payload: Value) -> Result<()> {
         let mut data = serde_json::to_vec(&payload)?;
         ensure!(
-            data.len() < FRAME_LIMIT,
+            data.len() < self.decoder.logical,
             "oh-my-pi input exceeds the frame limit"
         );
         data.push(b'\n');
@@ -202,7 +248,7 @@ impl Process {
 
     pub async fn read(&mut self) -> Result<Value> {
         loop {
-            let remaining = FRAME_LIMIT - self.partial.len();
+            let remaining = self.decoder.physical - self.partial.len();
             let n = (&mut self.output)
                 .take(remaining as u64)
                 .read_until(b'\n', &mut self.partial)
@@ -218,15 +264,14 @@ impl Process {
             let value: Value =
                 serde_json::from_slice(&self.partial).context("Invalid oh-my-pi RPC frame")?;
             self.partial.clear();
-            if value["type"] != "rpc_chunk" {
-                return Ok(value);
-            }
-            if let Some(frame) = self.push_chunk(&value)? {
+            if let Some(frame) = self.decoder.push(value)? {
                 return Ok(frame);
             }
         }
     }
+}
 
+impl FrameDecoder {
     fn push_chunk(&mut self, value: &Value) -> Result<Option<Value>> {
         let id = value["chunkId"].as_str().context("Missing RPC chunk id")?;
         let index = value["index"].as_u64().context("Missing RPC chunk index")? as usize;
@@ -235,7 +280,7 @@ impl Process {
             .as_u64()
             .context("Missing RPC chunk size")? as usize;
         ensure!(
-            count > 0 && count <= 4096 && bytes <= FRAME_LIMIT,
+            count > 0 && count <= 4096 && bytes > 0 && bytes <= self.logical,
             "RPC chunk is too large"
         );
         let data = STANDARD
@@ -245,29 +290,35 @@ impl Process {
             id: id.to_string(),
             count,
             bytes,
+            decoded: 0,
             parts: vec![Vec::new(); count],
         });
         ensure!(
             chunks.id == id
                 && chunks.count == count
+                && chunks.bytes == bytes
                 && index < count
-                && chunks.parts[index].is_empty(),
+                && chunks.parts[index].is_empty()
+                && chunks.decoded + data.len() <= chunks.bytes,
             "RPC chunk sequence broke"
         );
+        chunks.decoded += data.len();
         chunks.parts[index] = data;
         if chunks.parts.iter().any(Vec::is_empty) {
             return Ok(None);
         }
+        ensure!(chunks.decoded == chunks.bytes, "RPC chunk length mismatch");
         let mut joined = Vec::with_capacity(chunks.bytes);
         for part in &chunks.parts {
             joined.extend_from_slice(part);
         }
-        let expected = chunks.bytes;
         self.chunks = None;
-        ensure!(joined.len() == expected, "RPC chunk length mismatch");
-        Ok(Some(serde_json::from_slice(&joined)?))
+        let text = String::from_utf8(joined).context("RPC chunk is not UTF-8")?;
+        Ok(Some(serde_json::from_str(&text)?))
     }
+}
 
+impl Process {
     pub async fn request(&mut self, id: &str, mut payload: Value) -> Result<Value> {
         payload["id"] = json!(id);
         self.write(payload).await?;
@@ -291,6 +342,15 @@ impl Process {
         )
         .await?;
         Ok(())
+    }
+}
+
+/// Picker, saved state and restore all use `provider/id`. The id itself may contain slashes.
+pub(super) fn model_key(provider: &str, id: &str) -> String {
+    if provider.is_empty() || id.is_empty() {
+        id.to_string()
+    } else {
+        format!("{provider}/{id}")
     }
 }
 
@@ -335,14 +395,8 @@ pub(super) async fn catalog(
     let current = &state["data"]["model"];
     let id = current["id"].as_str().unwrap_or("default");
     let provider = current["provider"].as_str().unwrap_or_default();
-    // The picker keys models as provider/id. A bare id would not match the list.
-    let model = if provider.is_empty() || id.contains('/') {
-        id.to_string()
-    } else {
-        format!("{provider}/{id}")
-    };
     let info = ModelInfo {
-        model,
+        model: model_key(provider, id),
         provider: current["provider"].as_str().map(str::to_string),
         effort: state["data"]["thinkingLevel"].as_str().map(str::to_string),
     };
@@ -354,12 +408,12 @@ pub(super) async fn catalog(
             continue;
         }
         catalog.push(ModelOption {
-            model: format!("{provider}/{id}"),
+            model: model_key(provider, id),
             display_name: model["name"].as_str().map(str::to_string),
             description: model["description"]
                 .as_str()
                 .map(|text| crate::agent_tools::presentation::label(text, 240)),
-            is_default: Some(format!("{provider}/{id}") == info.model),
+            is_default: Some(model_key(provider, id) == info.model),
             default_reasoning_effort: info.effort.clone(),
             supported_reasoning_efforts: efforts.clone(),
             extra: Default::default(),
@@ -377,6 +431,49 @@ pub(super) async fn catalog(
 #[cfg(test)]
 mod tests {
     use super::supported;
+
+    #[test]
+    fn model_key_keeps_slashes_inside_the_raw_id() {
+        assert_eq!(
+            super::model_key("openrouter", "openai/gpt-4o:extended"),
+            "openrouter/openai/gpt-4o:extended"
+        );
+        assert_eq!(
+            super::split_model("openrouter/openai/gpt-4o:extended").unwrap(),
+            ("openrouter", "openai/gpt-4o:extended")
+        );
+    }
+
+    #[test]
+    fn chunk_decoder_rejects_oversized_interrupted_and_mismatched_sequences() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use serde_json::json;
+        let mut decoder = super::FrameDecoder::new(1024, 64);
+        let chunk = |id: &str, index: u64, data: &str| {
+            json!({
+                "type": "rpc_chunk",
+                "chunkId": id,
+                "index": index,
+                "count": 2,
+                "byteLength": 4,
+                "data": STANDARD.encode(data),
+            })
+        };
+        assert!(decoder.push(chunk("a", 0, "ab")).unwrap().is_none());
+        assert!(decoder
+            .push(json!({"type": "response"}))
+            .unwrap_err()
+            .to_string()
+            .contains("interrupted"));
+        let mut decoder = super::FrameDecoder::new(1024, 64);
+        assert!(decoder.push(chunk("a", 0, "ab")).unwrap().is_none());
+        assert!(decoder.push(chunk("b", 1, "cd")).is_err());
+        let mut decoder = super::FrameDecoder::new(1024, 3);
+        assert!(decoder.push(chunk("a", 0, "ab")).is_err());
+        let mut decoder = super::FrameDecoder::new(1024, 64);
+        assert!(decoder.push(chunk("a", 0, "abc")).unwrap().is_none());
+        assert!(decoder.push(chunk("a", 1, "de")).is_err());
+    }
 
     #[test]
     fn version_gate_accepts_the_tested_release_and_rejects_older_or_junk() {
