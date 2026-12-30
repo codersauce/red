@@ -28,15 +28,15 @@ Open a file and start editing, without configuration. Bring Codex or Claude Code
 
 </div>
 
-<!-- current-release: 0.18.0 -->
+<!-- current-release: 0.18.1 -->
 The current documented release is
-[v0.18.0](https://github.com/codersauce/red/releases/tag/v0.18.0).
+[v0.18.1](https://github.com/codersauce/red/releases/tag/v0.18.1).
 
 ![Red with a project tree, a Rust file and a terminal that has just passed its tests](docs/images/editor-overview.jpg)
 
 **Desktop preview** — [Download Revide](https://github.com/codersauce/red/releases/latest)
-for macOS (Apple Silicon or Intel), Windows x64 or Linux x86_64. Revide opens Red
-in a native window and runs without a separate Red installation.
+for macOS (Apple Silicon or Intel), Windows x64 or Linux x86_64 with glibc 2.34 or
+newer. Revide opens Red in a native window and runs without a separate Red installation.
 [Choose a workspace and configure Revide](crates/revide/README.md#choose-a-workspace).
 
 ## What makes Red special
@@ -116,6 +116,10 @@ language server that is stuck, and `:blood`, which spills blood over the page.
 It flashes red quickly, and `calm_blood = true` makes it calmer.
 Terminals aren't in Revide or the Nix package yet.
 
+**New in 0.18.1:** Claude Code's `deny` and `ask` rules for `Bash` also apply to the
+commands that the agent runs in Red's terminals. After a crash, the next start says that
+`red --resume` can bring back unsaved text.
+
 See the [latest release notes](https://github.com/codersauce/red/releases/latest)
 or the [complete changelog](CHANGELOG.md). In Red, `:whats-new` shows the notes for
 your version, also offline.
@@ -183,7 +187,7 @@ Both packages provide the `red-editor` command.
 To pin a release or choose another directory:
 
 ```shell
-RED_VERSION=0.18.0 RED_INSTALL_DIR="$HOME/bin" \
+RED_VERSION=0.18.1 RED_INSTALL_DIR="$HOME/bin" \
   sh -c "$(curl --proto '=https' --tlsv1.2 -fsSL https://getred.dev/install.sh)"
 ```
 
