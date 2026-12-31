@@ -252,7 +252,19 @@ fn verify_version(exe: &Path, version: &str) -> Result<()> {
     };
     #[cfg(not(target_os = "macos"))]
     let mut command = Command::new(exe);
-    let output = command.arg("--version").output()?;
+    command.arg("--version");
+    let mut waits = red::utils::BUSY_PROGRAM_WAITS.into_iter();
+    let output = loop {
+        match command.output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                match waits.next() {
+                    Some(wait) => std::thread::sleep(wait),
+                    None => return Err(err.into()),
+                }
+            }
+            result => break result?,
+        }
+    };
     ensure!(
         output.status.success()
             && String::from_utf8(output.stdout)?.trim() == format!("revide {version}"),
@@ -348,6 +360,28 @@ mod tests {
         };
         assert!(staged.install(true).is_err());
         assert_eq!(fs::read(root.join("old")).unwrap(), b"saved");
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn an_unpacked_program_that_is_still_busy_is_checked_a_moment_later() {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("revide");
+        let mut options = File::options();
+        let mut file = options
+            .write(true)
+            .create(true)
+            .mode(0o755)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"#!/bin/sh\necho revide 1.2.3\n").unwrap();
+        let closed = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(file);
+        });
+        verify_version(&path, "1.2.3").unwrap();
+        closed.join().unwrap();
     }
 
     #[test]

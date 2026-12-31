@@ -8,6 +8,7 @@ use std::{
     collections::HashSet,
     env, io,
     path::{Component, Path, PathBuf},
+    time::Duration,
 };
 
 use path_absolutize::Absolutize;
@@ -19,6 +20,33 @@ pub fn normalized_extension(file: &str) -> Option<String> {
     Path::new(file)
         .extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+}
+
+/// The waits between tries to start a program that was just written.
+///
+/// Linux refuses to start a file that is open for writing ("Text file busy"). A process that
+/// Red started while it wrote the file can hold it open for a moment longer.
+pub const BUSY_PROGRAM_WAITS: [Duration; 5] = [
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+    Duration::from_millis(80),
+    Duration::from_millis(160),
+    Duration::from_millis(320),
+];
+
+/// Starts a program that Red may just have written.
+pub(crate) async fn spawn_written_program(
+    command: &mut tokio::process::Command,
+) -> io::Result<tokio::process::Child> {
+    for wait in BUSY_PROGRAM_WAITS {
+        match command.spawn() {
+            Err(error) if error.kind() == io::ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(wait).await;
+            }
+            result => return result,
+        }
+    }
+    command.spawn()
 }
 
 pub fn expand_user_path(path: &str) -> anyhow::Result<PathBuf> {
@@ -644,5 +672,34 @@ mod tests {
         .unwrap();
 
         assert!(find_executable(command.to_str().unwrap()).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_program_starts_as_soon_as_nobody_has_it_open_for_writing() {
+        use std::{io::Write as _, os::unix::fs::OpenOptionsExt as _};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("program");
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options
+            .write(true)
+            .create(true)
+            .mode(0o755)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"#!/bin/sh\nexit 7\n").unwrap();
+
+        let mut command = tokio::process::Command::new(&path);
+        let busy = spawn_written_program(&mut command).await.unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy);
+
+        let closed = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(file);
+        });
+        let mut child = spawn_written_program(&mut command).await.unwrap();
+        assert_eq!(child.wait().await.unwrap().code(), Some(7));
+        closed.await.unwrap();
     }
 }
