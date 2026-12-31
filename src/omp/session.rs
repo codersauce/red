@@ -385,6 +385,9 @@ impl Actor {
                         .await?;
                 }
             }
+            "message_end" if frame["message"]["role"] == "assistant" => {
+                return self.deliver_answer().await;
+            }
             "tool_execution_start" => {
                 let name = frame["toolName"].as_str().unwrap_or("tool");
                 if !is_host_tool(name) {

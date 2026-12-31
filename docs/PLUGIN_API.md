@@ -1,6 +1,6 @@
 # Plugin compatibility
 
-Red host API version `0.25.0` is defined by
+Red host API version `0.26.0` is defined by
 [`src/plugin/host_api.json`](../src/plugin/host_api.json). That file is the canonical,
 machine-readable list of execute actions, request actions, signatures, and introduction
 versions. Runtime dispatch and the bundled-plugin corpus are checked against it in tests.
@@ -24,11 +24,16 @@ required/optional arity (`HUSK-A0002`) and obvious literal argument types
 annotations use `HUSK-A0004`. `--no-typecheck` is an unsupported development
 escape hatch; compatibility guarantees do not apply while it is enabled.
 
-Host API `0.25.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
+Host API `0.26.0` retains the complete `0.4.0`, `0.6.0`, `0.7.0`,
 `0.8.0`, `0.9.0`,
 `0.10.0`, `0.11.0`, `0.12.0`, `0.14.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`,
-`0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, and `0.24.0` contracts, so existing packages that declare those minors
+`0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, and `0.25.0` contracts, so existing packages that declare those minors
 continue to load. Packages using the theme browser action should target `"red_api_version": "^0.23.0"`.
+
+## Host API 0.26.0
+
+`agent:pane_state` can report `omp` as its `backend`. See
+[Agent pane lifecycle](#agent-pane-lifecycle).
 
 ## Host API 0.25.0
 
@@ -656,7 +661,8 @@ the state the core publishes.
 | `AgentReset(start: bool)` | Forget the current thread and queue; `start` begins the next thread right away. |
 
 After every change the core sends `agent:pane_state` with `backend` (`codex` or
-`claude` since host API 0.23.0, default to `codex` on earlier hosts) and `phase` (`idle`,
+`claude` since host API 0.23.0, also `omp` for oh-my-pi since 0.26.0, default to `codex` on
+earlier hosts) and `phase` (`idle`,
 `starting`, `restoring`, `working`, or `stopping`), `session_id`, `turn_id`,
 `in_flight` (the running turn's `{ id, text }` message), `queued` (unsent
 messages, oldest first), `paused`, `stop_failed`, `recap_pending`,
