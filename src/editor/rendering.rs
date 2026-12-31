@@ -29,7 +29,7 @@ use crate::{
     color::{blend_color, ensure_minimum_contrast, Color},
     config::{CursorShape, FormattingProvider, KeyAction, PickerIconStyle, StatuslineSection},
     editor::RenderCommand,
-    local_paths::local_path,
+    local_paths::{local_place, real_place},
     lsp::{Diagnostic, DiagnosticSeverity},
     notification::{NotificationCounts, NotificationState, Severity},
     plugin::{rpc::RpcStatuslineSide, DecorationAnchor},
@@ -42,7 +42,9 @@ use crate::{
         is_control_grapheme, is_printable_ascii, trim_line_ending, truncate_display_width,
         truncate_display_width_from_end, truncate_display_width_with_marker, TruncationSide,
     },
-    utils::{expand_user_path, get_workspace_path, git_stays_local},
+    utils::{
+        expand_user_path, get_workspace_path, git_checkout_root, git_directory, git_stays_local,
+    },
     window::WindowId,
 };
 
@@ -734,21 +736,8 @@ fn statusline_git_search_dir(
 }
 
 fn git_head_path(search_dir: &Path) -> Option<PathBuf> {
-    for ancestor in search_dir.ancestors() {
-        let dot_git = ancestor.join(".git");
-        if dot_git.is_dir() {
-            return Some(dot_git.join("HEAD"));
-        }
-        let Ok(contents) = fs::read_to_string(&dot_git) else {
-            continue;
-        };
-        let Some(git_dir) = contents.trim().strip_prefix("gitdir:") else {
-            continue;
-        };
-        let git_dir = local_path(Path::new(git_dir.trim()), ancestor)?;
-        return Some(git_dir.join("HEAD"));
-    }
-    None
+    let git = git_directory(git_checkout_root(search_dir)?)?;
+    local_place(Path::new("HEAD"), &real_place(&git))
 }
 
 /// Read the full branch name or short detached commit from a checkout or worktree.
@@ -788,9 +777,7 @@ fn compact_git_branch(branch: &str) -> String {
 }
 
 fn git_repository_root(search_dir: &Path) -> Option<PathBuf> {
-    search_dir
-        .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
+    git_checkout_root(search_dir)
         .filter(|root| git_stays_local(root))
         .map(Path::to_path_buf)
 }
@@ -6788,6 +6775,18 @@ mod tests {
             fs::write(elsewhere.path().join(".git"), pointer).unwrap();
             assert_eq!(git_branch_from_head(elsewhere.path()), None);
             assert_eq!(git_repository_root(elsewhere.path()), None);
+
+            // The same with links.
+            let folder = elsewhere.path().canonicalize().unwrap();
+            let head = format!("{}/HEAD", git_dir.path().display());
+            fs::remove_file(folder.join(".git")).unwrap();
+            fs::create_dir(folder.join(".git")).unwrap();
+            for (slash, branch) in [("", Some("01234567")), ("/", None)] {
+                std::os::unix::fs::symlink(format!("{slash}{head}"), folder.join(".git/HEAD"))
+                    .unwrap();
+                assert_eq!(git_branch_from_head(&folder).as_deref(), branch);
+                fs::remove_file(folder.join(".git/HEAD")).unwrap();
+            }
         }
 
         let linked_source = worktree.path().join("src/main.rs");

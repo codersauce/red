@@ -3,8 +3,13 @@
 
 use std::{
     borrow::Cow,
+    ffi::OsString,
+    io,
     path::{Component, Path, PathBuf, Prefix},
 };
+
+/// As in Git and in most systems.
+const MAX_LINKS: usize = 32;
 
 /// `path`, as seen from `base`, if it is on this computer or on the share of `base`.
 pub(crate) fn local_path(path: &Path, base: &Path) -> Option<PathBuf> {
@@ -26,6 +31,71 @@ pub(crate) fn local_path(path: &Path, base: &Path) -> Option<PathBuf> {
         Some(_) => on_own_share(&joined),
     };
     local.then_some(joined)
+}
+
+/// Where `path` leads, as seen from the real folder `base`, if it and all links on the way
+/// stay in the places of [`local_path`]. Looks at each link before going on, so it reads
+/// nothing in other places. What doesn't exist counts as no link.
+pub(crate) fn local_place(path: &Path, base: &Path) -> Option<PathBuf> {
+    let mut links = 0;
+    let (mut place, mut rest) = steps(path, base)?;
+    while let Some(name) = rest.pop() {
+        if name == ".." {
+            place.pop();
+            continue;
+        }
+        let next = place.join(&name);
+        match next.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => {
+                links += 1;
+                // Not every program takes the `..` after a link for the same folder.
+                if links > MAX_LINKS || rest.iter().any(|name| name == "..") {
+                    return None;
+                }
+                let (start, target) = steps(&std::fs::read_link(&next).ok()?, &place)?;
+                place = start;
+                rest.extend(target);
+            }
+            Ok(_) => place = next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => place = next,
+            Err(_) => return None,
+        }
+    }
+    Some(place)
+}
+
+/// Where to start for `path`, and the names from there on, the last one first.
+fn steps(path: &Path, base: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let joined = local_path(path, base)?;
+    let path = plain(path);
+    let (start, path) = match path.components().next() {
+        // `C:a` depends on the folder that a program runs in.
+        Some(Component::Prefix(_)) if !path.has_root() => return None,
+        Some(Component::Prefix(_) | Component::RootDir) => (PathBuf::new(), &*joined),
+        _ => (plain(base).into_owned(), &*path),
+    };
+    let mut start = start;
+    let mut names = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => start.push(component),
+            Component::CurDir => {}
+            Component::ParentDir | Component::Normal(_) => {
+                names.push(component.as_os_str().to_owned());
+            }
+        }
+    }
+    names.reverse();
+    Some((start, names))
+}
+
+/// The real place of a folder that the user or a walk has gone to.
+pub(crate) fn real_place(folder: &Path) -> PathBuf {
+    let place = folder
+        .canonicalize()
+        .or_else(|_| std::path::absolute(folder));
+    // On some disks, Windows can't tell the real place.
+    place.map_or_else(|_| folder.to_owned(), |place| plain(&place).into_owned())
 }
 
 /// `\\?\C:\x` as `C:\x`, and `\\?\UNC\server\share` as `\\server\share`. Windows writes
@@ -96,6 +166,62 @@ mod tests {
         ] {
             assert_eq!(plain(Path::new(other)), Path::new(other));
             assert_eq!(local_path(Path::new(other), Path::new("work")), None);
+        }
+    }
+
+    /// `//tmp/x` is the same place as `/tmp/x` here, written like a share.
+    #[cfg(unix)]
+    #[test]
+    fn links_are_followed_only_to_local_places() {
+        use std::os::unix::fs::symlink;
+
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let place = |path: &str| local_place(Path::new(path), &folder);
+        std::fs::create_dir_all(folder.join("real/inner")).unwrap();
+        symlink("real", folder.join("link")).unwrap();
+        symlink(folder.join("link/inner"), folder.join("two")).unwrap();
+        symlink(format!("/{}/real", folder.display()), folder.join("share")).unwrap();
+        symlink("share/inner", folder.join("behind")).unwrap();
+        symlink("around", folder.join("around")).unwrap();
+
+        for (path, real) in [
+            ("real/inner", "real/inner"),
+            ("link/inner/new", "real/inner/new"),
+            ("two", "real/inner"),
+            ("real/../link", "real"),
+            ("missing/../real", "real"),
+        ] {
+            assert_eq!(place(path), Some(folder.join(real)), "{path}");
+            let whole = folder.join(path);
+            assert_eq!(place(whole.to_str().unwrap()), Some(folder.join(real)));
+        }
+        for other in [
+            "share",
+            "share/inner",
+            "behind",
+            "around",
+            "link/../real",
+            "real\0",
+        ] {
+            assert_eq!(place(other), None, "{other}");
+        }
+        assert_eq!(place(&format!("/{}", folder.display())), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_without_a_slash_names_no_place() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = real_place(folder.path());
+        for (path, is_place) in [
+            ("C:a", false),
+            (r"C:..\a", false),
+            ("a", true),
+            (r"\a", true),
+        ] {
+            let place = local_place(Path::new(path), &folder);
+            assert_eq!(place.is_some(), is_place, "{path}: {place:?}");
         }
     }
 
