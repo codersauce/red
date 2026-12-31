@@ -10,10 +10,12 @@ use super::{
     RenderBuffer, Runtime, TextPosition, TextRange, DEFAULT_REGISTER,
 };
 use crate::{
+    buffer::BufferId,
     config::EditingModel,
     keyboard::{modal_key, types_character},
     tab_stops::TabStops,
     unicode_utils::{display_width_with_tabs, trim_line_ending},
+    window_types::WindowId,
 };
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use vimlet::{HostOutcome, Key, Shape};
@@ -43,6 +45,8 @@ pub(super) enum InsertEdit {
 /// Neovim, where both keys also start a new undo step (`Ctrl-g u`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InsertionStop {
+    buffer: BufferId,
+    window: Option<WindowId>,
     /// Where the insertion started, or went on after the cursor moved.
     start: TextPosition,
     stop: TextPosition,
@@ -60,6 +64,8 @@ impl Editor {
         let start = self.cursor_text_position();
         self.insert_entry_cursor = Some(self.cursor_snapshot());
         self.insertion_stop = Some(InsertionStop {
+            buffer: self.current_buffer().id(),
+            window: self.window_manager.active_stable_window_id(),
             start,
             stop: start,
             follows_start: true,
@@ -77,6 +83,20 @@ impl Editor {
         }
     }
 
+    /// Starts the insertion anew if a key of the user's went to another file or window.
+    fn insertion_follows_view(&mut self) {
+        let view = (
+            self.current_buffer().id(),
+            self.window_manager.active_stable_window_id(),
+        );
+        if self
+            .insertion_stop
+            .is_some_and(|insertion| (insertion.buffer, insertion.window) != view)
+        {
+            self.start_insertion();
+        }
+    }
+
     /// Notes that a key such as an arrow moved the cursor inside the insertion.
     pub(super) fn insertion_cursor_moved(&mut self) {
         self.insert_entry_cursor = Some(self.cursor_snapshot());
@@ -87,6 +107,7 @@ impl Editor {
 
     /// Call this before an edit of the insertion, with the cursor still at its old place.
     pub(super) fn insertion_edit_starts(&mut self) {
+        self.insertion_follows_view();
         let cursor = self.cursor_text_position();
         let Some(insertion) = &mut self.insertion_stop else {
             return;
@@ -128,6 +149,7 @@ impl Editor {
 
     /// Keeps the stop where it is from now on, as an undo step inside an insertion does.
     fn freeze_insertion_stop(&mut self) {
+        self.insertion_follows_view();
         let cursor = self.cursor_text_position();
         if let Some(insertion) = &mut self.insertion_stop {
             if std::mem::take(&mut insertion.follows_start) {
