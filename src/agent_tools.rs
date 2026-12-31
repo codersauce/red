@@ -2,6 +2,7 @@
 
 pub(crate) mod dispatch;
 pub(crate) mod presentation;
+pub(crate) mod shell_line;
 pub(crate) mod terminal;
 pub(crate) mod tool_error;
 
@@ -236,6 +237,10 @@ pub enum EditorToolCall {
         directory: Option<String>,
         #[serde(default)]
         wait_seconds: Option<u64>,
+        /// The shell of the user's that the provider has read the command for. Never from
+        /// the agent.
+        #[serde(skip)]
+        read_for: Option<String>,
     },
     /// Read the output of a command this conversation started.
     ReadTerminal {

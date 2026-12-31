@@ -297,6 +297,28 @@ fn a_mention_is_a_word_after_an_at_sign() {
 }
 
 #[tokio::test]
+async fn a_line_runs_only_in_the_shell_that_it_was_checked_for() {
+    let mut s = Shell::new().await;
+    s.hand_over();
+    let shell = s.pane().session.shell_name();
+    for (read_for, runs) in [(shell, true), (Some("other".to_string()), false)] {
+        let reply = s.run("echo got-$((40 + 2))");
+        s.pane().job.as_mut().unwrap().read_for = read_for;
+        let result = s.reply(reply).await;
+        if runs {
+            assert!(result.unwrap()["output"]
+                .as_str()
+                .unwrap()
+                .contains("got-42"));
+        } else {
+            let error = result.unwrap_err();
+            assert!(error.contains("another shell"), "{error}");
+        }
+    }
+    assert_eq!(s.text().matches("got-42").count(), 1);
+}
+
+#[tokio::test]
 async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
     let mut s = Shell::new().await;
     s.type_text("echo sesame\n");
@@ -314,6 +336,9 @@ async fn an_agent_sees_a_name_and_a_folder_until_the_user_agrees() {
     assert!(own["folder"]
         .as_str()
         .is_some_and(|folder| !folder.is_empty()));
+    let shell = s.pane().session.shell_name();
+    assert!(crate::agent_tools::shell_line::read(shell.as_deref(), "ls").is_sure);
+    assert_eq!(own["shell"], json!(shell));
     assert!(!list.to_string().contains("sesame"));
     for mut refused in [s.read(), s.run("ls")] {
         let error = refused.try_recv().unwrap().unwrap_err();

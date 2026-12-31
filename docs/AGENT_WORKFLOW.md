@@ -871,8 +871,10 @@ After **Hand over** the agent runs commands in your shell: as you, with your
 folder and variables, and without a sandbox. It runs one line at a time, only
 while the shell waits at its prompt. It cannot type an answer to a program. Your
 Codex rules and Claude Code's `Bash` permission rules still apply. With both,
-Red also asks before a command such as `rm -f` or `sudo`. Text you left at
-the prompt is cancelled but stays in sight.
+Red also asks before a command such as `rm -f` or `sudo`, and before a line
+that your shell may read differently from Bash. For shells other than Bash, sh,
+dash, ksh, zsh and fish it asks every time. Text you left at the prompt is
+cancelled but stays in sight.
 
 Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
 back, and what runs in it goes on. The agent can still read it until you press

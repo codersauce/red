@@ -379,6 +379,7 @@ impl Editor {
                 terminal,
                 directory,
                 wait_seconds,
+                ..
             } => (
                 self.start_agent_run(
                     &session,

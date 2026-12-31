@@ -488,7 +488,7 @@ const fn unclear(name: &'static str, words: usize, options: &'static str) -> Wra
     }
 }
 
-const WRAPPERS: [Wrapper; 33] = [
+const WRAPPERS: [Wrapper; 42] = [
     wrapper("timeout", 1, "sk"),
     wrapper("time", 0, "fo"),
     wrapper("nice", 0, "n"),
@@ -521,6 +521,16 @@ const WRAPPERS: [Wrapper; 33] = [
     unclear("or", 0, ""),
     unclear("not", 0, ""),
     unclear("begin", 0, ""),
+    // The parser takes these for names after a redirect, as in `<f if true; then`.
+    unclear("if", 0, ""),
+    unclear("then", 0, ""),
+    unclear("elif", 0, ""),
+    unclear("else", 0, ""),
+    unclear("while", 0, ""),
+    unclear("until", 0, ""),
+    unclear("do", 0, ""),
+    unclear("!", 0, ""),
+    unclear("{", 0, ""),
     unclear("-", 0, ""),
 ];
 /// These also run another command, or earlier ones again.
@@ -650,11 +660,19 @@ impl Line {
             }
         }
         if !is_deep {
-            self.walk(root, script, depth);
+            self.walk(root, script, depth, &[]);
+        }
+        let blanks = blanks_before_comments(root, script);
+        // fish takes the rest for a comment, too.
+        self.is_unclear |= !blanks.is_empty();
+        if let Some(script) = respell(script, &blanks, root.has_error()) {
+            self.read(&script, depth + 1);
         }
     }
 
-    fn walk(&mut self, node: Node, script: &str, depth: usize) {
+    /// `after` are the redirects behind a statement. The parser puts words that belong to its
+    /// last command into them: in `ls && git >f push`, only `f` is the file.
+    fn walk<'t>(&mut self, node: Node<'t>, script: &str, depth: usize, after: &[Node<'t>]) {
         if !self.spend(WORK_PER_NODE, depth) {
             return;
         }
@@ -680,24 +698,13 @@ impl Line {
                     for argument in node.children_by_field_name("argument", &mut cursor) {
                         words.push(self.word(argument, script, depth));
                     }
-                    // `git > log push`: only the first word after `>` is the file.
-                    if let Some(whole) = node
-                        .parent()
-                        .filter(|it| it.kind() == "redirected_statement")
-                    {
-                        for redirect in whole.children_by_field_name("redirect", &mut whole.walk())
-                        {
-                            let mut inside = redirect.walk();
-                            let files = redirect.children_by_field_name("destination", &mut inside);
-                            words.extend(files.skip(1).map(|it| self.word(it, script, depth)));
-                        }
-                    }
-                    self.add(&words, depth);
+                    self.add_with(words, after, script, depth);
                 }
             }
             "declaration_command" | "unset_command" | "test_command" => {
                 let words = script[node.byte_range()].split_whitespace();
-                self.add(&words.map(str::to_string).collect::<Vec<_>>(), depth);
+                let words = words.map(str::to_string).collect();
+                self.add_with(words, after, script, depth);
             }
             "variable_assignment" => {
                 if let (Some(name), Some(value)) = (
@@ -724,8 +731,83 @@ impl Line {
             }
             _ => {}
         }
+        let mut redirects = Vec::new();
+        let last = match node.kind() {
+            "redirected_statement" => {
+                redirects.extend(node.children_by_field_name("redirect", &mut node.walk()));
+                node.child_by_field_name("body")
+            }
+            "list" | "pipeline" | "negated_command" => {
+                let mut cursor = node.walk();
+                let children = node.named_children(&mut cursor);
+                children.filter(|it| it.kind() != "comment").last()
+            }
+            _ => None,
+        };
+        redirects.extend(after);
+        // In `ls | X=1 >f git push`, the whole command is in there.
+        let takes_words = [
+            "command",
+            "declaration_command",
+            "unset_command",
+            "test_command",
+        ];
+        if last.is_none() && !redirects.is_empty() && !takes_words.contains(&node.kind()) {
+            self.add_with(Vec::new(), &redirects, script, depth);
+        }
         for child in node.children(&mut node.walk()) {
-            self.walk(child, script, depth);
+            let is_last = last == Some(child);
+            let after = if is_last { &redirects[..] } else { &[] };
+            self.walk(child, script, depth, after);
+        }
+    }
+
+    /// Adds a command with its words that are in the redirects behind it.
+    fn add_with(&mut self, words: Vec<String>, after: &[Node], script: &str, depth: usize) {
+        let mut all = words.clone();
+        for redirect in after {
+            self.words_in(*redirect, script, depth, false, &mut all);
+        }
+        self.add(&all, depth);
+        // To zsh, the 12 in `12>f` is a word.
+        let mut with_numbers = words;
+        for redirect in after {
+            self.words_in(*redirect, script, depth, true, &mut with_numbers);
+        }
+        if with_numbers != all {
+            self.add(&with_numbers, depth);
+        }
+    }
+
+    /// The words in a redirect that are no part of it.
+    fn words_in(
+        &mut self,
+        redirect: Node,
+        script: &str,
+        depth: usize,
+        numbers: bool,
+        words: &mut Vec<String>,
+    ) {
+        let mut cursor = redirect.walk();
+        // `>&-` has no file.
+        let mut has_file = redirect
+            .children(&mut cursor)
+            .any(|it| matches!(it.kind(), "<&-" | ">&-"));
+        let children: Vec<_> = redirect.children(&mut cursor).collect();
+        for (at, child) in children.into_iter().enumerate() {
+            match redirect.field_name_for_child(at as u32) {
+                Some("descriptor") => {
+                    let text = &script[child.byte_range()];
+                    // `kill -9>f` has an option there.
+                    if text.starts_with('-') || numbers && text.len() > 1 {
+                        words.push(text.to_string());
+                    }
+                }
+                Some("destination") if !has_file => has_file = true,
+                Some("destination" | "argument") => words.push(self.word(child, script, depth)),
+                Some("redirect") => self.words_in(child, script, depth, numbers, words),
+                _ => {}
+            }
         }
     }
 
@@ -903,6 +985,68 @@ impl Line {
             self.is_unclear = true;
         }
     }
+}
+
+/// Where an escaped space or tab stands in front of what the parser takes for a comment. It
+/// skips that space, but to the shell the `#` is inside a word.
+fn blanks_before_comments(root: Node, script: &str) -> Vec<usize> {
+    let mut found = Vec::new();
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        let before = script[..node.start_byte()].strip_suffix([' ', '\t', '\u{b}', '\u{c}']);
+        if let Some(before) = before.filter(|_| node.kind() == "comment") {
+            let backslashes = before.len() - before.trim_end_matches('\\').len();
+            if backslashes % 2 == 1 {
+                found.push(before.len() - 1);
+            }
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return found;
+            }
+        }
+    }
+}
+
+/// The script in a form that the parser reads as the shell does, if it needs one: with the
+/// escaped spaces at `blanks` in quotes, and without the `{fd}` in `{fd}>file`, which newer
+/// shells don't take for a word. It also trips over words behind `>&-`.
+fn respell(script: &str, blanks: &[usize], has_error: bool) -> Option<String> {
+    let mut edits: Vec<_> = blanks
+        .iter()
+        .map(|at| (*at..at + 2, format!("'{}'", &script[at + 1..at + 2])))
+        .collect();
+    for (at, _) in script.match_indices(['<', '>']) {
+        let name = script[..at].strip_suffix('}');
+        let name = name.and_then(|before| Some(&before[before.rfind('{')? + 1..]));
+        let is_name = |it: &&str| {
+            let mut letters = it.chars();
+            letters.all(|c| c == '_' || c.is_ascii_alphanumeric()) && !it.is_empty()
+        };
+        if let Some(name) = name.filter(is_name) {
+            edits.push((at - name.len() - 2..at, String::new()));
+        }
+        if has_error && script[at + 1..].starts_with("&-") {
+            edits.push((at + 1..at + 3, "&1 ".to_string()));
+        }
+    }
+    if edits.is_empty() {
+        return None;
+    }
+    edits.sort_by_key(|(range, _)| range.start);
+    let mut new = String::with_capacity(script.len() + edits.len());
+    let mut end = 0;
+    for (range, text) in edits {
+        new.push_str(&script[end..range.start]);
+        new.push_str(&text);
+        end = range.end;
+    }
+    new.push_str(&script[end..]);
+    Some(new)
 }
 
 fn is_deep(root: Node) -> bool {

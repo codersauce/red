@@ -459,6 +459,78 @@ async fn claude_retires_reused_approval_ids_and_accepts_claude_bypass_mode() {
     assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
 }
 
+/// Answers the question for the user's terminals.
+async fn list_shell(rig: &mut Rig, shell: Value) {
+    let call = rig.tool().await;
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::ListTerminals {}
+    ));
+    let list = json!({"the_users": [{"terminal": "@shell", "folder": "/work", "shell": shell}]});
+    call.response.send(Ok(list)).unwrap();
+}
+
+#[tokio::test]
+async fn a_line_is_checked_as_the_users_shell_reads_it() {
+    if !terminal::AVAILABLE {
+        return;
+    }
+    let mut rig = Rig::new();
+    let path = rig.dir.path().join("rules.json");
+    let deny = json!({"permissions": {"deny": ["Bash(denied *)"]}});
+    let session = rig.open().await;
+    const UNSURE: &[&str] = &["how your shell reads"];
+    const SUDO: &[&str] = &["how your shell reads", "as another user"];
+    // The rules, the shell, the line, and what the question says. `None` is a refusal.
+    for (rules, shell, line, question) in [
+        (json!({}), json!("fish"), r"s\x75do a", Some(SUDO)),
+        (json!({}), json!("fish"), r"ok \x75", Some(UNSURE)),
+        (json!({}), json!("fish"), "ok a", Some(&[][..])),
+        (
+            json!({}),
+            json!("bash"),
+            r"s\udo a",
+            Some(&["as another user"][..]),
+        ),
+        (json!({}), json!("zsh"), "ok a # b", Some(UNSURE)),
+        (json!({}), json!("bash"), "ok a # b", Some(&[][..])),
+        (json!({}), json!("tcsh"), "ok a", Some(UNSURE)),
+        (json!({}), json!(null), "ok a", Some(UNSURE)),
+        (deny.clone(), json!("fish"), r"d\x65nied denied", None),
+        (deny.clone(), json!("zsh"), "ok # ; denied a", None),
+        (deny.clone(), json!("bash"), r"$'d\x65nied' denied", None),
+        (deny.clone(), json!("tcsh"), "denied a", None),
+        (deny, json!("fish"), "ok a", Some(&[][..])),
+    ] {
+        fs::write(&path, rules.to_string()).unwrap();
+        let turn = rig.prompt(&session, &format!("terminal @shell {line}"));
+        list_shell(&mut rig, shell.clone()).await;
+        let Some(question) = question else {
+            assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+            assert!(rig.tools.try_recv().is_err(), "{shell}: {line}");
+            continue;
+        };
+        let mut call = rig.tool().await;
+        if !question.is_empty() {
+            let EditorToolCall::ApproveNative { message, .. } = &call.request.call else {
+                panic!("{shell}: {line}: {:?}", call.request.call);
+            };
+            for part in question {
+                assert!(message.contains(part), "{line}: {message}");
+            }
+            call.response.send(Ok(json!({"approved": true}))).unwrap();
+            call = rig.tool().await;
+        }
+        let EditorToolCall::RunInTerminal { read_for, .. } = &call.request.call else {
+            panic!("{shell}: {line}: {:?}", call.request.call);
+        };
+        assert_eq!(read_for.as_deref(), shell.as_str());
+        let result = json!({"ok": true, "status": "exited", "exit_code": 0});
+        call.response.send(Ok(result)).unwrap();
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    }
+}
+
 #[tokio::test]
 async fn claude_terminal_commands_ask_once_for_each_exact_command() {
     if !terminal::AVAILABLE {
@@ -542,6 +614,9 @@ async fn claude_bash_rules_hold_in_every_terminal() {
 
     for prompt in ["terminal denied a", "terminal @shell ok && denied a"] {
         let turn = rig.prompt(&session, prompt);
+        if prompt.contains('@') {
+            list_shell(&mut rig, json!("bash")).await;
+        }
         assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
         assert!(rig.tools.try_recv().is_err(), "{prompt}");
         let reason = rig.trace.iter().rev().find_map(|event| match event {
@@ -584,6 +659,9 @@ async fn claude_bash_rules_hold_in_every_terminal() {
             set(rules);
         }
         let turn = rig.prompt(&session, prompt);
+        if prompt.contains('@') {
+            list_shell(&mut rig, json!("bash")).await;
+        }
         let mut call = rig.tool().await;
         if let Some(question) = question {
             let EditorToolCall::ApproveNative {
@@ -630,7 +708,7 @@ async fn a_rule_about_files_counts_in_the_folder_of_the_users_terminal() {
             call.request.call,
             EditorToolCall::ListTerminals {}
         ));
-        let list = json!({"the_users": [{"terminal": "@shell", "folder": folder}]});
+        let list = json!({"the_users": [{"terminal": "@shell", "folder": folder, "shell": "sh"}]});
         call.response.send(Ok(list)).unwrap();
         let mut call = rig.tool().await;
         if asks {
