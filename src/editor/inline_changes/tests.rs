@@ -342,3 +342,24 @@ async fn an_agent_change_cannot_be_undone_from_below_newly_typed_text() {
     action(&mut editor, Action::UndoInlineChange("request".into())).await;
     assert_eq!(editor.current_buffer().contents(), BEFORE);
 }
+
+#[tokio::test]
+async fn an_agent_change_is_a_step_of_its_own_while_text_is_being_typed() {
+    let source = format!("{BEFORE}outside\n");
+    let mut editor = editor(&source);
+    editor.move_to_text_position(TextPosition::new(5, 0));
+    action(&mut editor, Action::EnterMode(Mode::Insert)).await;
+    action(&mut editor, Action::InsertCharAtCursorPos('X')).await;
+    apply(&mut editor).await;
+    let applied = editor.current_buffer().contents();
+    assert_eq!(applied, format!("{AFTER}Xoutside\n"));
+    action(&mut editor, Action::KeepInlineAssist).await;
+
+    action(&mut editor, Action::Undo).await;
+    assert_eq!(
+        editor.current_buffer().contents(),
+        format!("{BEFORE}Xoutside\n")
+    );
+    action(&mut editor, Action::Undo).await;
+    assert_eq!(editor.current_buffer().contents(), source);
+}
