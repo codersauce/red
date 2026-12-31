@@ -31152,11 +31152,12 @@ fn directory_watch_snapshot(path: &str, recursive: bool) -> Value {
     let directory = (signature(root), directory_entry_fingerprint(root));
     #[cfg(not(windows))]
     let directory = signature(root);
+    let list = |name| signature(&crate::local_walk::local_list(root, name)?);
     json!({
         "path": path,
         "directory": directory,
-        "gitignore": signature(&root.join(".gitignore")),
-        "ignore": signature(&root.join(".ignore")),
+        "gitignore": list(".gitignore"),
+        "ignore": list(".ignore"),
     })
 }
 

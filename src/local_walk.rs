@@ -1,4 +1,4 @@
-//! Walks through the files of a project, with the exclude lists of its local checkouts.
+//! Walks through the files of a project, with the lists of files to leave out that are local.
 
 use std::{
     io::{BufRead as _, BufReader},
@@ -6,23 +6,26 @@ use std::{
 };
 
 use ignore::{DirEntry, Error, WalkBuilder};
-use red_workspace_search::{walk, Checkouts, WorkspaceSearch};
+use red_workspace_search::{walk, Checkouts, Lists, WorkspaceSearch};
 
 use crate::{
     local_paths::{local_place, real_place},
     utils::{git_marker, git_stays_local, is_local_checkout, Marker},
 };
 
-/// Everything below `root` that `keep` lets through. A checkout whose repository is not
-/// local is one entry, without its files.
+/// The files in a folder with names that a walk leaves out.
+pub(crate) const LISTS: [&str; 3] = [".gitignore", ".ignore", ".rgignore"];
+
+/// Everything below `root` that `keep` lets through. A folder is one entry, without its
+/// files, if its repository or a list in it is not local.
 pub(crate) fn walk(
     mut builder: WalkBuilder,
     root: &Path,
-    excludes: bool,
+    filtered: bool,
     keep: impl Fn(&DirEntry) -> bool + Send + Sync + 'static,
 ) -> impl Iterator<Item = Result<DirEntry, Error>> {
-    let excludes = use_excludes(&mut builder, root, excludes);
-    let enters = move |folder: &DirEntry| !excludes || enters_folder(folder.path());
+    let lists = use_lists(&mut builder, root, filtered);
+    let enters = move |folder: &DirEntry| enters_folder(folder.path(), lists);
     walk::walk(builder, enters, keep)
 }
 
@@ -30,42 +33,80 @@ pub(crate) fn walk(
 pub(crate) fn list(
     mut builder: WalkBuilder,
     folder: &Path,
-    excludes: bool,
+    filtered: bool,
     keep: impl Fn(&DirEntry) -> bool + Send + Sync + 'static,
 ) -> impl Iterator<Item = Result<DirEntry, Error>> {
-    use_excludes(&mut builder, folder, excludes);
+    use_lists(&mut builder, folder, filtered);
     walk::walk(builder, |_| false, keep)
 }
 
-/// Lets a walk use the exclude lists for `folder` if that is `wanted` and they are local.
-/// Otherwise the walk doesn't look at any `.git`.
-pub(crate) fn use_excludes(builder: &mut WalkBuilder, folder: &Path, wanted: bool) -> bool {
-    let excludes = wanted && lists_around_stay_local(folder);
-    builder
-        .git_exclude(excludes)
-        .require_git(excludes || !wanted);
-    excludes
+/// Lets a `filtered` walk use the lists of `folder` that are local.
+pub(crate) fn use_lists(builder: &mut WalkBuilder, folder: &Path, filtered: bool) -> Lists {
+    let lists = if filtered {
+        lists_around(folder)
+    } else {
+        Lists::default()
+    };
+    lists.apply(builder);
+    lists
 }
 
-/// Whether a walk that uses exclude lists goes on with this entry.
-pub(crate) fn enters(entry: &DirEntry) -> bool {
-    !walk::is_folder(entry) || enters_folder(entry.path())
+/// Whether a walk that uses these lists goes on with this entry.
+pub(crate) fn enters(entry: &DirEntry, lists: Lists) -> bool {
+    !walk::is_folder(entry) || enters_folder(entry.path(), lists)
 }
 
-fn enters_folder(folder: &Path) -> bool {
-    is_local_checkout(folder) && list_stays_local(folder)
+fn enters_folder(folder: &Path, lists: Lists) -> bool {
+    (!lists.files || files_stay_local(folder))
+        && (!lists.excludes || is_local_checkout(folder) && excludes_stay_local(folder))
 }
 
-/// Whether the lists of `folder` and of those around its real place are local.
-fn lists_around_stay_local(folder: &Path) -> bool {
-    git_stays_local(folder) && real_place(folder).ancestors().all(list_stays_local)
+/// The lists that count in `folder`. A walk reads those around its real place, too, and
+/// can't leave out a single one.
+fn lists_around(folder: &Path) -> Lists {
+    let place = real_place(folder);
+    let files = files_stay_local(folder) && place.ancestors().all(files_stay_local);
+    Lists {
+        files,
+        excludes: git_stays_local(folder) && place.ancestors().all(excludes_stay_local),
+    }
+}
+
+/// Whether a walk that reads the lists in `folder` reads only local files.
+fn files_stay_local(folder: &Path) -> bool {
+    LISTS.iter().all(|name| {
+        folder.join(name).symlink_metadata().is_err() || local_list(folder, name).is_some()
+    })
+}
+
+/// Where a list in `folder` is, if that is a local place and reading it can't wait forever.
+pub(crate) fn local_list(folder: &Path, name: &str) -> Option<PathBuf> {
+    let list = folder.join(name);
+    let place = if list.symlink_metadata().ok()?.is_symlink() {
+        local_place(Path::new(name), &real_place(folder))?
+    } else {
+        list
+    };
+    let kind = place.metadata().map(|metadata| metadata.file_type());
+    // Without a file, there is nothing to read.
+    kind.map_or(true, |kind| kind.is_file() || kind.is_dir())
+        .then_some(place)
 }
 
 /// Whether a walk finds the exclude list of a checkout in a local place.
 ///
 /// It takes a path in a `.git` file, and some in a `commondir`, as seen from the working
 /// directory. Git takes them as seen from the file, so the check for Git isn't enough.
-fn list_stays_local(checkout: &Path) -> bool {
+fn excludes_stay_local(checkout: &Path) -> bool {
+    // It also looks for this one.
+    if checkout
+        .join(".jj")
+        .symlink_metadata()
+        .is_ok_and(|it| it.is_symlink())
+        && local_place(Path::new(".jj"), &real_place(checkout)).is_none()
+    {
+        return false;
+    }
     let first_line = |file: PathBuf| {
         let file = std::fs::File::open(file).ok()?;
         BufReader::new(file).lines().next()?.ok()
@@ -106,7 +147,7 @@ fn list_stays_local(checkout: &Path) -> bool {
 /// The search for text in files.
 pub(crate) fn content_search() -> WorkspaceSearch {
     WorkspaceSearch::new(Checkouts {
-        around: lists_around_stay_local,
+        around: lists_around,
         enters: enters_folder,
     })
 }
@@ -146,6 +187,23 @@ mod tests {
         builder.hidden(false).git_global(false);
         let not_git = |entry: &DirEntry| entry.file_name() != ".git";
         names(root, walk(builder, root, true, not_git))
+    }
+
+    /// The files with `text` in them.
+    fn searched(root: &Path) -> Vec<String> {
+        let query = Query {
+            pattern: "text".into(),
+            regex: false,
+            visibility: Visibility::default(),
+        };
+        let found = content_search().search(root, &query, &AtomicBool::new(false));
+        let found = found.unwrap().matches.into_iter();
+        let mut found: Vec<_> = found
+            .map(|it| it.path.strip_prefix(root).unwrap_or(&it.path).to_owned())
+            .map(|path| path.to_str().unwrap().to_string())
+            .collect();
+        found.sort_unstable();
+        found
     }
 
     /// A project with an ordinary checkout, a worktree and a submodule in it. Each has a
@@ -305,6 +363,96 @@ mod tests {
             assert_eq!(walked(&link), inside);
             fs::remove_file(checkout.join(".git")).unwrap();
         }
+    }
+
+    /// `//tmp/x` is the same place as `/tmp/x` here, written like a share.
+    #[test]
+    fn a_list_behind_a_link_counts_only_in_a_local_place() {
+        let place = tempfile::tempdir().unwrap();
+        let place = place.path().canonicalize().unwrap();
+        let lists = place.join("lists");
+        write(lists.join("list"), "listed\n");
+        // In the folder of the walk, around it, and below it.
+        for (at, name) in [
+            ("around/project", ".gitignore"),
+            ("around/project", ".ignore"),
+            ("around/project", ".rgignore"),
+            ("around", ".ignore"),
+            ("around/project/inner", ".gitignore"),
+            ("around/project/inner", ".ignore"),
+            ("around/project/inner", ".rgignore"),
+        ] {
+            let project = place.join("around/project");
+            fs::create_dir_all(project.join(".git")).unwrap();
+            for file in ["listed", "kept", "inner/listed", "inner/kept"] {
+                write(project.join(file), "text\n");
+            }
+            let list_file = place.join(at).join(name);
+            for slash in ["", "/"] {
+                let target = format!("{slash}{}/list", lists.display());
+                std::os::unix::fs::symlink(target, &list_file).unwrap();
+                let is_inner = at.ends_with("inner");
+                let expected: &[&str] = match (slash, is_inner) {
+                    ("", false) => &["inner", "inner/kept", "kept"],
+                    ("", true) => &["inner", "inner/kept", "kept", "listed"],
+                    (_, false) => &["inner", "inner/kept", "inner/listed", "kept", "listed"],
+                    // The folder without its files.
+                    (_, true) => &["inner", "kept", "listed"],
+                };
+                // Only the search for text knows this one.
+                if name != ".rgignore" {
+                    let mut walked = walked(&project);
+                    walked.retain(|it| !it.starts_with('.') && !it.contains("/."));
+                    assert_eq!(walked, expected, "{at}/{name} {slash:?}");
+                }
+                let mut files = expected.to_vec();
+                files.retain(|it| *it != "inner");
+                assert_eq!(searched(&project), files, "{at}/{name} {slash:?}");
+                if at == "around/project" && name != ".rgignore" {
+                    let listed = list(WalkBuilder::new(&project), &project, true, |_| true);
+                    let is_shown = names(&project, listed).contains(&"listed".to_string());
+                    assert_eq!(is_shown, slash == "/", "{name} {slash:?}");
+                }
+                fs::remove_file(&list_file).unwrap();
+            }
+        }
+    }
+
+    /// The walk also reads a list that doesn't count, above a repository. The pipe shows that
+    /// it reads none that could wait forever, and none that isn't local.
+    #[test]
+    fn a_walk_does_not_wait_for_a_list() {
+        let place = tempfile::tempdir().unwrap();
+        let place = place.path().canonicalize().unwrap();
+        let project = place.join("around/project");
+        fs::create_dir_all(project.join(".git")).unwrap();
+        write(project.join("kept"), "text\n");
+        write(project.join("inner/listed"), "text\n");
+        let pipe = place.join("pipe");
+        nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        let (sender, done) = mpsc::channel();
+        thread::spawn(move || {
+            for at in ["around", "around/project", "around/project/inner"] {
+                for name in LISTS {
+                    let list_file = place.join(at).join(name);
+                    for slash in ["", "/"] {
+                        let target = format!("{slash}{}", pipe.display());
+                        std::os::unix::fs::symlink(target, &list_file).unwrap();
+                        let found = searched(&project);
+                        let is_shown = found.contains(&"inner/listed".to_string());
+                        assert_eq!(is_shown, !at.ends_with("inner"), "{at}/{name}");
+                        assert!(found.contains(&"kept".to_string()));
+                        if name != ".rgignore" {
+                            assert!(walked(&project).contains(&"kept".to_string()));
+                        }
+                        fs::remove_file(&list_file).unwrap();
+                    }
+                }
+            }
+            sender.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(60))
+            .expect("nothing waits for the pipe");
     }
 
     /// A pipe without a writer holds up everyone who reads it.
