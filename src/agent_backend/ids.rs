@@ -121,6 +121,17 @@ impl BackendKind {
         }
     }
 
+    /// Start of the keys under which Red saves this agent's transcript and prompt
+    /// history. It has to differ from that of every other agent, or they share them.
+    /// Codex's keys are older than the choice of an agent and stay as they were.
+    pub(crate) fn storage_prefix(self) -> &'static str {
+        match self {
+            Self::Codex => "",
+            Self::Claude => "claude.",
+            Self::Omp => "omp.",
+        }
+    }
+
     /// The lists of saved conversations that this agent can tell apart, in the order
     /// of their tabs. The first one is shown at first.
     pub fn session_scopes(self) -> &'static [SessionScope] {
