@@ -19,7 +19,8 @@ fn text(lines: &[String], ending: &str) -> String {
 /// Whether `:'<,'>` counts the line of this mark as gone.
 fn is_gone(editor: &Editor, mark: char) -> bool {
     let anchor = editor.named_mark(mark).unwrap();
-    matches!(mark, '<' | '>') && anchor.fallback.line > editor.last_navigable_line()
+    let position = editor.marked_position(anchor.char_index);
+    matches!(mark, '<' | '>') && anchor.fallback.line > position.line
 }
 
 struct Random(u64);
@@ -413,6 +414,13 @@ async fn a_range_covers_a_selected_line_that_only_lost_its_end() {
         ("a\nb\nc", "jjVd", "a|b"),
         ("a\nb\nc", "jjVdggAx<Esc>", "ax|b"),
         ("a\nb\nc", "jjVdAx<Esc>", "a|bx"),
+        // The selected lines are one line now.
+        ("a\nb\nc\nd\ne", "jVjgJ", "a|>bc|d|e"),
+        ("a\nb\nc\nd\ne", "jvjgJ", "a|>bc|d|e"),
+        ("a\nb\nc\nd\ne", "j<C-v>jgJ", "a|>bc|d|e"),
+        ("a\nb\nc\nd\ne", "jVjJ", "a|>b c|d|e"),
+        ("a\n\nc\nd", "jV<Esc>kJ", ">a|c|d"),
+        ("a\n\nc\nd", "jVj<Esc>ggJ", ">a|>c|d"),
     ];
     let mut wrong = Vec::new();
     for (text, keys, expected) in typed {
@@ -443,6 +451,90 @@ async fn a_range_covers_a_selected_line_that_only_lost_its_end() {
             let (left, _) = outcome(&editor);
             if left != expected {
                 wrong.push(format!("{by:?} {keys} {after:?}: {left}, not {expected}"));
+            }
+        }
+    }
+
+    // Each line goes together with the line break before it.
+    for (keys, removed, expected) in [
+        ("jV", 1..2, "a|c|d|e"),
+        ("jVj", 1..2, "a|>c|d|e"),
+        ("jVj", 2..3, "a|>b|d|e"),
+        ("jVj", 1..3, "a|d|e"),
+        ("jVjj", 2..3, "a|>b|>d|e"),
+        ("jjjVj", 4..5, "a|b|c|>d"),
+        ("jjjVj", 3..5, "a|b|c"),
+    ] {
+        let mut editor = editor("a\nb\nc\nd\ne", (0, 0));
+        type_keys(&mut editor, &format!("{keys}<Esc>")).await;
+        editor.begin_transaction("remove");
+        editor.replace_scalars(removed.start * 2 - 1, removed.end * 2 - 1, "");
+        editor.commit_transaction(editor.cursor_snapshot());
+        type_keys(&mut editor, ":'<lt>,'>s/^/>/<CR>").await;
+        let (left, _) = outcome(&editor);
+        if left != expected {
+            wrong.push(format!("{keys} {removed:?}: {left}, not {expected}"));
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn places_stay_at_their_letters_when_lines_are_wrapped_or_joined() {
+    let wrapped = "foo(\n    alpha,\n    beta,\n)\n";
+    let chain = "let x = items\n    .iter()\n    .map(first)\n    .collect();\n";
+    let nth_letter = |text: &str, nth: usize| {
+        let letters = text.char_indices().filter(|(_, c)| c.is_alphanumeric());
+        letters.map(|(at, _)| at).nth(nth)
+    };
+    let letters = |text: &str| -> String {
+        let chars = text.chars();
+        chars.filter(|c| c.is_alphanumeric() || *c == '~').collect()
+    };
+    let mut wrong = Vec::new();
+    for (before, after) in [
+        ("foo(alpha, beta)\n", wrapped),
+        (wrapped, "foo(alpha, beta)\n"),
+        ("let x = items.iter().map(first).collect();\n", chain),
+        (
+            "if ready { return value; }\n",
+            "if ready {\n    return value;\n}\n",
+        ),
+        ("one two three\nfour five\n", "one two\nthree four\nfive\n"),
+        ("abcd\n", "ab\ncd\n"),
+    ] {
+        let (before, after) = (
+            format!("head\n{before}tail\n"),
+            format!("head\n{after}tail\n"),
+        );
+        for by in [By::Lines, By::ServerText, By::Inline] {
+            for nth in 0.. {
+                let Some(at) = nth_letter(&before, nth) else {
+                    break;
+                };
+                let mut editor = editor(&before, (0, 0));
+                let place = editor.current_buffer().char_idx_to_position(at);
+                editor.move_to_text_position(place);
+                type_keys(&mut editor, "mav<Esc>i").await;
+                let resume = editor.pause_edit_transaction();
+                apply(&mut editor, by, &after);
+                editor.resume_insert_transaction(resume);
+                for mark in ['a', '<', '>'] {
+                    let found = editor.named_mark(mark).unwrap().char_index;
+                    if Some(found) != nth_letter(&after, nth) {
+                        wrong.push(format!("{by:?} {mark} {after:?}: {:?}", &after[found..]));
+                    }
+                }
+                if matches!(by, By::Inline) {
+                    continue;
+                }
+                type_keys(&mut editor, "~").await;
+                let mut expected = letters(&after);
+                expected.insert(nth, '~');
+                let typed = editor.current_buffer().contents();
+                if letters(&typed) != expected {
+                    wrong.push(format!("{by:?} typing: {typed:?}"));
+                }
             }
         }
     }

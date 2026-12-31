@@ -1083,9 +1083,14 @@ impl EditAnchor {
         let Some(line_break) = start.checked_sub(1) else {
             return false;
         };
-        let mut end = start + text.line(line).len_chars();
+        let next = start + text.line(line).len_chars();
+        let mut end = next;
         while end > start && matches!(text.char(end - 1), '\n' | '\r') {
             end -= 1;
+        }
+        if end == start && next < text.len_chars() {
+            // An empty line without the line break before it was joined with the line above.
+            return false;
         }
         let moved = |char_index, affinity| {
             let mut place = Self {
@@ -16068,12 +16073,12 @@ impl Editor {
                 .special_marks
                 .get(&(buffer_id, '>'))
                 .ok_or_else(|| anyhow::anyhow!("last visual range is not set"))?;
-            let first = start.fallback.line.min(end.fallback.line);
+            let (first, last) = (start.fallback.line, end.fallback.line);
             anyhow::ensure!(
-                first <= self.last_navigable_line(),
+                first <= last.min(self.last_navigable_line()),
                 "the lines of the last visual range are gone"
             );
-            (first, start.fallback.line.max(end.fallback.line))
+            (first, last)
         } else {
             let lines = range
                 .split(',')
@@ -26823,13 +26828,18 @@ impl Editor {
         }
     }
 
-    /// The position of a mark of the last selection. If its line is gone, that is after the text.
-    fn selected_position(&self, char_index: usize, loses_line: bool) -> TextPosition {
+    /// The position of a mark of the last selection. If its line is gone, the selection starts
+    /// with the line below and ends with the one above. It is empty if it starts after its end or
+    /// after the text.
+    fn selected_position(&self, mark: char, char_index: usize, loses_line: bool) -> TextPosition {
         let position = self.current_buffer().char_idx_to_position(char_index);
         let last = self.last_navigable_line();
-        // At the start of a line, it is the line below that took the place.
-        if position.line > last || loses_line && position.character > 0 {
+        if position.line > last {
             return TextPosition::new(last + 1, 0);
+        }
+        // At the start of a line, it is the line below that took the place.
+        if mark == '<' && loses_line && position.character > 0 {
+            return TextPosition::new(position.line + 1, 0);
         }
         position
     }
@@ -27116,7 +27126,7 @@ impl Editor {
             .filter(|anchor| anchor.buffer_id == buffer_id)
             .for_each(update_fallback);
         for (key, char_index, loses_line) in selected {
-            let position = self.selected_position(char_index, loses_line);
+            let position = self.selected_position(key.1, char_index, loses_line);
             if let Some(anchor) = self.special_marks.get_mut(&key) {
                 anchor.fallback = position;
             }

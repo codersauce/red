@@ -156,7 +156,8 @@ pub(crate) fn anchor_edits(
 }
 
 /// Like [`anchor_edits`]. A rewritten line is only compared with the line that replaces it, so
-/// a place in it stays on that line.
+/// a place in it stays on that line. In lines that were only wrapped or joined, it stays at its
+/// letter.
 pub(crate) fn line_anchor_edits(start: usize, before: &str, after: &str) -> Vec<AnchorEdit> {
     let edit = |start_char, len, new_char_len| crate::undo::AppliedTextEdit {
         start_char,
@@ -186,9 +187,24 @@ pub(crate) fn line_anchor_edits(start: usize, before: &str, after: &str) -> Vec<
         let mut at = start + hunk.old_chars.start;
         let mut side = AnchorAffinity::Right;
 
+        let (mut old_text, mut new_text) = (old, hunk.new_text.as_str());
         let old: Vec<&str> = old.split_inclusive('\n').collect();
         let new: Vec<&str> = hunk.new_text.split_inclusive('\n').collect();
-        for (old, new) in paired_lines(&old, &new, deadline) {
+        let (mut old_lines, mut new_lines) = (&old[..], &new[..]);
+        for (pair_old, pair_new) in paired_lines(&old, &new, deadline) {
+            // Wrapped lines can already include some of the pairs after them.
+            let is_next = |line: Option<&str>, lines: &[&str]| {
+                line.zip(lines.first())
+                    .is_some_and(|(line, next)| std::ptr::eq(line, *next))
+            };
+            let pair = (is_next(pair_old, old_lines), is_next(pair_new, new_lines));
+            if pair == (false, false) {
+                continue;
+            }
+            let (old_count, new_count) = rewrapped(old_lines, new_lines, deadline)
+                .unwrap_or((usize::from(pair.0), usize::from(pair.1)));
+            let old = take_lines(&mut old_text, &mut old_lines, old_count);
+            let new = take_lines(&mut new_text, &mut new_lines, new_count);
             let (Some(old), Some(new)) = (old, new) else {
                 let count = |line: Option<&str>| line.map_or(0, |line| line.chars().count());
                 changes.push((edit(at, count(old), count(new)), new.map(|_| side)));
@@ -197,8 +213,21 @@ pub(crate) fn line_anchor_edits(start: usize, before: &str, after: &str) -> Vec<
             };
             let (old, old_ending) = split_line_ending(old);
             let (new, new_ending) = split_line_ending(new);
+            if (old_count, new_count) != (1, 1) {
+                // The letters are the same, so only the text between them can change. Text that
+                // moved to a line of its own takes the places at its start along.
+                let mut at = at;
+                let between = |text| str::split(text, char::is_alphanumeric);
+                for (old, new) in between(old).zip(between(new)) {
+                    if let Some(mut span) = changed_span(old, new) {
+                        span.start_char += at;
+                        span.end_char += at;
+                        changes.push((span, Some(AnchorAffinity::Right)));
+                    }
+                    at += old.chars().count() + 1;
+                }
             // Bound character-level diff storage on large replacements.
-            if old.len().max(new.len()) > 64 * 1024 {
+            } else if old.len().max(new.len()) > 64 * 1024 {
                 if let Some(mut span) = changed_span(old, new) {
                     span.start_char += at;
                     span.end_char += at;
@@ -226,6 +255,85 @@ pub(crate) fn line_anchor_edits(start: usize, before: &str, after: &str) -> Vec<
     }
     changes.reverse();
     changes
+}
+
+/// Takes the first `count` of `lines` and their text from the start of `text`.
+fn take_lines<'a>(text: &mut &'a str, lines: &mut &[&str], count: usize) -> Option<&'a str> {
+    let (taken, left) = lines.split_at(count);
+    *lines = left;
+    let (taken, left) = text.split_at(taken.iter().map(|line| line.len()).sum());
+    *text = left;
+    (count > 0).then_some(taken)
+}
+
+/// How many of the first lines have the same letters in the same order, so that they were only
+/// wrapped or joined.
+fn rewrapped(old: &[&str], new: &[&str], deadline: Instant) -> Option<(usize, usize)> {
+    fn letters(line: &str) -> impl Iterator<Item = char> + '_ {
+        line.chars().filter(|c| c.is_alphanumeric())
+    }
+    let (first_old, first_new) = (*old.first()?, *new.first()?);
+    if old.len().max(new.len()) == 1 || first_old == first_new {
+        return None;
+    }
+    if letters(first_old).next().is_none() || letters(first_new).next().is_none() {
+        // A line with only signs, such as an opening bracket, may also be a new one.
+        let sign = |line: &str| line.trim_start().chars().next();
+        if sign(first_old)? != sign(first_new)? {
+            return None;
+        }
+    }
+    let (mut old_letters, mut new_letters) = (Vec::new(), Vec::new());
+    let (mut old_count, mut new_count, mut same) = (0, 0, 0);
+    while same == 0 || old_letters.len() != new_letters.len() {
+        if old_letters.len() <= new_letters.len() {
+            old_letters.extend(letters(old.get(old_count)?));
+            old_count += 1;
+        } else {
+            new_letters.extend(letters(new.get(new_count)?));
+            new_count += 1;
+        }
+        let both = old_letters.len().min(new_letters.len());
+        if old_letters[same..both] != new_letters[same..both] || Instant::now() > deadline {
+            return None;
+        }
+        same = both;
+    }
+    Some(with_signs(old, new, (old_count, new_count)))
+}
+
+/// Adds the next lines to the first ones while they have only signs, such as a closing bracket,
+/// and one of the signs is missing on their side.
+fn with_signs(old: &[&str], new: &[&str], mut count: (usize, usize)) -> (usize, usize) {
+    let text = |lines: &[&str]| {
+        let chars = lines.iter().flat_map(|line| line.chars());
+        chars.filter(|c| !c.is_whitespace()).collect::<Vec<_>>()
+    };
+    let has_all = |all: &[char], some: &[char]| {
+        let mut all = all.iter();
+        some.iter().all(|c| all.any(|other| other == c))
+    };
+    let next_signs = |lines: &[&str], count: usize| {
+        let signs = text(lines.get(count..=count)?);
+        let only_signs = !signs.is_empty() && !signs.iter().any(|c| c.is_alphanumeric());
+        only_signs.then_some(signs)
+    };
+    let (mut old_text, mut new_text) = (text(&old[..count.0]), text(&new[..count.1]));
+    while !has_all(&new_text, &old_text) {
+        let Some(signs) = next_signs(new, count.1) else {
+            break;
+        };
+        new_text.extend(signs);
+        count.1 += 1;
+    }
+    while !has_all(&old_text, &new_text) {
+        let Some(signs) = next_signs(old, count.0) else {
+            break;
+        };
+        old_text.extend(signs);
+        count.0 += 1;
+    }
+    count
 }
 
 fn split_line_ending(line: &str) -> (&str, &str) {
@@ -298,7 +406,19 @@ fn similar_lines(old: &[&str], new: &[&str], deadline: Instant) -> Vec<(usize, u
         rows.partition_point(|other| *other < row)..rows.partition_point(|other| *other <= row)
     };
     let mut pairs: Vec<((usize, usize), usize)> = Vec::new();
+    let mut wrapped_end = (0, 0);
     for (pair, mut shared) in candidates {
+        if pair.0 < wrapped_end.0 || pair.1 < wrapped_end.1 {
+            continue;
+        }
+        let wrapped = rewrapped(&old[pair.0..], &new[pair.1..], deadline);
+        if let Some(count) = wrapped.filter(|count| *count != (1, 1)) {
+            // Its first line can have less in common with the right line than with another one.
+            pairs.pop_if(|(last, _)| last.0 == pair.0 || last.1 == pair.1);
+            pairs.push((pair, usize::MAX));
+            wrapped_end = (pair.0 + count.0, pair.1 + count.1);
+            continue;
+        }
         let (old, new) = (row(&old_rows, pair.0), row(&new_rows, pair.1));
         if old.len().max(new.len()) <= MAX_LINE_WORDS {
             shared = shared_bytes(&old_words[old], &new_words[new]);
@@ -787,6 +907,59 @@ mod tests {
             assert!(pairs.contains(&(None, Some(0))), "{count}");
             for (old, new) in pairs {
                 assert_eq!(new, Some(old.map_or(0, |old| old + 1)), "{count}");
+            }
+        }
+    }
+
+    /// Lines are wrapped and joined at random, while others come, go and change.
+    #[test]
+    fn places_follow_their_words_when_lines_are_wrapped() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 11) as usize % limit
+        };
+        for _ in 0..4_000 {
+            let mut next = 0;
+            let (mut before, mut after) = (String::new(), String::new());
+            let mut kept = Vec::new();
+            for _ in 0..1 + below(4) {
+                let mut words = |count: usize| -> Vec<String> {
+                    let words = (next..next + count).map(|word| format!("w{word}x"));
+                    next += count;
+                    words.collect()
+                };
+                match below(6) {
+                    0 => before += &(words(2).join(" ") + "\n"),
+                    1 => after += &(words(2).join(" ") + "\n"),
+                    2 => after += "\n",
+                    _ => {
+                        let words = words(2 + below(5));
+                        for (index, word) in words.iter().enumerate() {
+                            let last = index + 1 == words.len();
+                            let mut end = || match below(3) {
+                                _ if last => "\n",
+                                0 => ",\n    ",
+                                _ => ", ",
+                            };
+                            before += &(word.clone() + end());
+                            after += &(word.clone() + end());
+                        }
+                        kept.extend(words);
+                    }
+                }
+            }
+            let edits = line_anchor_edits(0, &before, &after);
+            for word in &kept {
+                let (old, new) = (before.find(word).unwrap(), after.find(word).unwrap());
+                for affinity in [AnchorAffinity::Left, AnchorAffinity::Right] {
+                    let place = edits.iter().fold(old, |place, (edit, side)| {
+                        edit.transform(place, side.unwrap_or(affinity))
+                    });
+                    assert_eq!(place, new, "{word} {affinity:?}\n{before}->\n{after}");
+                }
             }
         }
     }
