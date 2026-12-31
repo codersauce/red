@@ -45,6 +45,8 @@ pub(super) struct Share {
 /// The latest command an agent ran in a terminal of the user's.
 pub(super) struct Job {
     line: String,
+    /// The shell that the line was checked for.
+    read_for: Option<String>,
     /// What the prompt said before the line.
     prompt: Option<String>,
     /// Row and text of the prompt when Ctrl-C cleared it.
@@ -280,6 +282,12 @@ impl TerminalPane {
                 let shown = self.session.text_since(from)?;
                 let is_there = shown == job.line;
                 if is_there && (still || since(at) >= TYPING) {
+                    let is_changed =
+                        job.read_for.is_some() && job.read_for != self.session.shell_name();
+                    if is_changed {
+                        self.session.interrupt();
+                        anyhow::bail!("another shell runs there now, so nothing ran; try again");
+                    }
                     let (done, _) = self.session.commands_done();
                     self.session.submit_command()?;
                     self.agent_ran = true;
@@ -354,11 +362,12 @@ impl Editor {
                 terminal,
                 directory,
                 wait_seconds,
+                read_for,
             } => (
                 self.run_in_own_terminal(
                     session,
                     &terminal.unwrap_or_default(),
-                    command,
+                    (command, read_for),
                     directory.as_deref(),
                     now,
                 ),
@@ -440,7 +449,7 @@ impl Editor {
         &mut self,
         session: &str,
         name: &str,
-        command: String,
+        (command, read_for): (String, Option<String>),
         directory: Option<&str>,
         now: Instant,
     ) -> anyhow::Result<BufferId> {
@@ -470,6 +479,7 @@ impl Editor {
         }
         pane.job = Some(Job {
             line: command,
+            read_for,
             prompt: None,
             cleared,
             step: Step::Clearing(ready),
@@ -509,6 +519,7 @@ impl Editor {
                 json!({
                     "terminal": pane.name(),
                     "folder": pane.folder().map(|path| folder(&path)),
+                    "shell": pane.session.shell_name(),
                     "status": if pane.is_idle() { "idle" } else { "busy" },
                     "access": access,
                 })

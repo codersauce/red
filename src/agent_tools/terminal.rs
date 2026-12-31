@@ -9,6 +9,8 @@ use std::{ffi::OsStr, path::Path, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::shell_line;
+
 /// What the user lets an agent do with a terminal of their own.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -137,6 +139,12 @@ pub(crate) fn fold_case(name: &str) -> String {
 /// Whether to ask before a command that can delete files or run as another user. This
 /// errs on the side of asking.
 pub(crate) fn looks_destructive(script: &str) -> bool {
+    // Quotes and escapes can be inside a word.
+    let read = shell_line::read(Some("bash"), script).line;
+    names_destructive(&read) || names_destructive(&read.replace(['"', '\'', '\\'], ""))
+}
+
+fn names_destructive(script: &str) -> bool {
     let words: Vec<_> = script
         .split(|c: char| c.is_whitespace() || ";&|(){}<>$`\"'\\".contains(c))
         .filter(|word| !word.is_empty())
@@ -152,6 +160,12 @@ pub(crate) fn looks_destructive(script: &str) -> bool {
             }),
             _ => false,
         })
+}
+
+/// One of the user's terminals, from the list of all terminals.
+pub(crate) fn own_terminal<'a>(list: &'a Value, name: &str) -> Option<&'a Value> {
+    let own = list["the_users"].as_array()?;
+    own.iter().find(|own| own["terminal"] == name)
 }
 
 /// Where a command runs, for the user. The directory comes from the agent, so it is quoted.
@@ -220,7 +234,7 @@ pub(crate) fn definitions() -> Vec<Value> {
         ),
         (
             "list_terminals",
-            "List your terminals and the ones the user has open. The user's own have names that start with @, such as @shell. You see their folder and whether they are busy, but not what is in them. Use this only when the user refers to a terminal of theirs.",
+            "List your terminals and the ones the user has open. The user's own have names that start with @, such as @shell. You see their folder, their shell and whether they are busy, but not what is in them. Use this only when the user refers to a terminal of theirs.",
             json!({}),
             vec![],
         ),

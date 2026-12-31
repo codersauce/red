@@ -282,7 +282,6 @@ fn a_line_that_red_cannot_compare_is_a_doubt() {
         "fc -s no1",
         "=no1 a",
         "n?1 a",
-        "time { no1 a; }",
         "echo $HOME",
         "for f in a b; do ok $f; done",
         "sudo apt install no1",
@@ -827,4 +826,173 @@ async fn a_check_with_a_time_limit_says_the_same() {
     assert!(matches!(rules.check("no x", None), Verdict::Deny(_)));
     assert!(matches!(rules.check("ask x", None), Verdict::Ask(_)));
     assert_eq!(rules.check("ls", None), Verdict::Unknown);
+}
+
+/// The words behind the file belong to the command in front of the redirect.
+#[test]
+fn a_denied_command_is_found_around_a_redirect() {
+    let git = rules(&["Bash(git push *)"], &[]);
+    let mut lines = Vec::new();
+    for command in [
+        "git >f push x",
+        "git > f push x",
+        "git 2>&1 push x",
+        "git >f push 2>g x",
+        "git >f 2>g push x",
+        "git >&- push x",
+        "git 2>&- push x",
+        "git <&- push x",
+        "git &>f push x",
+        "git <f push x",
+        "git <<<a push x",
+        "nice git >f push x",
+        "X=1 git >f push x",
+        ">f git push x",
+        ">f git >g push x",
+        "X=1 >f git push x",
+        "X=1 Y=2 >f git push x",
+        "git {fd}>f push x",
+        "{fd}>f git push x",
+        "git 12>f push x",
+        "git \"push\" >f x",
+        "git >f 'push' x",
+    ] {
+        lines.push(command.to_string());
+        for around in [
+            "ls && _",
+            "ls || _",
+            "ls | _",
+            "! _",
+            "ls && ls | _",
+            "ls && ! _",
+            "ls; _",
+            "_ && ls",
+            "_ | ls",
+            "_ &",
+            "echo $(ls && _)",
+            "echo \"$(_)\"",
+            "(ls && _)",
+            "{ ls && _; }",
+            "if true; then ls && _; fi",
+            "if ls && _; then ls; fi",
+            "while ls | _; do ls; done",
+            "for a in b; do ls && _; done",
+            "case a in a) ls && _;; esac",
+            "f() { ls && _; }",
+        ] {
+            lines.push(around.replace('_', command));
+        }
+    }
+    for heredoc in [
+        "git <<E push x\na\nE",
+        "ls && git <<E push x\na\nE",
+        "git <<E >f push x\na\nE",
+        "git <<E push >f x\na\nE",
+        "ls | git >f <<E push x\na\nE",
+        "ls <<E | git >f push x\na\nE",
+        "ls <<E && git >f push x\na\nE",
+    ] {
+        lines.push(heredoc.to_string());
+    }
+    let lines: Vec<_> = lines.iter().map(String::as_str).collect();
+    verdicts(&git, &lines, |it| matches!(it, Verdict::Deny(_)));
+
+    let others = [
+        "git && ls >f push x",
+        "git | ls >f push x",
+        "git; ls >f push x",
+        "ls >f push x | git",
+        "ls >f push x && git",
+        "git >push x",
+        "git > push x",
+        "! git >push x",
+        "ls && git >push x",
+        "git >f",
+        "git log >f push x",
+    ];
+    verdicts(&git, &others, |it| !matches!(it, Verdict::Deny(_)));
+
+    let declared = rules(&["Bash(export A=1)"], &[]);
+    let lines = ["export >f A=1", "ls && export >f A=1"];
+    verdicts(&declared, &lines, |it| matches!(it, Verdict::Deny(_)));
+}
+
+/// `-9` is no file number, and zsh reads only one digit as one. Older versions of Bash and
+/// fish don't know `{fd}`.
+#[test]
+fn a_word_before_a_redirect_is_read_as_every_shell_does() {
+    let kill = rules(
+        &["Bash(kill -9 *)", "Bash(kill 12 *)", "Bash(kill {fd} *)"],
+        &[],
+    );
+    let lines = [
+        "kill -9>f 1",
+        "ls && kill -9>f 1",
+        "kill -9>f",
+        "kill -9<f 1",
+        "kill 12>f 1",
+        "ls | kill 12>f 1",
+        "kill {fd}>f 1",
+    ];
+    verdicts(&kill, &lines, |it| matches!(it, Verdict::Deny(_)));
+    let others = ["kill 9>f 1", "kill 2>&1 1", "kill 1 12>f", "kill 1 -9>f"];
+    verdicts(&kill, &others, |it| !matches!(it, Verdict::Deny(_)));
+    let kill = rules(&["Bash(kill 1 *)", "Bash(kill 1)"], &[]);
+    let lines = ["kill 9>f 1", "kill 12>f 1", "kill {fd}>f 1", "kill 2>&1 1"];
+    verdicts(&kill, &lines, |it| matches!(it, Verdict::Deny(_)));
+}
+
+/// After an escaped space, `#` stands inside a word.
+#[test]
+fn an_escaped_space_does_not_start_a_comment() {
+    let git = rules(&["Bash(git push *)"], &[]);
+    let lines = [
+        "ls \\ # ; git push x",
+        "ls \\\t# ; git push x",
+        "ls \\\u{b}# ; git push x",
+        "ls \\\u{c}# ; git push x",
+        "ls a \\ #b && git push x",
+        "ls \\ #b && git >f push x",
+        "\\ # ; git push x",
+        "ls \\ ## ; git push x",
+        "ls \\\\\\ # ; git push x",
+        "ls \\ \\ # ; git push x",
+        "ls \\ # ; ls \\ # ; git push x",
+        "ls \\ # ; ls # git\nls \\ # ; git push x",
+        "echo $(ls \\ # ; git push x)",
+        "echo $(ls \\ # ; git push x\n)",
+        "if true; then ls \\ # ; git push x\nfi",
+        "ls a\\ # ; git push x",
+        "ls \"a\"\\ # ; git push x",
+        "ls $x\\ # ; git push x",
+    ];
+    verdicts(&git, &lines, |it| matches!(it, Verdict::Deny(_)));
+    let doubt = ["ls \\ # a", "ls \\ # # ; git push x"];
+    verdicts(&git, &doubt, |it| *it == Verdict::Unknown);
+    let comments = [
+        "ls # ; git push x",
+        "ls \\\\ # ; git push x",
+        "ls '\\ ' # ; git push x",
+        "ls \"\\ \" # ; git push x",
+    ];
+    verdicts(&git, &comments, |it| *it == Verdict::Clear);
+}
+
+#[test]
+fn a_keyword_behind_a_redirect_does_not_hide_a_command() {
+    let git = rules(&["Bash(git push *)"], &[]);
+    let lines = [
+        "<f if true; then git push x; fi",
+        "<f if git push x; then ls; fi",
+        "<f if ls; then ls; else git push x; fi",
+        "<f while git push x; do ls; done",
+        "<f until ls; do git push x; done",
+        "<f for a in b; do git push x; done",
+        "<f { git push x; }",
+        "time { git push x; }",
+        "<f (git push x)",
+        "<f ! git push x",
+        "<f case a in a) git push x;; esac",
+    ];
+    verdicts(&git, &lines, |it| matches!(it, Verdict::Deny(_)));
 }

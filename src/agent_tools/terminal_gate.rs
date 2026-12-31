@@ -7,7 +7,11 @@
 use super::{
     command_rules::{Rules, Verdict},
     dispatch::{dispatch_turn_tool, tool_definitions, ToolContext},
-    terminal::{check_command, declined, definitions, looks_destructive, place, OWN},
+    shell_line,
+    terminal::{
+        check_command, check_typed_command, declined, definitions, looks_destructive, own_terminal,
+        place, OWN,
+    },
     EditorToolCall, EditorToolHost,
 };
 use anyhow::Result;
@@ -66,10 +70,8 @@ impl Approved {
     }
 }
 
-/// The folder of one of the user's terminals, from the list of all terminals.
-fn folder_of(list: &Value, name: &str) -> Option<PathBuf> {
-    let own = list["the_users"].as_array()?;
-    let own = own.iter().find(|own| own["terminal"] == name)?;
+/// The folder of one of the user's terminals.
+fn folder_of(own: &Value) -> Option<PathBuf> {
     let folder = own["folder"].as_str()?;
     match folder.strip_prefix('~') {
         Some(rest) => Some(crate::utils::home_dir()?.join(rest.trim_start_matches('/'))),
@@ -86,7 +88,7 @@ pub(crate) async fn call(
     tool: &str,
     arguments: Value,
 ) -> Result<Value> {
-    let call = EditorToolCall::parse(tool, arguments)?;
+    let mut call = EditorToolCall::parse(tool, arguments)?;
     let dispatch = |call| {
         dispatch_turn_tool(
             host,
@@ -100,23 +102,30 @@ pub(crate) async fn call(
         command,
         directory,
         terminal,
+        read_for,
         ..
-    } = &call
+    } = &mut call
     else {
         return dispatch(call).await;
     };
     check_command(command)?;
     let CommandPolicy { agent, rules, asks } = policy.await;
     let own = terminal.as_deref().filter(|name| name.starts_with(OWN));
-    let folder = match own {
-        None => Some(context.cwd.join(directory.as_deref().unwrap_or("."))),
-        Some(name) if rules.protects_files() => {
-            let list = dispatch(EditorToolCall::ListTerminals {}).await?;
-            folder_of(&list, name)
-        }
-        Some(_) => None,
-    };
-    let verdict = rules.check_in_time(command, folder).await;
+    let mut folder = Some(context.cwd.join(directory.as_deref().unwrap_or(".")));
+    let mut reading = None;
+    if let Some(name) = own {
+        // Before the user is asked about a line that then can't run.
+        check_typed_command(command.trim())?;
+        let list = dispatch(EditorToolCall::ListTerminals {}).await?;
+        let own = own_terminal(&list, name).unwrap_or(&Value::Null);
+        folder = folder_of(own);
+        *read_for = own["shell"].as_str().map(str::to_string);
+        reading = Some(shell_line::read(read_for.as_deref(), command));
+    }
+    let mut verdict = rules.check_in_time(command, folder.clone()).await;
+    if let Some(reading) = reading.as_ref().filter(|it| it.line != *command) {
+        verdict = verdict.max(rules.check_in_time(&reading.line, folder).await);
+    }
     let mut reason = match &verdict {
         Verdict::Clear => String::new(),
         Verdict::Unknown => format!("Red could not check this against your {agent} rules. "),
@@ -135,7 +144,11 @@ pub(crate) async fn call(
     if let Some(name) = own {
         // The user handed this shell over, which covers all but what can do harm and what
         // their rules are about.
-        if looks_destructive(command) {
+        let is_sure = reading.as_ref().is_some_and(|it| it.is_sure);
+        if !is_sure {
+            reason.push_str("Red could not tell how your shell reads this line. ");
+        }
+        if looks_destructive(command) || reading.is_some_and(|it| looks_destructive(&it.line)) {
             reason.push_str("It can delete files or run as another user. ");
         }
         if !reason.is_empty() {

@@ -710,6 +710,11 @@ impl TerminalSession {
         }
     }
 
+    /// Name of the shell, where the system tells.
+    pub fn shell_name(&self) -> Option<String> {
+        self.program()?.into_string().ok()
+    }
+
     /// Whether the shell marks its prompts and commands.
     pub fn has_marks(&self) -> bool {
         self.marks.trusted

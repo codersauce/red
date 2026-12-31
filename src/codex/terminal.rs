@@ -8,7 +8,10 @@
 use super::*;
 use crate::{
     agent_backend::types::TerminalCommand,
-    agent_tools::terminal as tools,
+    agent_tools::{
+        shell_line::{self, Reading},
+        terminal as tools,
+    },
     embedded_terminal::{ExitStatus, ProcessControl, ProcessOutput},
 };
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -104,15 +107,7 @@ impl RuleChecker {
         }
         let mut verdict = Verdict::Clear;
         let commands = plain_commands(script).unwrap_or_else(|| {
-            // Rules match the words of a command, which a real shell script can hide.
-            let blocks = |path: &PathBuf| {
-                std::fs::read_to_string(path).map_or(true, |text| {
-                    text.contains("prompt") || text.contains("forbid")
-                })
-            };
-            if files.iter().any(blocks) {
-                verdict = Verdict::Unknown;
-            }
+            verdict = hidden(&files);
             vec![shell_command(script)]
         });
         let end = Instant::now() + self.line_timeout;
@@ -131,6 +126,21 @@ impl RuleChecker {
             if verdict == Verdict::Forbidden {
                 break;
             }
+        }
+        verdict
+    }
+
+    /// Checks a line for a terminal of the user's, too, whose shell can read it differently.
+    async fn check_reading(&self, script: &str, reading: &Reading) -> Verdict {
+        let mut verdict = self.check(script).await;
+        if reading.line != script && verdict != Verdict::Forbidden {
+            verdict = verdict.max(self.check(&reading.line).await);
+        }
+        if !reading.is_sure {
+            let hidden = self
+                .files()
+                .map_or(Verdict::Unknown, |files| hidden(&files));
+            verdict = verdict.max(hidden);
         }
         verdict
     }
@@ -158,6 +168,20 @@ impl RuleChecker {
             Some(Some("forbidden")) => Verdict::Forbidden,
             Some(_) => Verdict::Unknown,
         })
+    }
+}
+
+/// Rules match the words of a command, which a real shell script can hide.
+fn hidden(files: &[PathBuf]) -> Verdict {
+    let blocks = |path: &PathBuf| {
+        std::fs::read_to_string(path).map_or(true, |text| {
+            text.contains("prompt") || text.contains("forbid")
+        })
+    };
+    if files.iter().any(blocks) {
+        Verdict::Unknown
+    } else {
+        Verdict::Clear
     }
 }
 
@@ -194,7 +218,8 @@ impl Settings {
         self.sandbox["type"] == "dangerFullAccess"
     }
 
-    fn decide(&self, script: &str, verdict: Verdict) -> Decision {
+    /// `reading` is there for a terminal of the user's.
+    fn decide(&self, script: &str, reading: Option<&Reading>, verdict: Verdict) -> Decision {
         let refuse = |reason: &str| Decision::Refuse(format!("{reason} {OWN_SHELL}"));
         if verdict == Verdict::Forbidden {
             return Decision::Refuse(
@@ -206,14 +231,18 @@ impl Settings {
             return refuse("Red cannot apply this conversation's permission profile.");
         }
         let approval = self.approval.as_str();
+        let may_ask = !(approval == Some("never") && self.is_unconfined());
         let reason = if verdict == Verdict::Prompt {
             "One of your Codex rules asks before this command."
         } else if verdict == Verdict::Unknown {
             "Red could not check it against your Codex rules."
         } else if approval == Some("untrusted") {
             "Codex is set to ask before commands."
-        } else if tools::looks_destructive(script)
-            && !(approval == Some("never") && self.is_unconfined())
+        } else if may_ask && reading.is_some_and(|it| !it.is_sure) {
+            "Red could not tell how your shell reads this line."
+        } else if may_ask
+            && (tools::looks_destructive(script)
+                || reading.is_some_and(|it| tools::looks_destructive(&it.line)))
         {
             "It can delete files or run as another user."
         } else {
@@ -382,7 +411,7 @@ impl Gate {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
-        let call = EditorToolCall::parse(tool, arguments)?;
+        let mut call = EditorToolCall::parse(tool, arguments)?;
         let dispatch = |call| {
             dispatch_turn_tool(
                 host,
@@ -396,22 +425,35 @@ impl Gate {
             command,
             terminal,
             directory,
+            read_for,
             ..
-        } = &call
+        } = &mut call
         {
             tools::check_command(command)?;
             anyhow::ensure!(
                 context.cwd == self.rules.root,
                 "This conversation has another workspace root. {OWN_SHELL}"
             );
-            let verdict = self.rules.check(command).await;
-            match self.settings.decide(command, verdict) {
+            let own = terminal
+                .as_deref()
+                .filter(|name| name.starts_with(tools::OWN));
+            let mut reading = None;
+            if let Some(name) = own {
+                // Before the user is asked about a line that then can't run.
+                tools::check_typed_command(command.trim())?;
+                let list = dispatch(EditorToolCall::ListTerminals {}).await?;
+                let own = tools::own_terminal(&list, name).unwrap_or(&Value::Null);
+                *read_for = own["shell"].as_str().map(str::to_string);
+                reading = Some(shell_line::read(read_for.as_deref(), command));
+            }
+            let verdict = match &reading {
+                Some(reading) => self.rules.check_reading(command, reading).await,
+                None => self.rules.check(command).await,
+            };
+            match self.settings.decide(command, reading.as_ref(), verdict) {
                 Decision::Run => {}
                 Decision::Refuse(reason) => anyhow::bail!(reason),
                 Decision::Ask(reason) => {
-                    let own = terminal
-                        .as_deref()
-                        .filter(|name| name.starts_with(tools::OWN));
                     let sandbox = if own.is_some() || self.settings.is_unconfined() {
                         "without a sandbox"
                     } else {
