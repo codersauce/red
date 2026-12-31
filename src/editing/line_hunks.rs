@@ -175,6 +175,14 @@ pub(crate) fn map_line(line: usize, hunks: &[LineHunk]) -> usize {
     line.saturating_add_signed(shift)
 }
 
+/// Like [`map_line`], or `None` if the line was removed.
+pub(crate) fn line_after(line: usize, hunks: &[LineHunk]) -> Option<usize> {
+    let changed = hunks.iter().find(|hunk| hunk.old_lines.contains(&line));
+    changed
+        .is_none_or(|hunk| line - hunk.old_lines.start < hunk.new_lines.len())
+        .then(|| map_line(line, hunks))
+}
+
 /// The role of one line in a unified diff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

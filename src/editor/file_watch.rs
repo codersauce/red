@@ -538,7 +538,9 @@ impl Editor {
         self.current_buffer_mut().mark_saved();
         self.resume_insert_transaction(resume_insert_transaction);
 
-        self.restore_active_view(original_view);
+        if index != original {
+            self.restore_active_view(original_view);
+        }
         self.notify_buffer_change(index, runtime).await?;
         self.plugin_registry
             .notify(

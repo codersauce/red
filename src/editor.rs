@@ -1681,14 +1681,21 @@ impl From<Rect> for (usize, usize, usize, usize) {
 pub struct ActionOnSelection {
     action: Action,
     selection: Rect,
+    /// The lines that get the same text as the first one.
+    rows: Vec<usize>,
     action_index: usize,
 }
 
 impl ActionOnSelection {
     fn new(action: Action, selection: Rect, action_index: usize) -> Self {
+        let (first, last) = (
+            selection.y0.min(selection.y1),
+            selection.y0.max(selection.y1),
+        );
         Self {
             action,
             selection,
+            rows: (first + 1..=last).collect(),
             action_index,
         }
     }
@@ -1997,6 +2004,10 @@ pub struct Editor {
 
     /// Ctrl-N selections scoped to one stable buffer/window/revision owner.
     multi_cursor: Option<multi_cursor::MultiCursorSession>,
+
+    /// The document a window showed before a background edit temporarily
+    /// selected another buffer. Cleared when the original view is restored.
+    edit_home: Option<BufferId>,
 
     /// Captured dividers moved by directional keys while pane resize mode is active.
     pane_resize_mode: Option<PaneResizeMode>,
@@ -4035,6 +4046,7 @@ impl Editor {
             prev_highlight_y: None,
             mode: Mode::Normal,
             multi_cursor: None,
+            edit_home: None,
             pane_resize_mode: None,
             zoomed_pane: None,
             compact_hidden_panes: Default::default(),
@@ -4502,10 +4514,7 @@ impl Editor {
         }
         saved.view.restore(self.window_mut());
         self.check_bounds();
-        #[cfg(feature = "helix")]
-        {
-            self.felix.edit_home = None;
-        }
+        self.edit_home = None;
     }
 
     fn rendered_viewport(&self) -> Option<RenderedViewport> {
@@ -9017,24 +9026,37 @@ impl Editor {
         }
     }
 
+    /// Replaces the text with a version from outside, such as the one on disk.
     fn replace_reloaded_contents(&mut self, contents: &str) {
-        #[cfg(feature = "helix")]
-        if self.config.editing_model == crate::config::EditingModel::Helix {
-            let before = self.current_buffer().contents();
-            self.replace_with_line_hunks(&crate::editing::line_hunks(&before, contents));
-            return;
-        }
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
-        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), contents);
+        let before = self.current_buffer().contents();
+        self.replace_with_line_hunks(&crate::editing::line_hunks(&before, contents));
     }
 
     /// Apply only the changed lines in the caller's transaction. The cursor and viewport stay
     /// on the text they showed: lines inserted or removed above them shift them, and a
-    /// cursor on a rewritten line keeps its column.
+    /// cursor on a rewritten line keeps its column. So does a running insertion.
     fn replace_with_line_hunks(&mut self, hunks: &[crate::editing::LineHunk]) {
         if hunks.is_empty() {
             return;
         }
+        let insertion = self.insertion_places();
+        self.replace_line_hunks(hunks);
+        self.move_insertion(insertion, hunks);
+        let id = self.current_buffer().id();
+        if self.edit_home.is_some_and(|home| home != id) {
+            // The selection belongs to the file in front.
+            return;
+        }
+        let after = |line| crate::editing::map_line(line, hunks);
+        if let Some(start) = &mut self.selection_start {
+            start.y = after(start.y);
+        }
+        if let Some(selection) = &mut self.selection {
+            (selection.y0, selection.y1) = (after(selection.y0), after(selection.y1));
+        }
+    }
+
+    fn replace_line_hunks(&mut self, hunks: &[crate::editing::LineHunk]) {
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
             self.replace_felix_hunks(hunks);
@@ -23893,12 +23915,6 @@ impl Editor {
         }
         let batched_action = Self::batched_block_replay_text(&actions).map(Action::InsertString);
 
-        let (y0, y1) = if selection.y0 < selection.y1 {
-            (selection.y0, selection.y1)
-        } else {
-            (selection.y1, selection.y0)
-        };
-
         let primary_cursor = self.cursor_snapshot();
         let committed_deferred_render = self.deferred_motion_render;
         let committed_terminal_frame = self.previous_render_buffer.clone();
@@ -23914,7 +23930,7 @@ impl Editor {
         self.block_replay_depth += 1;
 
         let mut replay_result = Ok(());
-        for y in y0 + 1..=y1 {
+        for y in pending_action.rows.iter().copied() {
             if !self.is_within_viewport(y) {
                 self.window_mut().vtop = y;
             }
@@ -30268,6 +30284,7 @@ impl Editor {
         } else {
             FollowEdits::Siblings
         };
+        let insertion = focused.then(|| self.insertion_places()).flatten();
         let resume = self.pause_edit_transaction();
         let mut views = self.track_views(scope);
         self.begin_transaction_with_origin(label, origin);
@@ -30286,6 +30303,10 @@ impl Editor {
             // Redo and the final focus restore must use the same mapped position.
             self.check_bounds();
             original_view.view = self.window().view();
+            if insertion.is_some() {
+                let (before, after) = (&document.original_contents, &document.contents);
+                self.move_insertion(insertion, &crate::editing::line_hunks(before, after));
+            }
         }
         let id = self.commit_transaction_id();
         self.resume_insert_transaction(resume);
@@ -30323,9 +30344,8 @@ impl Editor {
     }
 
     fn select_buffer_for_edit(&mut self, index: usize) {
-        #[cfg(feature = "helix")]
-        if self.felix.edit_home.is_none() {
-            self.felix.edit_home = Some(self.current_buffer().id());
+        if self.edit_home.is_none() {
+            self.edit_home = Some(self.current_buffer().id());
         }
         self.remember_window_positions();
         self.buffer_manager.set_active_index_without_history(index);

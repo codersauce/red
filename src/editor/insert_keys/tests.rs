@@ -6,6 +6,8 @@ use crate::{
     theme::Theme,
 };
 
+mod outside;
+
 /// The text that most cases start from.
 const TEXT: &str = "above word\nfoo bar baz\nbelow text qq\n";
 
@@ -52,6 +54,7 @@ async fn type_keys(editor: &mut Editor, keys: &str) {
                     }
                 }
                 let code = match name {
+                    "lt" => KeyCode::Char('<'),
                     "Esc" => KeyCode::Esc,
                     "CR" => KeyCode::Enter,
                     "BS" => KeyCode::Backspace,

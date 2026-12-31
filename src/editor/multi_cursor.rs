@@ -46,6 +46,28 @@ impl<'a> Piece<'a> {
     }
 }
 
+/// Cursors that meet go on as one, which has typed what the last one did.
+fn join_cursors(
+    ranges: Vec<CharRange>,
+    typed: Vec<usize>,
+    active: usize,
+) -> (Vec<CharRange>, Vec<usize>, usize) {
+    let active = ranges[..=active]
+        .windows(2)
+        .filter(|pair| pair[0] != pair[1])
+        .count();
+    let mut cursors: Vec<_> = ranges.into_iter().zip(typed).collect();
+    cursors.dedup_by(|next, kept| {
+        let meet = next.0 == kept.0;
+        if meet {
+            kept.1 = next.1;
+        }
+        meet
+    });
+    let (ranges, typed) = cursors.into_iter().unzip();
+    (ranges, typed, active)
+}
+
 #[derive(Clone, Copy)]
 enum Placement {
     Insert,
@@ -311,6 +333,49 @@ impl Editor {
     pub(super) fn multi_cursor_is_inserting(&self) -> bool {
         self.current_multi_cursor()
             .is_some_and(|session| session.phase == MultiCursorPhase::Inserting)
+    }
+
+    /// The places where several cursors are inserting.
+    pub(super) fn inserting_cursors(&self) -> Option<Vec<TextPosition>> {
+        let buffer = self.current_buffer();
+        self.multi_cursor_is_inserting().then(|| {
+            let ranges = self.cursor_selections().ranges();
+            ranges
+                .map(|range| buffer.char_idx_to_position(range.start))
+                .collect()
+        })
+    }
+
+    /// Goes on at `cursors` after something else than the user has edited the file.
+    pub(super) fn move_inserting_cursors(&mut self, cursors: &[TextPosition]) {
+        let buffer = self.current_buffer();
+        let revision = buffer.revision();
+        // A line can be shorter now, such as without the spaces just typed at its end.
+        let (ranges, lost): (Vec<_>, Vec<_>) = cursors
+            .iter()
+            .map(|cursor| {
+                let start = buffer.position_to_char_idx(*cursor);
+                let character = buffer.char_idx_to_position(start).character;
+                (
+                    CharRange::new(start, start),
+                    cursor.character.saturating_sub(character),
+                )
+            })
+            .unzip();
+        let Some(session) = &mut self.multi_cursor else {
+            return;
+        };
+        let mut typed = std::mem::take(&mut session.typed);
+        typed.resize(ranges.len(), 0);
+        for (typed, lost) in typed.iter_mut().zip(lost) {
+            *typed = typed.saturating_sub(lost);
+        }
+        let (ranges, typed, active) =
+            join_cursors(ranges, typed, session.selections.active_index());
+        session.revision = revision;
+        session.typed = typed;
+        session.selections.replace_ranges(ranges, active);
+        self.move_to_active_multi_cursor(true);
     }
 
     pub(super) fn clear_multi_cursor(&mut self) {
@@ -1203,20 +1268,7 @@ impl Editor {
         }
         let mut active = selected;
         if matches!(placement, Placement::Insert) {
-            active = updated[..=selected]
-                .windows(2)
-                .filter(|p| p[0] != p[1])
-                .count();
-            let mut cursors: Vec<_> = updated.into_iter().zip(typed).collect();
-            // Cursors that meet go on as one, which has typed what the last one did.
-            cursors.dedup_by(|next, kept| {
-                let meet = next.0 == kept.0;
-                if meet {
-                    kept.1 = next.1;
-                }
-                meet
-            });
-            (updated, typed) = cursors.into_iter().unzip();
+            (updated, typed, active) = join_cursors(updated, typed, selected);
         }
         let revision = self.current_buffer().revision();
         let session = self

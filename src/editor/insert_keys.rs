@@ -12,8 +12,10 @@ use super::{
 use crate::{
     buffer::BufferId,
     config::EditingModel,
+    editing::{line_after, map_line, LineHunk},
     keyboard::{modal_key, types_character},
     tab_stops::TabStops,
+    undo::CursorSnapshot,
     unicode_utils::{display_width_with_tabs, trim_line_ending},
     window_types::WindowId,
 };
@@ -58,7 +60,85 @@ pub(super) struct InsertionStop {
     edited: bool,
 }
 
+/// What a running insertion remembers, before something else than the user edits its file.
+pub(super) struct InsertionPlaces {
+    cursor: TextPosition,
+    /// The line of the cursor.
+    line: String,
+    /// Where the typed text starts.
+    entry: Option<TextPosition>,
+    /// All cursors, if there are several.
+    cursors: Option<Vec<TextPosition>>,
+}
+
 impl Editor {
+    /// Call this before an edit that doesn't come from the insertion, such as one of an agent,
+    /// and [`Self::move_insertion`] after it.
+    pub(super) fn insertion_places(&self) -> Option<InsertionPlaces> {
+        let cursors = self.inserting_cursors();
+        let is_here = self
+            .insertion_stop
+            .is_some_and(|insertion| insertion.buffer == self.current_buffer().id());
+        (self.is_insert() && (is_here || cursors.is_some())).then(|| InsertionPlaces {
+            cursor: self.cursor_text_position(),
+            line: self.current_line_contents().unwrap_or_default(),
+            entry: self.typed_text_start(),
+            cursors,
+        })
+    }
+
+    /// Moves the insertion to where its lines are now. If text before its start changed on the
+    /// line of the cursor, the start moves like the cursor.
+    pub(super) fn move_insertion(&mut self, places: Option<InsertionPlaces>, hunks: &[LineHunk]) {
+        let Some(places) = places else {
+            return;
+        };
+        if let Some(cursors) = places.cursors {
+            let mut moved = cursors;
+            for cursor in &mut moved {
+                cursor.line = map_line(cursor.line, hunks);
+            }
+            self.move_inserting_cursors(&moved);
+            return;
+        }
+        let (before, now) = (places.cursor, self.cursor_text_position());
+        let line = self.current_line_contents().unwrap_or_default();
+        let unchanged = places
+            .line
+            .chars()
+            .zip(line.chars())
+            .take_while(|(old, new)| old == new)
+            .count();
+        let place = |place: TextPosition| {
+            if place.line != before.line {
+                return TextPosition::new(map_line(place.line, hunks), place.character);
+            }
+            let character = if place.character <= unchanged {
+                place.character
+            } else {
+                (place.character + now.character).saturating_sub(before.character)
+            };
+            TextPosition::new(now.line, character)
+        };
+        if let Some(insertion) = &mut self.insertion_stop {
+            insertion.start = place(insertion.start);
+            insertion.stop = place(insertion.stop);
+        }
+        self.insert_entry_cursor = places.entry.map(place).map(|entry| {
+            let x = self.char_to_grapheme_on_line(entry.character, entry.line);
+            CursorSnapshot::new(x, entry.line, self.window().vtop)
+        });
+        if let Some(block) = &mut self.pending_select_action {
+            block.rows.retain_mut(|row| match line_after(*row, hunks) {
+                Some(line) => {
+                    *row = line;
+                    true
+                }
+                None => false,
+            });
+        }
+    }
+
     /// Notes that an insertion starts at the cursor.
     pub(super) fn start_insertion(&mut self) {
         let start = self.cursor_text_position();

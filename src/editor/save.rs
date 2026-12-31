@@ -508,14 +508,13 @@ impl Editor {
         let Some(trimmed) = trim_trailing_horizontal_whitespace(&contents) else {
             return Ok(false);
         };
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
         self.begin_transaction_with_origin(
             "trim trailing whitespace",
             EditOrigin::Formatter {
                 name: "trailing whitespace".to_string(),
             },
         );
-        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), &trimmed);
+        self.replace_reloaded_contents(&trimmed);
         self.check_bounds();
         self.refresh_cursor_goal();
         self.commit_transaction(self.cursor_snapshot());
@@ -587,17 +586,13 @@ impl Editor {
             });
         }
 
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
         self.begin_transaction_with_origin(
             format!("format with {}", formatted.name),
             EditOrigin::Formatter {
                 name: formatted.name.clone(),
             },
         );
-        self.replace_range(
-            TextRange::new(TextPosition::new(0, 0), end),
-            &formatted.contents,
-        );
+        self.replace_reloaded_contents(&formatted.contents);
         self.check_bounds();
         self.refresh_cursor_goal();
         self.commit_transaction(self.cursor_snapshot());
