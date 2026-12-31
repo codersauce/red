@@ -30,27 +30,67 @@ pub struct Visibility {
     pub follow: bool,
 }
 
-/// The checkouts whose files a search shows, and whose exclude lists it uses.
+/// The lists of files to leave out that a walk uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lists {
+    /// Those in the folders, such as `.gitignore`.
+    pub files: bool,
+    /// Those in the repositories.
+    pub excludes: bool,
+}
+
+impl Lists {
+    pub const ALL: Self = Self {
+        files: true,
+        excludes: true,
+    };
+
+    /// Turns off the others. What `builder` doesn't use stays off.
+    pub fn apply(self, builder: &mut WalkBuilder) {
+        builder.git_exclude(self.excludes);
+        // Without the lists of the repositories, no `.git` is looked at either.
+        builder.require_git(self.excludes);
+        if !self.files {
+            // With any of these, the walk also reads the lists around its folder.
+            builder
+                .ignore(false)
+                .git_ignore(false)
+                .git_global(false)
+                .parents(false);
+        }
+    }
+}
+
+/// The checkouts whose files a search shows, and whose lists it uses.
 #[derive(Clone, Copy)]
 pub struct Checkouts {
-    /// Whether the lists of the folder to search, and of those around it, count.
-    pub around: fn(&Path) -> bool,
-    /// Whether a search with lists goes into a folder.
-    pub enters: fn(&Path) -> bool,
+    /// Which lists of the folder to search, and of those around it, count.
+    pub around: fn(&Path) -> Lists,
+    /// Whether a search with these lists goes into a folder.
+    pub enters: fn(&Path, Lists) -> bool,
 }
 
 impl Default for Checkouts {
     fn default() -> Self {
         Self {
-            around: |_| true,
-            enters: |_| true,
+            around: |_| Lists::ALL,
+            enters: |_, _| true,
         }
     }
 }
 
 impl Checkouts {
-    fn folders(self, excludes: bool) -> impl Fn(&DirEntry) -> bool + Send + Sync + 'static {
-        move |folder| !excludes || (self.enters)(folder.path())
+    /// The lists for a search in `root`.
+    fn lists(self, root: &Path, visibility: Visibility) -> Lists {
+        if visibility.ignored {
+            Lists::default()
+        } else {
+            (self.around)(root)
+        }
+    }
+
+    fn folders(self, lists: Lists) -> impl Fn(&DirEntry) -> bool + Send + Sync + 'static {
+        move |folder| (self.enters)(folder.path(), lists)
     }
 }
 
@@ -59,16 +99,14 @@ fn is_no_repository(entry: &DirEntry) -> bool {
 }
 
 impl Visibility {
-    fn walker(self, root: &Path, excludes: bool) -> WalkBuilder {
+    fn walker(self, root: &Path, lists: Lists) -> WalkBuilder {
         let mut builder = WalkBuilder::new(root);
         builder
             .standard_filters(!self.ignored)
-            .git_exclude(excludes)
-            // Without the lists, no `.git` is looked at either.
-            .require_git(excludes)
             .hidden(!self.hidden)
             .follow_links(self.follow);
-        if !self.ignored {
+        lists.apply(&mut builder);
+        if lists.files {
             builder.add_custom_ignore_filename(".rgignore");
         }
         builder
@@ -150,9 +188,9 @@ impl WorkspaceSearch {
                 ..Outcome::default()
             }),
         };
-        let excludes = !query.visibility.ignored && (self.checkouts.around)(root);
-        let enters = self.checkouts.folders(excludes);
-        let mut walker = query.visibility.walker(root, excludes);
+        let lists = self.checkouts.lists(root, query.visibility);
+        let enters = self.checkouts.folders(lists);
+        let mut walker = query.visibility.walker(root, lists);
         walker.filter_entry(move |entry| {
             is_no_repository(entry) && (!walk::is_folder(entry) || enters(entry))
         });

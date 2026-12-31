@@ -241,11 +241,9 @@ pub(crate) fn stream_workspace_files(
             max_entries: None,
         },
     );
-    let excludes = local_walk::use_excludes(&mut builder, root, !ignored);
+    let lists = local_walk::use_lists(&mut builder, root, !ignored);
     builder
-        .filter_entry(move |entry| {
-            not_vcs_metadata(entry) && (!excludes || local_walk::enters(entry))
-        })
+        .filter_entry(move |entry| not_vcs_metadata(entry) && local_walk::enters(entry, lists))
         .threads(
             std::thread::available_parallelism()
                 .map_or(2, usize::from)

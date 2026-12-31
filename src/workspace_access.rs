@@ -15,7 +15,10 @@ use std::{
 
 use anyhow::{Context as _, Result};
 
-use crate::utils::{git_marker, Marker};
+use crate::{
+    local_walk::local_list,
+    utils::{git_marker, Marker},
+};
 
 /// Version-control metadata directories that automated tools never read or write.
 const VCS_METADATA_DIRS: [&str; 4] = [".git", ".hg", ".jj", ".svn"];
@@ -82,7 +85,14 @@ pub(crate) fn agent_context_path_is_ignored(path: &Path, root: &Path, is_dir: bo
     directories.reverse();
     for directory in directories {
         for name in [".gitignore", ".ignore"] {
-            let (matcher, _) = ignore::gitignore::Gitignore::new(directory.join(name));
+            let Some(list) = local_list(directory, name) else {
+                continue;
+            };
+            let mut builder = ignore::gitignore::GitignoreBuilder::new(directory);
+            builder.add(list);
+            let Ok(matcher) = builder.build() else {
+                continue;
+            };
             match matcher.matched_path_or_any_parents(path, is_dir) {
                 ignore::Match::Ignore(_) => ignored = true,
                 ignore::Match::Whitelist(_) => ignored = false,
@@ -382,6 +392,15 @@ mod tests {
                 is_ignored
             );
             fs::remove_file(root.join(".git")).unwrap();
+            for name in [".gitignore", ".ignore"] {
+                let target = format!("{slash}{}/info/exclude", git.display());
+                std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+                assert_eq!(
+                    agent_context_path_is_ignored(&listed, &root, false),
+                    is_ignored
+                );
+                fs::remove_file(root.join(name)).unwrap();
+            }
         }
     }
 
