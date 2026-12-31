@@ -1,7 +1,7 @@
 //! What the terminal can draw, and how large its cells are.
 //!
 //! Everything Red knows about image support goes through [`TerminalGraphics`].
-//! `asked` finds it out with the detty library, which asks the terminal and tmux.
+//! `asked` finds it out with the deitty library, which asks the terminal and tmux.
 
 use super::{CellPixels, GraphicsProtocol, ImagePresentation};
 use crate::config::MarkdownImagesMode;

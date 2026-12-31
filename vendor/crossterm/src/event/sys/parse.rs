@@ -218,6 +218,12 @@ pub(crate) fn parse_csi(buffer: &[u8]) -> io::Result<Option<InternalEvent>> {
             }
             _ => None,
         },
+        // The model of the terminal, which it can tell long after it was asked. Drop all
+        // of it, because the rest would look like typed text.
+        b'>' => match buffer[buffer.len() - 1] {
+            0x40..=0x7e => return Err(could_not_parse_event_error()),
+            _ => None,
+        },
         b'0'..=b'9' => {
             // Numbered escape code.
             if buffer.len() == 3 {

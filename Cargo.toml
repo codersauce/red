@@ -90,7 +90,7 @@ felix-core = { path = "crates/felix-core", optional = true }
 anyhow = "1.0.79"
 arboard = "3.4.1"
 base64 = "0.22.1"
-detty = "0.2.0"
+deitty = "0.3.0"
 async-recursion = "1.0.5"
 async-trait = "0.1.77"
 bon = "3.3.2"
