@@ -1,11 +1,17 @@
 //! Walks through the files of a project, with the exclude lists of its local checkouts.
 
-use std::path::Path;
+use std::{
+    io::{BufRead as _, BufReader},
+    path::{Path, PathBuf},
+};
 
 use ignore::{DirEntry, Error, WalkBuilder};
 use red_workspace_search::{walk, Checkouts, WorkspaceSearch};
 
-use crate::utils::{git_stays_local, is_local_checkout};
+use crate::{
+    local_paths::{local_place, real_place},
+    utils::{git_marker, git_stays_local, is_local_checkout, Marker},
+};
 
 /// Everything below `root` that `keep` lets through. A checkout whose repository is not
 /// local is one entry, without its files.
@@ -15,9 +21,8 @@ pub(crate) fn walk(
     excludes: bool,
     keep: impl Fn(&DirEntry) -> bool + Send + Sync + 'static,
 ) -> impl Iterator<Item = Result<DirEntry, Error>> {
-    let excludes = excludes && git_stays_local(root);
-    builder.git_exclude(excludes);
-    let enters = move |folder: &DirEntry| !excludes || is_local_checkout(folder.path());
+    let excludes = use_excludes(&mut builder, root, excludes);
+    let enters = move |folder: &DirEntry| !excludes || enters_folder(folder.path());
     walk::walk(builder, enters, keep)
 }
 
@@ -28,20 +33,81 @@ pub(crate) fn list(
     excludes: bool,
     keep: impl Fn(&DirEntry) -> bool + Send + Sync + 'static,
 ) -> impl Iterator<Item = Result<DirEntry, Error>> {
-    builder.git_exclude(excludes && git_stays_local(folder));
+    use_excludes(&mut builder, folder, excludes);
     walk::walk(builder, |_| false, keep)
+}
+
+/// Lets a walk use the exclude lists for `folder` if that is `wanted` and they are local.
+/// Otherwise the walk doesn't look at any `.git`.
+pub(crate) fn use_excludes(builder: &mut WalkBuilder, folder: &Path, wanted: bool) -> bool {
+    let excludes = wanted && lists_around_stay_local(folder);
+    builder
+        .git_exclude(excludes)
+        .require_git(excludes || !wanted);
+    excludes
 }
 
 /// Whether a walk that uses exclude lists goes on with this entry.
 pub(crate) fn enters(entry: &DirEntry) -> bool {
-    !walk::is_folder(entry) || is_local_checkout(entry.path())
+    !walk::is_folder(entry) || enters_folder(entry.path())
+}
+
+fn enters_folder(folder: &Path) -> bool {
+    is_local_checkout(folder) && list_stays_local(folder)
+}
+
+/// Whether the lists of `folder` and of those around its real place are local.
+fn lists_around_stay_local(folder: &Path) -> bool {
+    git_stays_local(folder) && real_place(folder).ancestors().all(list_stays_local)
+}
+
+/// Whether a walk finds the exclude list of a checkout in a local place.
+///
+/// It takes a path in a `.git` file, and some in a `commondir`, as seen from the working
+/// directory. Git takes them as seen from the file, so the check for Git isn't enough.
+fn list_stays_local(checkout: &Path) -> bool {
+    let first_line = |file: PathBuf| {
+        let file = std::fs::File::open(file).ok()?;
+        BufReader::new(file).lines().next()?.ok()
+    };
+    let Marker::Local(marker) = git_marker(checkout) else {
+        return true;
+    };
+    if !marker.is_file() {
+        return true;
+    }
+    let Some(pointer) = first_line(marker) else {
+        return true;
+    };
+    let Some(target) = pointer.strip_prefix("gitdir: ") else {
+        return true;
+    };
+    let from = real_place(Path::new("."));
+    let Some(directory) = local_place(Path::new(target), &from) else {
+        return false;
+    };
+    let Some(common) = local_place(Path::new("commondir"), &directory) else {
+        return false;
+    };
+    let Some(target) = Some(common)
+        .filter(|file| file.is_file())
+        .and_then(first_line)
+    else {
+        return true;
+    };
+    let base = if target.starts_with('.') {
+        &directory
+    } else {
+        &from
+    };
+    local_place(Path::new(&target), base).is_some()
 }
 
 /// The search for text in files.
 pub(crate) fn content_search() -> WorkspaceSearch {
     WorkspaceSearch::new(Checkouts {
-        around: git_stays_local,
-        enters: is_local_checkout,
+        around: lists_around_stay_local,
+        enters: enters_folder,
     })
 }
 
@@ -172,6 +238,72 @@ mod tests {
                 inside.truncate(if entered { 1 } else { 2 });
                 assert_eq!(self::walked(&one), inside);
             }
+        }
+    }
+
+    /// The walk takes some paths as seen from the working directory, and Git doesn't.
+    #[test]
+    fn a_list_that_is_found_from_the_working_directory_is_local_too() {
+        let place = tempfile::tempdir().unwrap();
+        let place = place.path().canonicalize().unwrap();
+        // Deep enough that the way up from there doesn't end at the top.
+        let root = place.join("root");
+        let one = root.join("a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/one");
+        let git = place.join("git");
+        write(git.join("info/exclude"), "listed\n");
+        write(one.join("listed"), "");
+        write(one.join("kept"), "");
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let up = "../".repeat(here.components().count() - 1);
+        let from_here = |path: &Path| format!("{up}{}", path.strip_prefix("/").unwrap().display());
+
+        let absolute = git.display().to_string();
+        for (pointer, common, is_local) in [
+            (from_here(&git), absolute.clone(), true),
+            (from_here(&git), format!("/{absolute}"), false),
+        ] {
+            write(git.join("commondir"), &format!("{common}\n"));
+            write(one.join(".git"), &format!("gitdir: {pointer}\n"));
+            assert!(git_stays_local(&one));
+            let name = one.strip_prefix(&root).unwrap().join("kept");
+            let walked = walked(&root);
+            let entered = walked.iter().any(|path| Path::new(path) == name);
+            assert_eq!(entered, is_local, "{common}: {walked:?}");
+            // As the project itself, it shows its files.
+            let inside: &[_] = if is_local {
+                &["kept"]
+            } else {
+                &["kept", "listed"]
+            };
+            assert_eq!(self::walked(&one), inside, "{common}");
+            let listed = list(WalkBuilder::new(&one), &one, true, |_| true);
+            assert_eq!(names(&one, listed), inside, "{common}");
+        }
+    }
+
+    #[test]
+    fn a_folder_behind_a_link_has_the_lists_of_its_own_checkout() {
+        let place = tempfile::tempdir().unwrap();
+        let place = place.path().canonicalize().unwrap();
+        let (checkout, git) = (place.join("checkout"), place.join("git"));
+        write(git.join("info/exclude"), "listed\n");
+        write(checkout.join("src/listed"), "");
+        write(checkout.join("src/kept"), "");
+        let link = place.join("link");
+        std::os::unix::fs::symlink(checkout.join("src"), &link).unwrap();
+        write(git.join("commondir"), &format!("{}\n", git.display()));
+        for (slash, inside) in [("", &["kept"][..]), ("/", &["kept", "listed"])] {
+            let pointer = format!("gitdir: {slash}{}\n", git.display());
+            write(checkout.join(".git"), &pointer);
+            assert_eq!(walked(&link), inside);
+        }
+        // Also if the `.git` itself is a link.
+        fs::remove_file(checkout.join(".git")).unwrap();
+        for (slash, inside) in [("", &["kept"][..]), ("/", &["kept", "listed"])] {
+            let target = format!("{slash}{}", git.display());
+            std::os::unix::fs::symlink(target, checkout.join(".git")).unwrap();
+            assert_eq!(walked(&link), inside);
+            fs::remove_file(checkout.join(".git")).unwrap();
         }
     }
 

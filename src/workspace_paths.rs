@@ -22,7 +22,7 @@ use ignore::{DirEntry, WalkBuilder, WalkState};
 use once_cell::sync::OnceCell;
 use serde::Serialize;
 
-use crate::{local_walk, utils::git_stays_local};
+use crate::local_walk;
 
 const MAX_INDEXED_PATHS: usize = 100_000;
 const MAX_TREE_SEARCH_MATCHES: usize = 48;
@@ -241,9 +241,8 @@ pub(crate) fn stream_workspace_files(
             max_entries: None,
         },
     );
-    let excludes = !ignored && git_stays_local(root);
+    let excludes = local_walk::use_excludes(&mut builder, root, !ignored);
     builder
-        .git_exclude(excludes)
         .filter_entry(move |entry| {
             not_vcs_metadata(entry) && (!excludes || local_walk::enters(entry))
         })
