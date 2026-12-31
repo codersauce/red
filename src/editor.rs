@@ -1777,7 +1777,7 @@ pub struct Editor {
     agent_watch: agent_watch::Watch,
     agent_terminals: agent_terminals::AgentTerminals,
     shared_terminals: shared_terminals::SharedTerminals,
-    pending_native_start: Option<agent_trust::PendingStart>,
+    pending_agent_start: Option<agent_trust::PendingStart>,
     /// Last key or paste, so unprompted questions wait for a pause in typing.
     last_user_input_at: Option<Instant>,
     /// Readable diffs of recent agent transactions for `:AgentHistory`.
@@ -3935,7 +3935,7 @@ impl Editor {
             agent_watch: Default::default(),
             agent_terminals: Default::default(),
             shared_terminals: Default::default(),
-            pending_native_start: None,
+            pending_agent_start: None,
             last_user_input_at: None,
             edit_previews: Default::default(),
             inline_assist: None,
@@ -19961,13 +19961,9 @@ impl Editor {
                 self.set_legacy_message(message);
                 self.draw_commandline(buffer);
             }
-            Action::ConfirmCodexWorkspace { id, allow } => {
+            Action::ConfirmAgentWorkspace { id, allow } => {
                 *add_to_history = false;
-                Box::pin(self.confirm_codex_workspace(runtime, *id, *allow)).await?;
-            }
-            Action::ConfirmOmpWorkspace { id, allow } => {
-                *add_to_history = false;
-                Box::pin(self.confirm_omp_workspace(runtime, *id, *allow)).await?;
+                Box::pin(self.confirm_agent_workspace(runtime, *id, *allow)).await?;
             }
             Action::AgentNativeApproval { id, accept } => {
                 *add_to_history = false;

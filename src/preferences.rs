@@ -110,6 +110,14 @@ fn write_picker_filter_slot(path: &Path, value: &Value) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The folders that the user trusts for one agent. Trust in one says nothing about
+/// the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrustedFolders {
+    NativeCodex,
+    Omp,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 /// Serialized convenience state owned by [`PreferencesStore`].
 pub struct Preferences {
@@ -319,29 +327,22 @@ impl PreferencesStore {
     }
 
     /// Exact physical paths only. Trust never flows from a parent to its children.
-    pub(crate) fn trusts_native_codex(&self, root: &Path) -> bool {
-        self.preferences
-            .native_codex_workspaces
-            .iter()
-            .any(|p| p == root)
-    }
-
-    pub(crate) fn trust_native_codex(&mut self, root: PathBuf) -> anyhow::Result<()> {
-        if !self.trusts_native_codex(&root) {
-            self.preferences.native_codex_workspaces.push(root);
-            self.save()?;
+    pub(crate) fn trusts(&self, folders: TrustedFolders, root: &Path) -> bool {
+        match folders {
+            TrustedFolders::NativeCodex => &self.preferences.native_codex_workspaces,
+            TrustedFolders::Omp => &self.preferences.omp_workspaces,
         }
-        Ok(())
+        .iter()
+        .any(|p| p == root)
     }
 
-    /// Exact physical paths only. oh-my-pi trust stays separate from Codex.
-    pub(crate) fn trusts_omp(&self, root: &Path) -> bool {
-        self.preferences.omp_workspaces.iter().any(|p| p == root)
-    }
-
-    pub(crate) fn trust_omp(&mut self, root: PathBuf) -> anyhow::Result<()> {
-        if !self.trusts_omp(&root) {
-            self.preferences.omp_workspaces.push(root);
+    pub(crate) fn trust(&mut self, folders: TrustedFolders, root: PathBuf) -> anyhow::Result<()> {
+        if !self.trusts(folders, &root) {
+            match folders {
+                TrustedFolders::NativeCodex => &mut self.preferences.native_codex_workspaces,
+                TrustedFolders::Omp => &mut self.preferences.omp_workspaces,
+            }
+            .push(root);
             self.save()?;
         }
         Ok(())
@@ -1831,7 +1832,9 @@ mod tests {
             .unwrap();
         second.remove_plugin_storage("notes", "removed").unwrap();
         second.set_panel_layout(workspace, "tree", layout).unwrap();
-        second.trust_native_codex("/workspace".into()).unwrap();
+        second
+            .trust(TrustedFolders::NativeCodex, "/workspace".into())
+            .unwrap();
         second.set_last_seen_version("9.9.9").unwrap();
         second.record_picker_query("files", "src").unwrap();
         first
@@ -1855,7 +1858,7 @@ mod tests {
         assert_eq!(saved.plugin_storage("notes", "removed"), None);
         assert_eq!(saved.panel_layout(workspace, "tree"), Some(&layout));
         assert_eq!(saved.panel_layout(workspace, "git"), None);
-        assert!(saved.trusts_native_codex(workspace));
+        assert!(saved.trusts(TrustedFolders::NativeCodex, workspace));
         assert_eq!(saved.last_seen_version(), Some("9.9.9"));
         // A window keeps showing its own history.
         assert_eq!(first.search_history(), ["zero", "one", "three"]);
