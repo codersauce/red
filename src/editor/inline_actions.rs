@@ -475,8 +475,7 @@ impl Editor {
                 let is_latest = transaction_id.as_deref().is_some_and(|transaction_id| {
                     self.current_buffer()
                         .undo_history
-                        .latest_transaction()
-                        .is_some_and(|latest| latest.id == transaction_id)
+                        .is_newest_change(transaction_id)
                 });
                 if let Some(request) = self
                     .inline_assist
