@@ -255,7 +255,8 @@ impl CompanionManager {
             .await
             .with_context(|| format!("failed to create {}", data_dir.display()))?;
 
-        let child = Command::new(&command)
+        let mut program = Command::new(&command);
+        program
             .current_dir(&installed.package_root)
             .env("RED_PLUGIN_ID", owner.as_str())
             .env("RED_PLUGIN_PROTOCOL", "1")
@@ -263,8 +264,10 @@ impl CompanionManager {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
+            .kill_on_drop(true);
+        // The plugin may just have been installed.
+        let child = crate::utils::spawn_written_program(&mut program)
+            .await
             .with_context(|| {
                 format!(
                     "failed to start companion for `{owner}` from {}",
