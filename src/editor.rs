@@ -1071,6 +1071,33 @@ impl EditAnchor {
             self.char_index = edit.transform(self.char_index, side.unwrap_or(self.affinity));
         }
     }
+
+    /// Whether `edits` of `text` remove the line of this place and the line break before it.
+    /// A line that was gone already stays so.
+    fn loses_line(&self, edits: &[crate::editing::AnchorEdit], text: &ropey::Rope) -> bool {
+        let line = text.char_to_line(self.char_index.min(text.len_chars()));
+        if self.fallback.line > line {
+            return true;
+        }
+        let start = text.line_to_char(line);
+        let Some(line_break) = start.checked_sub(1) else {
+            return false;
+        };
+        let mut end = start + text.line(line).len_chars();
+        while end > start && matches!(text.char(end - 1), '\n' | '\r') {
+            end -= 1;
+        }
+        let moved = |char_index, affinity| {
+            let mut place = Self {
+                char_index,
+                affinity,
+                ..self.clone()
+            };
+            place.follow(edits);
+            place.char_index
+        };
+        moved(end, AnchorAffinity::Left) <= moved(line_break, AnchorAffinity::Right)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16041,14 +16068,12 @@ impl Editor {
                 .special_marks
                 .get(&(buffer_id, '>'))
                 .ok_or_else(|| anyhow::anyhow!("last visual range is not set"))?;
+            let first = start.fallback.line.min(end.fallback.line);
             anyhow::ensure!(
-                !self.is_past_text(start.char_index.min(end.char_index)),
+                first <= self.last_navigable_line(),
                 "the lines of the last visual range are gone"
             );
-            (
-                start.fallback.line.min(end.fallback.line),
-                start.fallback.line.max(end.fallback.line),
-            )
+            (first, start.fallback.line.max(end.fallback.line))
         } else {
             let lines = range
                 .split(',')
@@ -26798,12 +26823,15 @@ impl Editor {
         }
     }
 
-    /// Whether a mark was in lines at the end of the file that are gone.
-    fn is_past_text(&self, char_index: usize) -> bool {
-        let text = self.current_buffer().contents_snapshot();
+    /// The position of a mark of the last selection. If its line is gone, that is after the text.
+    fn selected_position(&self, char_index: usize, loses_line: bool) -> TextPosition {
         let position = self.current_buffer().char_idx_to_position(char_index);
-        position.line > self.last_navigable_line()
-            || position.character > 0 && char_index >= text.len_chars()
+        let last = self.last_navigable_line();
+        // At the start of a line, it is the line below that took the place.
+        if position.line > last || loses_line && position.character > 0 {
+            return TextPosition::new(last + 1, 0);
+        }
+        position
     }
 
     /// The position of a mark. If the lines at the end of the file are gone, that is the last line.
@@ -27008,13 +27036,13 @@ impl Editor {
             })
     }
 
-    /// Moves marks and jumps along with `edits`.
-    fn move_marks(&mut self, edits: &[crate::editing::AnchorEdit]) {
+    /// Moves marks and jumps along with `edits` of `text`.
+    fn move_marks(&mut self, edits: &[crate::editing::AnchorEdit], text: Option<ropey::Rope>) {
         // Every caller replaces the last-change mark immediately after this
         // method, so its old anchor never needs an intermediate transformation.
-        if edits.is_empty() {
+        let Some(text) = text.filter(|_| !edits.is_empty()) else {
             return;
-        }
+        };
         let buffer_id = self.current_buffer().id();
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
             for anchor in marks.values_mut() {
@@ -27026,9 +27054,12 @@ impl Editor {
                 anchor.follow(edits);
             }
         }
-        for ((anchor_buffer_id, mark), anchor) in &mut self.special_marks {
-            if *anchor_buffer_id == buffer_id && *mark != '.' {
+        let mut selected = Vec::new();
+        for (key, anchor) in &mut self.special_marks {
+            if key.0 == buffer_id && key.1 != '.' {
+                let loses_line = anchor.loses_line(edits, &text);
                 anchor.follow(edits);
+                selected.push((*key, anchor.char_index, loses_line));
             }
         }
         for window in self.window_manager.windows_mut() {
@@ -27057,14 +27088,6 @@ impl Editor {
                     .values()
                     .filter(|anchor| anchor.buffer_id == buffer_id),
             )
-            .chain(
-                self.special_marks
-                    .iter()
-                    .filter(|((anchor_buffer_id, mark), _)| {
-                        *anchor_buffer_id == buffer_id && *mark != '.'
-                    })
-                    .map(|(_, anchor)| anchor),
-            )
             .map(|anchor| anchor.char_index)
             .chain(
                 self.window_manager
@@ -27092,15 +27115,12 @@ impl Editor {
             .values_mut()
             .filter(|anchor| anchor.buffer_id == buffer_id)
             .for_each(update_fallback);
-        self.special_marks
-            .iter_mut()
-            .filter(|((anchor_buffer_id, mark), _)| *anchor_buffer_id == buffer_id && *mark != '.')
-            .for_each(|(_, anchor)| {
-                // It keeps its place past the end, which tells that the selected lines are gone.
-                if let Some((_, position)) = fallback_positions.get(&anchor.char_index) {
-                    anchor.fallback = *position;
-                }
-            });
+        for (key, char_index, loses_line) in selected {
+            let position = self.selected_position(char_index, loses_line);
+            if let Some(anchor) = self.special_marks.get_mut(&key) {
+                anchor.fallback = position;
+            }
+        }
         for window in self.window_manager.windows_mut() {
             window
                 .jump_list_mut()
@@ -27229,7 +27249,9 @@ impl Editor {
         } else {
             None
         };
-        let has_marks = self.has_marks();
+        let marked_text = self
+            .has_marks()
+            .then(|| self.current_buffer().contents_snapshot());
         let mut marks = Vec::new();
         let Some(edit) =
             self.current_buffer_mut()
@@ -27237,7 +27259,7 @@ impl Editor {
                     if let Some(views) = &mut views {
                         views.observe(edit, before, after);
                     }
-                    if has_marks {
+                    if marked_text.is_some() {
                         marks = crate::editing::line_anchor_edits(edit.start_char, before, after);
                     }
                 })
@@ -27267,7 +27289,7 @@ impl Editor {
             self.rebase_felix_views(std::slice::from_ref(&edit));
         }
         self.update_anchors_for_edit(edit);
-        self.move_marks(&marks);
+        self.move_marks(&marks, marked_text);
         self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
     }
 
@@ -27927,7 +27949,9 @@ impl Editor {
         // continue from a revision that is no longer the current one.
         let resume = self.pause_edit_transaction();
         let mut siblings = self.track_views(FollowEdits::Siblings);
-        let has_marks = self.has_marks();
+        let marked_text = self
+            .has_marks()
+            .then(|| self.current_buffer().contents_snapshot());
         let mut marks = Vec::new();
         let Some(replayed) =
             self.current_buffer_mut()
@@ -27935,7 +27959,7 @@ impl Editor {
                     if let Some(views) = &mut siblings {
                         views.observe(edit, before, after);
                     }
-                    if has_marks {
+                    if marked_text.is_some() {
                         let edits =
                             crate::editing::line_anchor_edits(edit.start_char, before, after);
                         marks.extend(edits);
@@ -27965,7 +27989,7 @@ impl Editor {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
-        self.move_marks(&marks);
+        self.move_marks(&marks, marked_text);
         self.restore_cursor_snapshot(replayed.cursor);
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {

@@ -16,6 +16,12 @@ fn text(lines: &[String], ending: &str) -> String {
     lines.join("\n") + ending
 }
 
+/// Whether `:'<,'>` counts the line of this mark as gone.
+fn is_gone(editor: &Editor, mark: char) -> bool {
+    let anchor = editor.named_mark(mark).unwrap();
+    matches!(mark, '<' | '>') && anchor.fallback.line > editor.last_navigable_line()
+}
+
 struct Random(u64);
 
 impl Random {
@@ -231,6 +237,9 @@ async fn marks_stay_on_their_lines_at_random() {
                     if found.is_none() {
                         note("beyond the end");
                     }
+                    if name_then.is_some() && is_gone(&editor, *mark) {
+                        note("counts as gone");
+                    }
                     if line_then.is_some() && found != *line_then {
                         note("off an unchanged line");
                     } else if name_then.is_some()
@@ -244,10 +253,8 @@ async fn marks_stay_on_their_lines_at_random() {
             expected = marks
                 .iter()
                 .map(|mark| {
-                    let at = editor.named_mark(*mark).unwrap().char_index;
                     // The lines of the selection are gone, and with them its place.
-                    let gone = matches!(mark, '<' | '>') && editor.is_past_text(at);
-                    marked(&editor, *mark).filter(|_| !gone)
+                    marked(&editor, *mark).filter(|_| !is_gone(&editor, *mark))
                 })
                 .map(|line| (line.as_deref().map(|line| name(line).to_string()), line))
                 .collect();
@@ -391,4 +398,53 @@ async fn a_range_covers_the_selected_lines_that_are_left() {
             assert_eq!(outcome(&editor).0, expected, "{by:?} {keys}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_range_covers_a_selected_line_that_only_lost_its_end() {
+    // The text, the keys, and what is left after `>` was put before the selected lines.
+    #[rustfmt::skip]
+    let typed = [
+        ("one two", "wved", ">one "),
+        ("a\none two", "jwved", "a|>one "),
+        ("a\none two", "jwvec<Esc>", "a|>one "),
+        ("a\none two\nb c", "jwvG$d", "a|>one "),
+        // This line is gone, also after one more change.
+        ("a\nb\nc", "jjVd", "a|b"),
+        ("a\nb\nc", "jjVdggAx<Esc>", "ax|b"),
+        ("a\nb\nc", "jjVdAx<Esc>", "a|bx"),
+    ];
+    let mut wrong = Vec::new();
+    for (text, keys, expected) in typed {
+        for ending in ["", "\n"] {
+            let mut editor = editor(&format!("{text}{ending}"), (0, 0));
+            type_keys(&mut editor, keys).await;
+            type_keys(&mut editor, ":'<lt>,'>s/^/>/<CR>").await;
+            let (left, _) = outcome(&editor);
+            if left != expected {
+                wrong.push(format!("{keys} {ending:?}: {left}, not {expected}"));
+            }
+        }
+    }
+
+    for by in [By::Lines, By::ServerLines, By::ServerText, By::Inline] {
+        for (keys, after, expected) in [
+            ("jwwV", "a\none two", "a|>one two"),
+            ("j$v", "a\none two", "a|>one two"),
+            ("jwwV", "new\na\n  one two", "new|a|>  one two"),
+            ("jwwV", "one two", ">one two"),
+            ("jwwV", "a", "a"),
+            ("jwwV", "ax", "ax"),
+        ] {
+            let mut editor = editor("a\none two three", (0, 0));
+            type_keys(&mut editor, &format!("{keys}<Esc>")).await;
+            apply(&mut editor, by, after);
+            type_keys(&mut editor, ":'<lt>,'>s/^/>/<CR>").await;
+            let (left, _) = outcome(&editor);
+            if left != expected {
+                wrong.push(format!("{by:?} {keys} {after:?}: {left}, not {expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
 }
