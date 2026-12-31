@@ -800,3 +800,33 @@ fn an_answer_in_an_unknown_form_is_a_doubt() {
         );
     }
 }
+
+#[tokio::test]
+async fn files_that_do_not_answer_are_not_waited_for() {
+    let (hold, held) = std::sync::mpsc::channel::<()>();
+    let answer = in_time(Duration::from_millis(20), move || held.recv()).await;
+    assert!(answer.is_none());
+    drop(hold);
+    assert_eq!(in_time(FILES_LIMIT, || 7).await, Some(7));
+}
+
+#[tokio::test]
+async fn a_check_with_a_time_limit_says_the_same() {
+    let rules = Arc::new(rules(
+        &["Bash(no *)", "Read(~/secrets/**)"],
+        &["Bash(ask *)"],
+    ));
+    let folder = || Some(PathBuf::from("/work/project"));
+    for line in ["no x", "ask x", "ls", "cat secrets/key"] {
+        let expected = rules.check(line, folder().as_deref());
+        assert_eq!(
+            rules.check_in_time(line, folder()).await,
+            expected,
+            "{line}"
+        );
+    }
+    // What is left when the files don't answer.
+    assert!(matches!(rules.check("no x", None), Verdict::Deny(_)));
+    assert!(matches!(rules.check("ask x", None), Verdict::Ask(_)));
+    assert_eq!(rules.check("ls", None), Verdict::Unknown);
+}
