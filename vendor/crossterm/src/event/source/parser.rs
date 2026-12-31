@@ -168,6 +168,20 @@ mod tests {
     }
 
     #[test]
+    fn red_drops_a_late_answer_about_the_model() {
+        let input = b"a\x1b[>0;276;0c\r";
+        // Not between Esc and the bracket, where two reads mean two keys.
+        for split in (1..input.len()).filter(|&split| split != 2) {
+            let mut parser = Parser::default();
+            parser.advance(&input[..split], false);
+            parser.advance(&input[split..], false);
+            assert_eq!(parser.next(), Some(key(KeyCode::Char('a'))));
+            assert_eq!(parser.next(), Some(key(KeyCode::Enter)), "split {}", split);
+            assert_eq!(parser.next(), None);
+        }
+    }
+
+    #[test]
     fn red_reads_a_paste_split_at_any_byte_as_one_event() {
         let input = b"\x1b[200~dd\r\x1b[?0u\x1b[201~";
         for split in 1..input.len() {

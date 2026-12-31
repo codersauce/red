@@ -1,8 +1,8 @@
-//! Asks the terminal, tmux and Rex, with the detty library.
+//! Asks the terminal, tmux and Rex, with the deitty library.
 
 use std::{sync::mpsc, thread, time::Duration};
 
-use detty::{
+use deitty::{
     Asked, Colors, Detector, Fact, MultiplexerKind, Nearest, Question, Reaction, Report, Support,
     TerminalKind,
 };
@@ -199,7 +199,7 @@ fn can(fact: &Fact<Support>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use detty::{system::FakeSystem, Probe};
+    use deitty::{system::FakeSystem, Probe};
 
     use super::*;
 
