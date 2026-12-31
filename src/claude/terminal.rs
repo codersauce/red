@@ -58,7 +58,7 @@ pub(super) async fn call(
     context: ToolContext<'_>,
     host: &Mutex<EditorToolHost>,
     approved: &Approved,
-    rules: &Rules,
+    rules: &Arc<Rules>,
     tool: &str,
     arguments: Value,
 ) -> Result<Value> {
@@ -91,7 +91,7 @@ pub(super) async fn call(
         }
         Some(_) => None,
     };
-    let verdict = rules.check(command, folder.as_deref());
+    let verdict = rules.check_in_time(command, folder).await;
     let mut reason = match &verdict {
         Verdict::Clear => String::new(),
         Verdict::Unknown => "Red could not check this against your Claude Code rules. ".to_string(),

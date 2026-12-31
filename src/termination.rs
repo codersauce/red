@@ -5,13 +5,17 @@
 //! loop reads it, gives the terminal back and writes the recovery snapshot. If that takes
 //! too long, for example because the terminal takes no more output, a thread ends the process.
 //! It waits for nothing that can block: not for the event loop, the terminal or a lock.
+//!
+//! A terminal can also close without a signal, for example when the shell in it doesn't pass
+//! the hangup on. The thread looks for that itself, or the editor would go on unseen.
 
 #[cfg(unix)]
 mod unix {
     use std::{
-        io,
+        io::{self, IsTerminal as _},
+        os::fd::{AsFd, AsRawFd as _, BorrowedFd},
         sync::{
-            atomic::{AtomicI32, Ordering},
+            atomic::{AtomicBool, AtomicI32, Ordering},
             mpsc,
         },
         thread,
@@ -22,7 +26,7 @@ mod unix {
     use tokio::{
         runtime::Builder,
         signal::unix::{signal, SignalKind},
-        time::timeout,
+        time::{sleep, timeout},
     };
 
     /// How long the editor may take to end by itself.
@@ -35,10 +39,17 @@ mod unix {
     /// How long it may then take to give the terminal back.
     const RESTORE_GRACE: Duration = Duration::from_secs(1);
 
+    /// How often to look whether the terminal is still there.
+    const TERMINAL_CHECK: Duration = Duration::from_secs(1);
+
     static REQUESTED: AtomicI32 = AtomicI32::new(0);
+
+    /// Whether a terminal shows the editor, as opposed to a pipe or a file.
+    static ON_TERMINAL: AtomicBool = AtomicBool::new(false);
 
     /// Starts to listen. `restore` gives the terminal back if the editor hangs.
     pub fn watch(restore: fn()) -> io::Result<()> {
+        ON_TERMINAL.store(io::stdout().is_terminal(), Ordering::Relaxed);
         // The editor's own threads may all be busy or blocked.
         let runtime = Builder::new_current_thread().enable_all().build()?;
         let context = runtime.enter();
@@ -57,7 +68,10 @@ mod unix {
             .name("termination".into())
             .spawn(move || {
                 let number = runtime.block_on(async {
-                    let first = next().await;
+                    let first = tokio::select! {
+                        signal = next() => signal,
+                        () = terminal_closes() => Signal::SIGHUP,
+                    };
                     REQUESTED.store(first as i32, Ordering::Relaxed);
                     let start = Instant::now();
                     // Someone who asks again doesn't want to wait any longer. A hangup is
@@ -76,6 +90,29 @@ mod unix {
                 end_now(number);
             })?;
         Ok(())
+    }
+
+    async fn terminal_closes() {
+        while !terminal_is_closed() {
+            sleep(TERMINAL_CHECK).await;
+        }
+    }
+
+    fn terminal_is_closed() -> bool {
+        ON_TERMINAL.load(Ordering::Relaxed) && hung_up(io::stdout().as_fd())
+    }
+
+    /// Reading a closed terminal only gives no bytes on macOS, which looks like no key.
+    fn hung_up(terminal: BorrowedFd<'_>) -> bool {
+        let mut terminal = nix::libc::pollfd {
+            fd: terminal.as_raw_fd(),
+            // macOS says nothing if this is empty.
+            events: nix::libc::POLLHUP,
+            revents: 0,
+        };
+        // SAFETY: the descriptor is borrowed, and the call gets one valid entry and doesn't wait.
+        let changed = unsafe { nix::libc::poll(&mut terminal, 1, 0) };
+        changed == 1 && terminal.revents & nix::libc::POLLHUP != 0
     }
 
     /// `restore` writes to the terminal, which can block forever, as can its lock.
@@ -98,6 +135,10 @@ mod unix {
     /// After the editor has cleaned up, ends the process with the signal that it got, so
     /// that its parent sees the real reason.
     pub fn finish() {
+        // The editor can notice a closed terminal first, by an error that nobody can read now.
+        if !requested() && terminal_is_closed() {
+            end_now(Signal::SIGHUP);
+        }
         if let Ok(number) = Signal::try_from(REQUESTED.load(Ordering::Relaxed)) {
             end_now(number);
         }

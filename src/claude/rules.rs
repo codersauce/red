@@ -7,8 +7,16 @@
 
 use crate::agent_tools::{presentation::label, terminal::fold_case};
 use serde_json::Value;
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use tree_sitter::{Node, Parser};
+
+/// How long the files that a command may use can take. A network folder may never answer.
+const FILES_LIMIT: Duration = Duration::from_secs(2);
 
 /// What the rules say about a command line, mildest first.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -256,6 +264,21 @@ impl Rules {
         !self.files.is_empty()
     }
 
+    /// Like [`Self::check`], but without waiting for files that don't answer.
+    pub(super) async fn check_in_time(
+        self: &Arc<Self>,
+        script: &str,
+        folder: Option<PathBuf>,
+    ) -> Verdict {
+        if !self.protects_files() || folder.is_none() {
+            return self.check(script, folder.as_deref());
+        }
+        let (rules, line) = (Arc::clone(self), script.to_string());
+        let verdict = in_time(FILES_LIMIT, move || rules.check(&line, folder.as_deref())).await;
+        // Without the folder, this only compares the text.
+        verdict.unwrap_or_else(|| self.check(script, None).max(Verdict::Unknown))
+    }
+
     /// Compares a line that runs in `folder`, if that is known.
     pub(super) fn check(&self, script: &str, folder: Option<&Path>) -> Verdict {
         if !self.known {
@@ -411,6 +434,22 @@ impl Rules {
             })
         })
     }
+}
+
+/// Runs `work` on a thread of its own, which nothing waits for after `limit`, not even the end
+/// of the editor.
+async fn in_time<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, result) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("claude rules".into())
+        .spawn(move || {
+            let _ = done.send(work());
+        })
+        .ok()?;
+    tokio::time::timeout(limit, result).await.ok()?.ok()
 }
 
 /// A missing list is an empty one, and anything else is a form that Red doesn't know.

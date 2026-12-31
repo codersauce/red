@@ -10,7 +10,11 @@ use std::{
     },
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -26,6 +30,8 @@ struct Terminal {
     input: File,
     screen: File,
     output: Arc<Mutex<Vec<u8>>>,
+    closing: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
 }
 
 impl Terminal {
@@ -68,6 +74,10 @@ impl Terminal {
             )
         };
         assert_eq!(opened, 0, "{}", std::io::Error::last_os_error());
+        // An editor that has the other end of its own terminal would keep it open.
+        // SAFETY: openpty returned this descriptor, which is open.
+        let kept = unsafe { libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(kept, 0, "{}", std::io::Error::last_os_error());
         // SAFETY: openpty returned two new descriptors that nothing else owns.
         let (master, slave) = unsafe {
             (
@@ -95,10 +105,15 @@ impl Terminal {
         let output = Arc::new(Mutex::new(Vec::new()));
         let mut reader = master.try_clone().unwrap();
         let sink = output.clone();
-        std::thread::spawn(move || {
+        let closing = Arc::new(AtomicBool::new(false));
+        let closes = closing.clone();
+        let reader = std::thread::spawn(move || {
             let mut chunk = [0; 4096];
             while let Ok(read @ 1..) = reader.read(&mut chunk) {
                 sink.lock().unwrap().extend_from_slice(&chunk[..read]);
+                if closes.load(Ordering::Relaxed) {
+                    break;
+                }
             }
         });
         Self {
@@ -106,7 +121,18 @@ impl Terminal {
             input: master,
             screen: slave,
             output,
+            closing,
+            reader: Some(reader),
         }
+    }
+
+    /// Closes the terminal. The editor gets no signal, because it isn't the editor's
+    /// controlling terminal.
+    fn close(&mut self) {
+        self.closing.store(true, Ordering::Relaxed);
+        self.screen.write_all(b" ").unwrap();
+        self.reader.take().unwrap().join().unwrap();
+        self.input = File::open("/dev/null").unwrap();
     }
 
     fn wait_for(&self, what: &str, done: impl Fn(&Self) -> bool) {
@@ -282,6 +308,21 @@ fn a_signal_gives_the_terminal_back_and_keeps_unsaved_text() {
         }
         assert!(holds_text(home.path(), "unsaved one"), "{signals:?}");
     }
+}
+
+#[test]
+fn a_terminal_that_closes_without_a_signal_ends_the_editor_and_keeps_unsaved_text() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("a.txt"), "one\n").unwrap();
+    let mut terminal = Terminal::start(home.path(), folder.path(), &["a.txt"]);
+    terminal.keys("iunsaved ");
+    terminal.leave_insert_mode();
+
+    terminal.close();
+
+    assert_eq!(terminal.end().signal(), Some(Signal::SIGHUP as i32));
+    assert!(holds_text(home.path(), "unsaved one"));
 }
 
 #[test]
