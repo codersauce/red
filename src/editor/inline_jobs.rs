@@ -639,6 +639,7 @@ impl Editor {
                 char_index: buffer.position_to_char_idx(position),
                 fallback: position,
                 affinity: AnchorAffinity::Right,
+                id: 0,
             };
             if let Some(comment) = self.inline_comments.iter_mut().find(|comment|
                 matches!(&comment.origin, InlineCommentOrigin::Activity { group_id } if group_id == &group))

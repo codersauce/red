@@ -388,6 +388,7 @@ impl Editor {
                 char_index: buffer.position_to_char_idx(position),
                 fallback: position,
                 affinity: AnchorAffinity::Right,
+                id: 0,
             }
         };
         InlineComment {
