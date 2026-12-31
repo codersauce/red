@@ -681,11 +681,15 @@ impl Editor {
     pub(super) fn terminals_named_in(&self, text: &str) -> Vec<BufferId> {
         let mut named = Vec::new();
         for name in mentions(text) {
-            let found = self.terminals.own_terminal(name);
-            // Any of these also means the terminal used last.
-            let found = found.or_else(|| {
-                matches!(name, "terminal" | "shell").then(|| self.terminals.latest_own())?
-            });
+            let found = match (self.terminals.own_terminal(name), name) {
+                // Either of these also means the terminal used last.
+                (None, "terminal" | "shell") => self.terminals.latest_own(),
+                (None, _) => self
+                    .terminals
+                    .own_shell_called(name)
+                    .map(|it| it.buffer_id()),
+                (found, _) => found,
+            };
             if let Some(id) = found.filter(|id| !named.contains(id)) {
                 named.push(id);
             }

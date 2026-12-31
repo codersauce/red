@@ -1,7 +1,7 @@
 //! One oh-my-pi RPC process and one ordered event stream per conversation.
 
 use super::{
-    content, history,
+    approvals, content, history,
     launch::{catalog, split_model, validate_model, Launch, Process, LOGICAL_LIMIT, SETUP_TIMEOUT},
 };
 use crate::{
@@ -18,7 +18,9 @@ use crate::{
     agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX},
     agent_tools::{
         dispatch::{dispatch_turn_tool, tool_timeout, ToolContext, TOOL_CONTENT_BYTES},
-        presentation, tool_error, EditorToolCall, EditorToolHost, USER_DECISION_TOOL_TIMEOUT,
+        presentation, terminal,
+        terminal_gate::{self, CommandPolicy},
+        tool_error, EditorToolCall, EditorToolHost, USER_DECISION_TOOL_TIMEOUT,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -32,7 +34,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::{mpsc, Mutex},
+    sync::{mpsc, Mutex, OnceCell},
     task::JoinSet,
     time::{timeout, Instant},
 };
@@ -58,6 +60,8 @@ struct Running {
     yielded: bool,
     cancelled: Arc<AtomicBool>,
     answer: String,
+    /// The user's settings for commands, read when the turn first needs them.
+    policy: Arc<OnceCell<CommandPolicy>>,
 }
 
 struct ToolReply {
@@ -76,6 +80,8 @@ struct Actor {
     calls: JoinSet<ToolReply>,
     call_cancel: HashMap<String, Arc<AtomicBool>>,
     approvals: JoinSet<(String, bool)>,
+    /// Commands for Red's terminals that the user agreed to.
+    approved: terminal_gate::Approved,
     questions: HashMap<String, Question>,
 }
 
@@ -191,6 +197,7 @@ impl Session {
             calls: JoinSet::new(),
             call_cancel: HashMap::new(),
             approvals: JoinSet::new(),
+            approved: Default::default(),
             questions: HashMap::new(),
         }
         .run(commands)
@@ -276,6 +283,7 @@ impl Actor {
             yielded: false,
             cancelled: Arc::new(AtomicBool::new(false)),
             answer: String::new(),
+            policy: Default::default(),
         });
         let mut payload = json!({"id": id.to_string(), "type":"prompt", "message": text});
         if !images.is_empty() {
@@ -739,17 +747,30 @@ impl Actor {
         let host = Mutex::new(self.session.host.clone());
         let cwd = self.session.cwd.clone();
         let allow = self.session.launch.allow_sensitive_paths;
+        let approved = self.approved.clone();
+        let policy = Arc::clone(&turn.policy);
+        let command = self.session.launch.command.clone();
         self.calls.spawn(async move {
             let started = Instant::now();
             let context = ToolContext {
                 session_id: session.as_str(),
                 turn: Some(turn_id),
                 cancelled: Arc::clone(&cancelled),
-                cwd,
+                cwd: cwd.clone(),
                 allow_sensitive_paths: allow,
             };
             let labels = tool_error::context(&arguments);
-            let result = timeout(tool_timeout(&name), context.call(&host, &name, arguments))
+            let is_terminal = terminal::is_tool(&name);
+            let call = async {
+                if is_terminal {
+                    let read = || approvals::policy(&command, &cwd);
+                    let policy = async { policy.get_or_init(read).await.clone() };
+                    terminal_gate::call(context, &host, &approved, policy, &name, arguments).await
+                } else {
+                    context.call(&host, &name, arguments).await
+                }
+            };
+            let result = timeout(tool_timeout(&name), call)
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Editor tool timed out")))
                 .and_then(|value| {
@@ -762,6 +783,9 @@ impl Actor {
                     activity.status = crate::agent_backend::types::ToolStatus::Completed;
                     activity.detail = format!("{} ms", started.elapsed().as_millis());
                     presentation::edit_outcome(&mut activity, &value);
+                    if is_terminal {
+                        presentation::terminal_outcome(&mut activity, &value);
+                    }
                     Ok(text)
                 });
             let is_error = result.is_err();
@@ -821,10 +845,8 @@ fn command_text(value: &Value) -> Option<String> {
 }
 
 fn is_host_tool(name: &str) -> bool {
-    crate::agent_tools::dispatch::tool_definitions()
-        .as_array()
-        .into_iter()
-        .flatten()
+    terminal_gate::tools()
+        .iter()
         .any(|tool| tool["name"] == name)
 }
 

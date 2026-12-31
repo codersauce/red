@@ -594,6 +594,22 @@ async fn a_mention_lets_the_agent_read_and_no_more() {
 }
 
 #[tokio::test]
+async fn a_shell_also_answers_to_the_name_of_its_program() {
+    let s = Shell::new().await;
+    let shell = terminal_windows::default_shell();
+    let shell = shell.rsplit('/').next().unwrap();
+    let named = |text: String| s.h.editor.terminals_named_in(&text);
+    let id = named("run it in @shell".into());
+    assert_eq!(id.len(), 1);
+    assert_eq!(named(format!("run it in @{shell}")), id);
+    assert_eq!(
+        named(format!("in @{}, or @shell", shell.to_uppercase())),
+        id
+    );
+    assert!(named(format!("in {shell} or @not-{shell}")).is_empty());
+}
+
+#[tokio::test]
 async fn a_shell_handed_over_runs_whole_lines_until_it_is_taken_back() {
     let mut s = Shell::new().await;
     s.type_text("half a tho");
