@@ -13,7 +13,7 @@ use std::{
 
 use path_absolutize::Absolutize;
 
-use crate::local_paths::local_path;
+use crate::local_paths::{local_place, real_place};
 
 /// Returns the ASCII-lowercased extension for language and server selection.
 pub fn normalized_extension(file: &str) -> Option<String> {
@@ -264,46 +264,97 @@ fn display_components(path: &Path) -> Vec<String> {
     parts
 }
 
+/// The `.git` of a folder.
+pub(crate) enum Marker {
+    None,
+    /// The file or folder that it is, or that it leads to as a link.
+    Local(PathBuf),
+    /// A link to a place that Red doesn't pick by itself.
+    Elsewhere,
+}
+
+pub(crate) fn git_marker(folder: &Path) -> Marker {
+    let marker = folder.join(".git");
+    match marker.symlink_metadata() {
+        Err(_) => Marker::None,
+        Ok(metadata) if !metadata.is_symlink() => Marker::Local(marker),
+        Ok(_) => match local_place(Path::new(".git"), &real_place(folder)) {
+            Some(place) if place.exists() => Marker::Local(place),
+            Some(_) => Marker::None,
+            None => Marker::Elsewhere,
+        },
+    }
+}
+
 /// Finds the closest enclosing checkout, including worktrees with a `.git` file.
 pub(crate) fn git_checkout_root(directory: &Path) -> Option<&Path> {
     directory
         .ancestors()
-        .find(|ancestor| ancestor.join(".git").exists())
+        .find(|ancestor| !matches!(git_marker(ancestor), Marker::None))
 }
 
 /// The Git directory of a checkout, if it is local.
+///
+/// Reads the file exactly as Git does. With spaces around it, for example, a path can name
+/// another place.
 pub(crate) fn git_directory(checkout: &Path) -> Option<PathBuf> {
-    let marker = checkout.join(".git");
+    let Marker::Local(marker) = git_marker(checkout) else {
+        return None;
+    };
     if marker.is_dir() {
         return Some(marker);
     }
-    let pointer = std::fs::read_to_string(&marker).ok()?;
-    let target = pointer.trim().strip_prefix("gitdir:")?.trim();
-    local_path(Path::new(target), checkout)
+    let pointer = read_pointer(&marker)?;
+    let target = pointer
+        .strip_prefix("gitdir: ")
+        .filter(|target| !target.is_empty())?;
+    local_place(Path::new(target), &real_place(checkout))
 }
 
 /// What the worktrees of a repository share, if it is local.
 pub(crate) fn git_common_directory(git_directory: &Path) -> Option<PathBuf> {
-    match std::fs::read_to_string(git_directory.join("commondir")) {
-        Ok(target) => local_path(Path::new(target.trim()), git_directory),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(git_directory.to_owned()),
-        Err(_) => None,
+    match git_directory.join("commondir").symlink_metadata() {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Some(git_directory.to_owned());
+        }
+        Err(_) => return None,
     }
+    let directory = real_place(git_directory);
+    let target = read_pointer(&local_place(Path::new("commondir"), &directory)?)?;
+    local_place(Path::new(&target), &directory)
+}
+
+/// The text of a `.git` file or a `commondir`, without the line break at the end.
+fn read_pointer(file: &Path) -> Option<String> {
+    if !file.is_file() {
+        return None;
+    }
+    let mut text = std::fs::read_to_string(file).ok()?;
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    Some(text).filter(|text| !text.is_empty())
 }
 
 /// Whether Git may run in `directory`, and its exclude lists count: every repository that
 /// Git can find from there is local. Also true without one.
 ///
-/// Git goes on to the next folder up when a `.git` is not a repository, so all of them
-/// count. A folder without a `.git` can be a repository itself. In a checkout, that is
-/// only a part of the project.
+/// Git starts from the real place of a folder, which can have other folders above it than
+/// the path as it is written.
 pub(crate) fn git_stays_local(directory: &Path) -> bool {
     let Ok(directory) = std::path::absolute(directory) else {
         return false;
     };
+    let place = real_place(&directory);
+    repositories_stay_local(&place) && (place == directory || repositories_stay_local(&directory))
+}
+
+/// Git goes on to the next folder up when a `.git` is not a repository, so all of them
+/// count. A folder without a `.git` can be a repository itself. In a checkout, that is
+/// only a part of the project.
+fn repositories_stay_local(directory: &Path) -> bool {
     let mut in_checkout = false;
     directory.ancestors().all(|folder| {
-        if folder.join(".git").exists() {
+        if !matches!(git_marker(folder), Marker::None) {
             in_checkout = true;
             return has_local_repository(folder);
         }
@@ -316,7 +367,7 @@ pub(crate) fn git_stays_local(directory: &Path) -> bool {
 
 /// Whether `folder` is a checkout with a local repository, or none at all.
 pub(crate) fn is_local_checkout(folder: &Path) -> bool {
-    !folder.join(".git").exists() || has_local_repository(folder)
+    matches!(git_marker(folder), Marker::None) || has_local_repository(folder)
 }
 
 fn has_local_repository(checkout: &Path) -> bool {
@@ -464,6 +515,91 @@ mod tests {
         assert!(!git_stays_local(&source));
         point_to(git.to_str().unwrap());
         assert!(git_stays_local(&source));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_doesnt_hide_the_repository_around_a_folder() {
+        use std::os::unix::fs::symlink;
+
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (checkout, git) = (folder.join("checkout"), folder.join("git"));
+        std::fs::create_dir_all(checkout.join("src")).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        let link = folder.join("link");
+        symlink(checkout.join("src"), &link).unwrap();
+        for (slash, is_local) in [("", true), ("/", false)] {
+            let pointer = format!("gitdir: {slash}{}\n", git.display());
+            std::fs::write(checkout.join(".git"), pointer).unwrap();
+            assert_eq!(git_stays_local(&link), is_local, "{slash}");
+        }
+
+        // The other way around, the path as it is written counts, too.
+        std::fs::remove_file(checkout.join(".git")).unwrap();
+        assert!(git_stays_local(&link));
+        std::fs::write(folder.join(".git"), format!("gitdir: /{}\n", git.display())).unwrap();
+        assert!(!git_stays_local(&link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_a_repository_count_as_the_place_they_lead_to() {
+        use std::os::unix::fs::symlink;
+
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (checkout, git) = (folder.join("checkout"), folder.join("git"));
+        std::fs::create_dir(&checkout).unwrap();
+        std::fs::create_dir(&git).unwrap();
+        let marker = checkout.join(".git");
+        for (slash, is_local) in [("", true), ("/", false)] {
+            let target = format!("{slash}{}", git.display());
+            symlink(&target, &marker).unwrap();
+            assert_eq!(git_checkout_root(&checkout), Some(&*checkout));
+            assert_eq!(is_local_checkout(&checkout), is_local, "{target}");
+            assert_eq!(git_stays_local(&checkout), is_local, "{target}");
+            std::fs::remove_file(&marker).unwrap();
+
+            // In the middle of a path that the file names.
+            symlink(&target, checkout.join("middle")).unwrap();
+            std::fs::write(&marker, "gitdir: middle/inner\n").unwrap();
+            assert_eq!(is_local_checkout(&checkout), is_local, "{target}");
+            std::fs::remove_file(checkout.join("middle")).unwrap();
+            std::fs::remove_file(&marker).unwrap();
+
+            std::fs::create_dir(&marker).unwrap();
+            std::fs::write(git.join("text"), "../../git\n").unwrap();
+            symlink(format!("{target}/text"), marker.join("commondir")).unwrap();
+            assert_eq!(is_local_checkout(&checkout), is_local, "{target}");
+            std::fs::remove_dir_all(&marker).unwrap();
+        }
+        // A link that leads nowhere is no repository.
+        symlink("missing", &marker).unwrap();
+        assert_eq!(git_checkout_root(&checkout), None);
+        assert!(git_stays_local(&checkout));
+    }
+
+    /// Git takes everything after `gitdir: `, up to the line break at the end.
+    #[cfg(unix)]
+    #[test]
+    fn a_git_file_is_read_as_git_reads_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let checkout = folder.path().canonicalize().unwrap();
+        let other = format!("/{}\n", checkout.display());
+        for name in [" decoy", "\u{2003}decoy", "decoy ", "decoy\nmore"] {
+            for (place, common) in [(name, &*other), ("decoy", "..\n")] {
+                std::fs::create_dir_all(checkout.join(place)).unwrap();
+                std::fs::write(checkout.join(place).join("commondir"), common).unwrap();
+            }
+            std::fs::write(checkout.join(".git"), format!("gitdir: {name}\r\n")).unwrap();
+            assert!(!is_local_checkout(&checkout), "{name:?}");
+            std::fs::remove_dir_all(checkout.join(name)).unwrap();
+        }
+        for no_repository in ["gitdir:decoy\n", "gitdir: \n", "", "decoy\n"] {
+            std::fs::write(checkout.join(".git"), no_repository).unwrap();
+            assert_eq!(git_directory(&checkout), None, "{no_repository:?}");
+        }
     }
 
     #[test]

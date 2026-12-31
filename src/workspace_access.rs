@@ -15,6 +15,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 
+use crate::utils::{git_marker, Marker};
+
 /// Version-control metadata directories that automated tools never read or write.
 const VCS_METADATA_DIRS: [&str; 4] = [".git", ".hg", ".jj", ".svn"];
 
@@ -89,7 +91,9 @@ pub(crate) fn agent_context_path_is_ignored(path: &Path, root: &Path, is_dir: bo
         }
     }
     let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
-    builder.add(root.join(".git/info/exclude"));
+    if let Marker::Local(git) = git_marker(root) {
+        builder.add(git.join("info/exclude"));
+    }
     if let Ok(exclude) = builder.build() {
         match exclude.matched_path_or_any_parents(path, is_dir) {
             ignore::Match::Ignore(_) => ignored = true,
@@ -358,6 +362,28 @@ fn read_file_at(directory: &File, relative: &str, limit: usize) -> Result<Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `//tmp/x` is the same place as `/tmp/x` here, written like a share.
+    #[cfg(unix)]
+    #[test]
+    fn the_agent_uses_only_a_local_exclude_list() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let (root, git) = (folder.join("root"), folder.join("git"));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir_all(git.join("info")).unwrap();
+        fs::write(git.join("info/exclude"), "listed\n").unwrap();
+        for (slash, is_ignored) in [("", true), ("/", false)] {
+            let target = format!("{slash}{}", git.display());
+            std::os::unix::fs::symlink(target, root.join(".git")).unwrap();
+            let listed = root.join("listed");
+            assert_eq!(
+                agent_context_path_is_ignored(&listed, &root, false),
+                is_ignored
+            );
+            fs::remove_file(root.join(".git")).unwrap();
+        }
+    }
 
     #[test]
     fn a_file_or_directory_has_to_be_in_the_workspace() {

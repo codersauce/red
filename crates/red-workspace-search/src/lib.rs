@@ -64,6 +64,8 @@ impl Visibility {
         builder
             .standard_filters(!self.ignored)
             .git_exclude(excludes)
+            // Without the lists, no `.git` is looked at either.
+            .require_git(excludes)
             .hidden(!self.hidden)
             .follow_links(self.follow);
         if !self.ignored {
