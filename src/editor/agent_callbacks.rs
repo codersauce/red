@@ -115,18 +115,12 @@ impl Editor {
             }
         }
         let cwd = get_workspace_path();
-        if self.agent_manager.agents().kind() == crate::agent_backend::ids::BackendKind::Omp
-            && !matches!(request, ModelQuery::Set { .. })
-            && cwd
-                .canonicalize()
-                .ok()
-                .is_none_or(|root| !self.preferences.trusts_omp(&root))
-        {
+        if !matches!(request, ModelQuery::Set { .. }) && self.models_wait_for_trust(&cwd) {
             self.plugin_registry
                 .resolve_request(
                     runtime,
                     request_id,
-                    json!({"error": "Trust this workspace before oh-my-pi reads its models"}),
+                    json!({"error": "Trust the workspace first"}),
                 )
                 .await?;
             return Ok(());
