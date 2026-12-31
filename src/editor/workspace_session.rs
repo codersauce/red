@@ -150,6 +150,7 @@ impl Editor {
     fn legacy_workspace_snapshot(&self, session: &WorkspaceSession) -> Option<SessionSnapshot> {
         let saved = plugin_storage_value_for_workspace(
             &self.preferences,
+            self.agent_manager.agents().kind(),
             "session_restore",
             "latest",
             session.workspace(),

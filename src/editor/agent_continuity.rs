@@ -406,8 +406,9 @@ impl super::Editor {
         conversation: &crate::agent_conversation::AgentConversationSnapshot,
     ) {
         let key = super::scoped_plugin_storage_key_for_workspace(
+            conversation.backend,
             "agent",
-            super::provider_storage_key(conversation.backend, "agent", "transcript"),
+            "transcript",
             workspace,
         );
         let kept = self
@@ -908,6 +909,7 @@ mod tests {
         );
         assert!(second.agent_manager.conversation().is_none());
         let key = crate::editor::scoped_plugin_storage_key_for_workspace(
+            crate::agent_backend::ids::BackendKind::Codex,
             "agent",
             "transcript",
             workspace.path(),
@@ -1069,6 +1071,7 @@ mod tests {
         );
         assert!(editor.agent_manager.conversation().is_none());
         let key = crate::editor::scoped_plugin_storage_key_for_workspace(
+            crate::agent_backend::ids::BackendKind::Codex,
             "agent",
             "transcript",
             workspace.path(),

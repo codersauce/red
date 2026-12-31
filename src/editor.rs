@@ -1394,38 +1394,30 @@ pub(crate) fn agent_revision_matches(buffer: &Buffer, expected_revision: u64) ->
             && agent_disk_revision(&buffer.contents()) == expected_revision)
 }
 
-/// Keep Codex's existing keys, including archives created before provider selection.
-fn provider_storage_key<'a>(backend: BackendKind, plugin: &str, key: &'a str) -> &'a str {
-    match (backend, plugin, key) {
-        (BackendKind::Claude, "agent", "transcript") => "claude.transcript",
-        (BackendKind::Claude, "agent", "prompt_history") => "claude.prompt_history",
-        (BackendKind::Omp, "agent", "transcript") => "omp.transcript",
-        (BackendKind::Omp, "agent", "prompt_history") => "omp.prompt_history",
-        _ => key,
-    }
-}
-
-fn scoped_plugin_storage_key_for_workspace(plugin: &str, key: &str, workspace: &Path) -> String {
-    if (plugin == "agent"
-        && matches!(
-            key,
-            "transcript" | "prompt_history" | "claude.transcript" | "claude.prompt_history"
-        ))
-        || (plugin == "session_restore" && key == "latest")
-    {
-        format!("{key}:{}", workspace.display())
-    } else {
-        key.to_string()
-    }
+/// The key under which Red saves a plugin's value. What the Agent pane saves belongs to
+/// one agent in one folder, so neither another agent nor another project shows it.
+fn scoped_plugin_storage_key_for_workspace(
+    backend: BackendKind,
+    plugin: &str,
+    key: &str,
+    workspace: &Path,
+) -> String {
+    let prefix = match (plugin, key) {
+        ("agent", "transcript" | "prompt_history") => backend.storage_prefix(),
+        ("session_restore", "latest") => "",
+        _ => return key.to_string(),
+    };
+    format!("{prefix}{key}:{}", workspace.display())
 }
 
 fn plugin_storage_value_for_workspace<'a>(
     preferences: &'a PreferencesStore,
+    backend: BackendKind,
     plugin: &str,
     key: &str,
     workspace: &Path,
 ) -> Option<&'a serde_json::Value> {
-    let scoped_key = scoped_plugin_storage_key_for_workspace(plugin, key, workspace);
+    let scoped_key = scoped_plugin_storage_key_for_workspace(backend, plugin, key, workspace);
     preferences.plugin_storage(plugin, &scoped_key).or_else(|| {
         (plugin == "session_restore" && key == "latest")
             .then(|| preferences.plugin_storage(plugin, key))
@@ -1435,13 +1427,18 @@ fn plugin_storage_value_for_workspace<'a>(
 
 impl Editor {
     fn scoped_plugin_storage_key(&self, plugin: &str, key: &str) -> String {
-        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
-        scoped_plugin_storage_key_for_workspace(plugin, key, &get_workspace_path())
+        let backend = self.agent_manager.agents().kind();
+        scoped_plugin_storage_key_for_workspace(backend, plugin, key, &get_workspace_path())
     }
 
     fn plugin_storage_value(&self, plugin: &str, key: &str) -> Option<&Value> {
-        let key = provider_storage_key(self.agent_manager.agents().kind(), plugin, key);
-        plugin_storage_value_for_workspace(&self.preferences, plugin, key, &get_workspace_path())
+        plugin_storage_value_for_workspace(
+            &self.preferences,
+            self.agent_manager.agents().kind(),
+            plugin,
+            key,
+            &get_workspace_path(),
+        )
     }
 
     /// The value stays available and is written with the next save that works.
@@ -32005,6 +32002,7 @@ mod test {
     fn session_restore_storage_is_scoped_by_workspace() {
         assert_eq!(
             scoped_plugin_storage_key_for_workspace(
+                BackendKind::Codex,
                 "session_restore",
                 "latest",
                 Path::new("/workspace/one"),
@@ -32013,12 +32011,45 @@ mod test {
         );
         assert_eq!(
             scoped_plugin_storage_key_for_workspace(
+                BackendKind::Codex,
                 "session_restore",
                 "latest",
                 Path::new("/workspace/two"),
             ),
             "latest:/workspace/two"
         );
+    }
+
+    /// A new agent without a prefix of its own fails here.
+    #[test]
+    fn the_agent_pane_saves_apart_for_every_agent_and_folder() {
+        let mut keys = std::collections::HashSet::new();
+        for backend in BackendKind::all() {
+            for key in ["transcript", "prompt_history"] {
+                for workspace in ["/workspace/one", "/workspace/two"] {
+                    let saved = scoped_plugin_storage_key_for_workspace(
+                        backend,
+                        "agent",
+                        key,
+                        Path::new(workspace),
+                    );
+                    assert!(
+                        keys.insert(saved.clone()),
+                        "{} shares {saved}",
+                        backend.name()
+                    );
+                }
+            }
+        }
+        // Released versions of Red saved under these keys.
+        for key in [
+            "transcript:/workspace/one",
+            "prompt_history:/workspace/one",
+            "claude.transcript:/workspace/one",
+            "claude.prompt_history:/workspace/one",
+        ] {
+            assert!(keys.contains(key), "{key} is not read any more");
+        }
     }
 
     #[test]
@@ -32031,6 +32062,7 @@ mod test {
         assert_eq!(
             plugin_storage_value_for_workspace(
                 &preferences,
+                BackendKind::Codex,
                 "session_restore",
                 "latest",
                 Path::new("/workspace"),
@@ -32039,6 +32071,7 @@ mod test {
         );
 
         let scoped_key = scoped_plugin_storage_key_for_workspace(
+            BackendKind::Codex,
             "session_restore",
             "latest",
             Path::new("/workspace"),
@@ -32054,6 +32087,7 @@ mod test {
         assert_eq!(
             plugin_storage_value_for_workspace(
                 &preferences,
+                BackendKind::Codex,
                 "session_restore",
                 "latest",
                 Path::new("/workspace"),
