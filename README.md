@@ -28,9 +28,9 @@ Open a file and start editing, without configuration. Bring Codex or Claude Code
 
 </div>
 
-<!-- current-release: 0.18.1 -->
+<!-- current-release: 0.18.2 -->
 The current documented release is
-[v0.18.1](https://github.com/codersauce/red/releases/tag/v0.18.1).
+[v0.18.2](https://github.com/codersauce/red/releases/tag/v0.18.2).
 
 ![Red with a project tree, a Rust file and a terminal that has just passed its tests](docs/images/editor-overview.jpg)
 
@@ -116,6 +116,10 @@ language server that is stuck, and `:blood`, which spills blood over the page.
 It flashes red quickly, and `calm_blood = true` makes it calmer.
 Terminals aren't in Revide or the Nix package yet.
 
+**New in 0.18.2:** Undo while you are still typing takes back the right text, and what you
+type stays in its line when a file changes on disk. `red --resume` brings back more
+unsaved text.
+
 **New in 0.18.1:** Claude Code's `deny` and `ask` rules for `Bash` also apply to the
 commands that the agent runs in Red's terminals. After a crash, the next start says that
 `red --resume` can bring back unsaved text.
@@ -187,7 +191,7 @@ Both packages provide the `red-editor` command.
 To pin a release or choose another directory:
 
 ```shell
-RED_VERSION=0.18.1 RED_INSTALL_DIR="$HOME/bin" \
+RED_VERSION=0.18.2 RED_INSTALL_DIR="$HOME/bin" \
   sh -c "$(curl --proto '=https' --tlsv1.2 -fsSL https://getred.dev/install.sh)"
 ```
 
