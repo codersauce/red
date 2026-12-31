@@ -4,6 +4,8 @@
 //! the rows of a block insertion repeat what is left. Older text and registers with whole
 //! lines or blocks are edits of their own, which dot makes again at the new place.
 
+use std::ops::Range;
+
 use super::{
     file_vim::{actual_file_edit, vim_register},
     with_line_ending, Action, BoxFuture, Content, ContentKind, Editor, KeyAction, Mode,
@@ -65,24 +67,46 @@ pub(super) struct InsertionPlaces {
     cursor: TextPosition,
     /// The line of the cursor.
     line: String,
-    /// Where the typed text starts.
+    /// Where the typed text starts, and where Ctrl-U and Ctrl-W stop.
     entry: Option<TextPosition>,
-    /// All cursors, if there are several.
-    cursors: Option<Vec<TextPosition>>,
+    start: Option<TextPosition>,
+    stop: Option<TextPosition>,
+    /// The text that each cursor has typed, if there are several.
+    cursors: Option<Vec<Range<TextPosition>>>,
+}
+
+impl InsertionPlaces {
+    pub(super) fn map(self, place: impl Fn(TextPosition) -> TextPosition) -> Self {
+        Self {
+            cursor: place(self.cursor),
+            line: self.line,
+            entry: self.entry.map(&place),
+            start: self.start.map(&place),
+            stop: self.stop.map(&place),
+            cursors: self.cursors.map(|cursors| {
+                cursors
+                    .into_iter()
+                    .map(|typed| place(typed.start)..place(typed.end))
+                    .collect()
+            }),
+        }
+    }
 }
 
 impl Editor {
     /// Call this before an edit that doesn't come from the insertion, such as one of an agent,
-    /// and [`Self::move_insertion`] after it.
+    /// and [`Self::move_insertion`] or [`Self::put_insertion`] after it.
     pub(super) fn insertion_places(&self) -> Option<InsertionPlaces> {
         let cursors = self.inserting_cursors();
-        let is_here = self
+        let insertion = self
             .insertion_stop
-            .is_some_and(|insertion| insertion.buffer == self.current_buffer().id());
-        (self.is_insert() && (is_here || cursors.is_some())).then(|| InsertionPlaces {
+            .filter(|insertion| insertion.buffer == self.current_buffer().id());
+        (self.is_insert() && (insertion.is_some() || cursors.is_some())).then(|| InsertionPlaces {
             cursor: self.cursor_text_position(),
             line: self.current_line_contents().unwrap_or_default(),
             entry: self.typed_text_start(),
+            start: insertion.map(|insertion| insertion.start),
+            stop: insertion.map(|insertion| insertion.stop),
             cursors,
         })
     }
@@ -93,14 +117,6 @@ impl Editor {
         let Some(places) = places else {
             return;
         };
-        if let Some(cursors) = places.cursors {
-            let mut moved = cursors;
-            for cursor in &mut moved {
-                cursor.line = map_line(cursor.line, hunks);
-            }
-            self.move_inserting_cursors(&moved);
-            return;
-        }
         let (before, now) = (places.cursor, self.cursor_text_position());
         let line = self.current_line_contents().unwrap_or_default();
         let unchanged = places
@@ -109,7 +125,7 @@ impl Editor {
             .zip(line.chars())
             .take_while(|(old, new)| old == new)
             .count();
-        let place = |place: TextPosition| {
+        let moved = places.map(|place| {
             if place.line != before.line {
                 return TextPosition::new(map_line(place.line, hunks), place.character);
             }
@@ -119,12 +135,21 @@ impl Editor {
                 (place.character + now.character).saturating_sub(before.character)
             };
             TextPosition::new(now.line, character)
-        };
-        if let Some(insertion) = &mut self.insertion_stop {
-            insertion.start = place(insertion.start);
-            insertion.stop = place(insertion.stop);
+        });
+        self.put_insertion(moved, hunks);
+    }
+
+    /// Goes on with the insertion at `places`, which fit the text after `hunks`.
+    pub(super) fn put_insertion(&mut self, places: InsertionPlaces, hunks: &[LineHunk]) {
+        if let Some(cursors) = &places.cursors {
+            self.move_inserting_cursors(cursors);
+            return;
         }
-        self.insert_entry_cursor = places.entry.map(place).map(|entry| {
+        if let Some(insertion) = &mut self.insertion_stop {
+            insertion.start = places.start.unwrap_or(insertion.start);
+            insertion.stop = places.stop.unwrap_or(insertion.stop);
+        }
+        self.insert_entry_cursor = places.entry.map(|entry| {
             let x = self.char_to_grapheme_on_line(entry.character, entry.line);
             CursorSnapshot::new(x, entry.line, self.window().vtop)
         });

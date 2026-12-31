@@ -258,3 +258,37 @@ async fn an_insertion_goes_on_after_edits_of_a_language_server() {
     type_keys(&mut editor, "<Esc>u").await;
     assert_eq!(outcome(&editor).0, "use|one|longer =xyz three");
 }
+
+#[tokio::test]
+async fn every_cursor_goes_on_after_edits_of_a_language_server() {
+    for (keys, edits, after, expected) in [
+        (
+            "i",
+            [(0, 0, "long"), (3, 3, "long")],
+            "X",
+            "longaXa|longbXb",
+        ),
+        (
+            "i",
+            [(0, 0, "long"), (3, 3, "new\n")],
+            "XY<C-u>Z",
+            "longaZa|new|bZb",
+        ),
+        // The name goes, and what was typed stays.
+        ("iXY", [(0, 1, "long"), (5, 6, "")], "Z", "longXYZa|XYZb"),
+        ("iXY", [(0, 1, "long"), (5, 6, "")], "Z<C-u>", "longa|b"),
+        // After the cursors.
+        ("iXY", [(4, 4, "long"), (8, 9, "")], "Z<C-u>", "aalong|b"),
+    ] {
+        let mut editor = editor("aa\nbb\n", (0, 1));
+        let mut frame = RenderBuffer::new(80, 24, &crate::theme::Style::default());
+        editor
+            .execute(&Action::AddCursorDown, &mut frame, &mut Runtime::new())
+            .await
+            .unwrap();
+        type_keys(&mut editor, keys).await;
+        apply_from_server(&mut editor, &edits);
+        type_keys(&mut editor, after).await;
+        assert_eq!(outcome(&editor).0, expected, "{keys} {edits:?} {after}");
+    }
+}

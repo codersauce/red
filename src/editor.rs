@@ -30298,15 +30298,19 @@ impl Editor {
             }
         }
         debug_assert_eq!(self.current_buffer().contents(), document.contents);
+        let insertion = insertion.zip(views.as_ref()).map(|(places, views)| {
+            let buffer = self.current_buffer();
+            places.map(|place| views.place(place, buffer))
+        });
         self.adjust_views(views);
         if focused {
             // Redo and the final focus restore must use the same mapped position.
             self.check_bounds();
-            original_view.view = self.window().view();
-            if insertion.is_some() {
+            if let Some(insertion) = insertion {
                 let (before, after) = (&document.original_contents, &document.contents);
-                self.move_insertion(insertion, &crate::editing::line_hunks(before, after));
+                self.put_insertion(insertion, &crate::editing::line_hunks(before, after));
             }
+            original_view.view = self.window().view();
         }
         let id = self.commit_transaction_id();
         self.resume_insert_transaction(resume);

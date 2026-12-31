@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use crate::{
     buffer::BufferId,
@@ -335,41 +335,39 @@ impl Editor {
             .is_some_and(|session| session.phase == MultiCursorPhase::Inserting)
     }
 
-    /// The places where several cursors are inserting.
-    pub(super) fn inserting_cursors(&self) -> Option<Vec<TextPosition>> {
+    /// The text that each of several cursors has typed. It ends at the cursor.
+    pub(super) fn inserting_cursors(&self) -> Option<Vec<Range<TextPosition>>> {
         let buffer = self.current_buffer();
-        self.multi_cursor_is_inserting().then(|| {
-            let ranges = self.cursor_selections().ranges();
-            ranges
-                .map(|range| buffer.char_idx_to_position(range.start))
-                .collect()
-        })
+        let session = self
+            .current_multi_cursor()
+            .filter(|session| session.phase == MultiCursorPhase::Inserting)?;
+        let typed = session.typed.iter().copied().chain(std::iter::repeat(0));
+        let cursors = session.selections.ranges().zip(typed);
+        Some(
+            cursors
+                .map(|(cursor, typed)| {
+                    let start = cursor.start.saturating_sub(typed);
+                    buffer.char_idx_to_position(start)..buffer.char_idx_to_position(cursor.start)
+                })
+                .collect(),
+        )
     }
 
-    /// Goes on at `cursors` after something else than the user has edited the file.
-    pub(super) fn move_inserting_cursors(&mut self, cursors: &[TextPosition]) {
+    /// Goes on at the ends of `cursors` after something else than the user has edited the file.
+    pub(super) fn move_inserting_cursors(&mut self, cursors: &[Range<TextPosition>]) {
         let buffer = self.current_buffer();
         let revision = buffer.revision();
-        // A line can be shorter now, such as without the spaces just typed at its end.
-        let (ranges, lost): (Vec<_>, Vec<_>) = cursors
+        let (ranges, typed) = cursors
             .iter()
-            .map(|cursor| {
-                let start = buffer.position_to_char_idx(*cursor);
-                let character = buffer.char_idx_to_position(start).character;
-                (
-                    CharRange::new(start, start),
-                    cursor.character.saturating_sub(character),
-                )
+            .map(|typed| {
+                let start = buffer.position_to_char_idx(typed.start);
+                let end = buffer.position_to_char_idx(typed.end);
+                (CharRange::new(end, end), end.saturating_sub(start))
             })
             .unzip();
         let Some(session) = &mut self.multi_cursor else {
             return;
         };
-        let mut typed = std::mem::take(&mut session.typed);
-        typed.resize(ranges.len(), 0);
-        for (typed, lost) in typed.iter_mut().zip(lost) {
-            *typed = typed.saturating_sub(lost);
-        }
         let (ranges, typed, active) =
             join_cursors(ranges, typed, session.selections.active_index());
         session.revision = revision;

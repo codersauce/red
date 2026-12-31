@@ -883,6 +883,16 @@ impl TrackedViews {
         Some(buffer.contents_snapshot().char_to_line(start))
     }
 
+    /// Where the text at `place` is now.
+    pub(crate) fn place(&self, place: TextPosition, buffer: &Buffer) -> TextPosition {
+        if let Some(line) = self.shifted_line(place.line, buffer) {
+            return TextPosition::new(line, place.character);
+        }
+        let line = place.line.min(self.before.len_lines() - 1);
+        let at = self.before.line_to_char(line) + place.character;
+        buffer.char_idx_to_position(self.offset(at))
+    }
+
     fn map(&self, row: usize, column: impl FnOnce(&str) -> usize, buffer: &Buffer) -> TextPosition {
         let row = row.min(self.before.len_lines() - 1);
         let text = self.before.line(row).to_string();
