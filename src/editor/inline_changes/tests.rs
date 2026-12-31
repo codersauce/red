@@ -322,3 +322,23 @@ fn inline_change_hunks_handle_deletion_unicode_and_missing_final_newline() {
         (8, 11)
     );
 }
+
+#[tokio::test]
+async fn an_agent_change_cannot_be_undone_from_below_newly_typed_text() {
+    let mut editor = editor(BEFORE);
+    apply(&mut editor).await;
+    action(&mut editor, Action::KeepInlineAssist).await;
+    editor.move_to_text_position(TextPosition::new(0, 0));
+    action(&mut editor, Action::EnterMode(Mode::Insert)).await;
+    action(&mut editor, Action::InsertCharAtCursorPos('X')).await;
+    let typed = format!("X{AFTER}");
+    assert_eq!(editor.current_buffer().contents(), typed);
+
+    action(&mut editor, Action::UndoInlineChange("request".into())).await;
+
+    assert_eq!(editor.current_buffer().contents(), typed);
+    editor.current_buffer().undo_history.validate().unwrap();
+    action(&mut editor, Action::Undo).await;
+    action(&mut editor, Action::UndoInlineChange("request".into())).await;
+    assert_eq!(editor.current_buffer().contents(), BEFORE);
+}

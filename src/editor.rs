@@ -9547,7 +9547,11 @@ impl Editor {
         buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        // What was typed so far moves the edit too. Close that step before the lookup,
+        // because a full history drops its oldest edit for it.
+        let resume = self.pause_edit_transaction();
         let Some(target) = self.transaction_buffer_index(transaction_id) else {
+            self.resume_insert_transaction(resume);
             self.set_routine_warning(Some(
                 "That edit is no longer in an open buffer's history".to_string(),
             ));
@@ -9600,6 +9604,10 @@ impl Editor {
         }
         if target != previous {
             self.set_current_buffer(buffer, previous).await?;
+        }
+        self.resume_insert_transaction(resume);
+        if self.is_insert() {
+            self.insertion_cursor_moved();
         }
         self.render(buffer)?;
         Ok(())
@@ -26080,7 +26088,9 @@ impl Editor {
             .latest_transaction()
             .ok_or_else(|| anyhow::anyhow!("document has no transaction to undo"))?;
         anyhow::ensure!(
-            latest.id == transaction_id,
+            self.current_buffer()
+                .undo_history
+                .is_newest_change(transaction_id),
             "plugin transaction is no longer the document's latest change"
         );
         anyhow::ensure!(
@@ -27782,6 +27792,9 @@ impl Editor {
         render_buffer: &mut RenderBuffer,
         runtime: &mut Runtime,
     ) -> anyhow::Result<()> {
+        // In Insert mode, what was typed so far is the newest change. Left open, it would
+        // continue from a revision that is no longer the current one.
+        let resume = self.pause_edit_transaction();
         let mut siblings = self.track_views(FollowEdits::Siblings);
         let Some(replayed) =
             self.current_buffer_mut()
@@ -27795,6 +27808,7 @@ impl Editor {
                 HistoryDirection::Undo => "already at oldest change",
                 HistoryDirection::Redo => "already at newest change",
             };
+            self.resume_insert_transaction(resume);
             self.set_routine_warning(Some(warning.to_string()));
             self.draw_commandline(render_buffer);
             return Ok(());
@@ -27820,6 +27834,10 @@ impl Editor {
                 Some(replayed.transaction_id.as_str()),
                 direction == HistoryDirection::Undo,
             );
+        }
+        self.resume_insert_transaction(resume);
+        if self.is_insert() {
+            self.insertion_cursor_moved();
         }
         self.restore_inline_history_comments();
         self.notify_change(runtime).await?;

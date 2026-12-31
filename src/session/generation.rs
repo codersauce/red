@@ -202,13 +202,15 @@ fn validate_snapshot(mut snapshot: SessionSnapshot) -> anyhow::Result<SessionSna
         !snapshot.buffers.is_empty(),
         "session snapshot contains no buffers"
     );
-    for buffer in &snapshot.buffers {
-        buffer.undo_history.validate().map_err(|error| {
-            anyhow::anyhow!(
-                "session snapshot buffer {} contains an invalid undo tree: {error}",
+    for buffer in &mut snapshot.buffers {
+        // The text is stored on its own, so it is worth more than its broken undo steps.
+        if let Err(error) = buffer.undo_history.validate() {
+            crate::log!(
+                "Dropped the undo steps of session snapshot buffer {}: {error}",
                 buffer.index
-            )
-        })?;
+            );
+            buffer.undo_history = Default::default();
+        }
     }
     snapshot.inline_history.validate()?;
     // Versions in the supported range use serde defaults as their migration path.

@@ -373,6 +373,18 @@ impl UndoHistory {
             .map(|node| &node.transaction)
     }
 
+    /// Whether undo would take back this transaction, because nothing was changed after it.
+    /// Text that is still being typed counts as a change.
+    #[must_use]
+    pub(crate) fn is_newest_change(&self, transaction_id: &str) -> bool {
+        self.active_transaction
+            .as_ref()
+            .is_none_or(EditTransaction::is_empty)
+            && self
+                .latest_transaction()
+                .is_some_and(|transaction| transaction.id == transaction_id)
+    }
+
     /// Index, parent and timestamp of every retained node, without copying edits.
     pub fn node_summaries(&self) -> impl Iterator<Item = (usize, Option<usize>, u128)> + '_ {
         self.nodes
@@ -985,6 +997,10 @@ impl UndoHistory {
         direction: HistoryDirection,
         apply: impl FnOnce(&EditTransaction) -> T,
     ) -> Option<T> {
+        debug_assert!(
+            self.active_transaction.is_none(),
+            "an open transaction would keep a revision that replay leaves"
+        );
         let index = match direction {
             HistoryDirection::Undo => self.current?,
             HistoryDirection::Redo => {
