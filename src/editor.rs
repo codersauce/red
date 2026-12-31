@@ -1065,6 +1065,44 @@ impl EditAnchor {
     fn apply(&mut self, edit: AppliedTextEdit) {
         self.char_index = edit.transform(self.char_index, self.affinity);
     }
+
+    fn follow(&mut self, edits: &[crate::editing::AnchorEdit]) {
+        for (edit, side) in edits {
+            self.char_index = edit.transform(self.char_index, side.unwrap_or(self.affinity));
+        }
+    }
+
+    /// Whether `edits` of `text` remove the line of this place and the line break before it.
+    /// A line that was gone already stays so.
+    fn loses_line(&self, edits: &[crate::editing::AnchorEdit], text: &ropey::Rope) -> bool {
+        let line = text.char_to_line(self.char_index.min(text.len_chars()));
+        if self.fallback.line > line {
+            return true;
+        }
+        let start = text.line_to_char(line);
+        let Some(line_break) = start.checked_sub(1) else {
+            return false;
+        };
+        let next = start + text.line(line).len_chars();
+        let mut end = next;
+        while end > start && matches!(text.char(end - 1), '\n' | '\r') {
+            end -= 1;
+        }
+        if end == start && next < text.len_chars() {
+            // An empty line without the line break before it was joined with the line above.
+            return false;
+        }
+        let moved = |char_index, affinity| {
+            let mut place = Self {
+                char_index,
+                affinity,
+                ..self.clone()
+            };
+            place.follow(edits);
+            place.char_index
+        };
+        moved(end, AnchorAffinity::Left) <= moved(line_break, AnchorAffinity::Right)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1681,15 +1719,22 @@ impl From<Rect> for (usize, usize, usize, usize) {
 /// Editor action captured with the selection it should operate on.
 pub struct ActionOnSelection {
     action: Action,
-    selection: Rect,
+    /// Where the lines after the first one get the same text.
+    rows: Vec<Point>,
     action_index: usize,
 }
 
 impl ActionOnSelection {
     fn new(action: Action, selection: Rect, action_index: usize) -> Self {
+        let (first, last) = (
+            selection.y0.min(selection.y1),
+            selection.y0.max(selection.y1),
+        );
         Self {
             action,
-            selection,
+            rows: (first + 1..=last)
+                .map(|y| Point::new(selection.x0, y))
+                .collect(),
             action_index,
         }
     }
@@ -1998,6 +2043,10 @@ pub struct Editor {
 
     /// Ctrl-N selections scoped to one stable buffer/window/revision owner.
     multi_cursor: Option<multi_cursor::MultiCursorSession>,
+
+    /// The document a window showed before a background edit temporarily
+    /// selected another buffer. Cleared when the original view is restored.
+    edit_home: Option<BufferId>,
 
     /// Captured dividers moved by directional keys while pane resize mode is active.
     pane_resize_mode: Option<PaneResizeMode>,
@@ -4036,6 +4085,7 @@ impl Editor {
             prev_highlight_y: None,
             mode: Mode::Normal,
             multi_cursor: None,
+            edit_home: None,
             pane_resize_mode: None,
             zoomed_pane: None,
             compact_hidden_panes: Default::default(),
@@ -4503,10 +4553,7 @@ impl Editor {
         }
         saved.view.restore(self.window_mut());
         self.check_bounds();
-        #[cfg(feature = "helix")]
-        {
-            self.felix.edit_home = None;
-        }
+        self.edit_home = None;
     }
 
     fn rendered_viewport(&self) -> Option<RenderedViewport> {
@@ -8121,6 +8168,31 @@ impl Editor {
         old_position != (self.window().cx, self.window().cy, self.window().vtop)
     }
 
+    /// Whether the window begins with the first row of the file.
+    fn shows_start(window: &crate::window::Window) -> bool {
+        window.vtop == 0 && window.skipcol == 0
+    }
+
+    /// The window from the start of the file, if its cursor is in view there.
+    fn view_from_start(&self, window: &crate::window::Window) -> Option<crate::window::Window> {
+        let line = window.cursor_line();
+        if line >= self.window_content_height(window) {
+            return None;
+        }
+        let mut window = window.clone();
+        (window.vtop, window.skipcol, window.cy) = (0, 0, line);
+        let text = self.buffer_manager.get(window.buffer_index)?.get(line);
+        let column = self.config.editing_model.source_column(
+            trim_line_ending(&text.unwrap_or_default()),
+            window.cx,
+            self.tab_stops_for_buffer_index(window.buffer_index),
+        );
+        let layout = self.layout_for_window(&window);
+        let mut rows = layout.rows.iter().filter(|row| row.line == line);
+        rows.any(|row| !window.wrap || row.contains_cursor_col(column))
+            .then_some(window)
+    }
+
     /// Whether the cursor's row stays in the window with this first line. Another row of a
     /// long wrapped line isn't enough.
     fn cursor_visible_from(&self, vtop: usize, buffer_line: usize) -> bool {
@@ -9018,24 +9090,63 @@ impl Editor {
         }
     }
 
+    /// Replaces the text with a version from outside, such as the one on disk.
     fn replace_reloaded_contents(&mut self, contents: &str) {
-        #[cfg(feature = "helix")]
-        if self.config.editing_model == crate::config::EditingModel::Helix {
-            let before = self.current_buffer().contents();
-            self.replace_with_line_hunks(&crate::editing::line_hunks(&before, contents));
-            return;
-        }
-        let end = self.current_buffer().char_idx_to_position(usize::MAX);
-        self.replace_range(TextRange::new(TextPosition::new(0, 0), end), contents);
+        let before = self.current_buffer().contents();
+        self.replace_with_line_hunks(&crate::editing::line_hunks(&before, contents));
     }
 
     /// Apply only the changed lines in the caller's transaction. The cursor and viewport stay
     /// on the text they showed: lines inserted or removed above them shift them, and a
-    /// cursor on a rewritten line keeps its column.
+    /// cursor on a rewritten line keeps its column. So does a running insertion.
     fn replace_with_line_hunks(&mut self, hunks: &[crate::editing::LineHunk]) {
         if hunks.is_empty() {
             return;
         }
+        let before = self.current_buffer().contents_snapshot();
+        let mut lines = crate::editing::LineMap::new(before, hunks);
+        let shows_start = Self::shows_start(self.window());
+        let insertion = self.insertion_places().and_then(|places| {
+            let mut views = self.track_views(FollowEdits::All { inserting: true })?;
+            views.observe_hunks(hunks);
+            Some((places.without_removed_rows(&mut lines), views))
+        });
+        self.replace_line_hunks(hunks, &mut lines);
+        if let Some((places, views)) = insertion {
+            let buffer = self.current_buffer();
+            let places = places.map(|place| views.place_before_added(place, buffer));
+            let cursor = places.cursor;
+            let x = self.char_to_grapheme_on_line(cursor.character, cursor.line);
+            let vtop = self.window().vtop.min(cursor.line);
+            self.restore_cursor_snapshot(CursorSnapshot::new(x, cursor.line, vtop));
+            self.put_insertion(places);
+        }
+        if shows_start && !Self::shows_start(self.window()) {
+            // New lines at the top come into view as long as the cursor stays in it.
+            if let Some(window) = self.view_from_start(self.window()) {
+                *self.window_mut() = window;
+                self.check_bounds();
+            }
+        }
+        let id = self.current_buffer().id();
+        if self.edit_home.is_some_and(|home| home != id) {
+            // The selection belongs to the file in front.
+            return;
+        }
+        let mut after = |line| lines.nearest(line);
+        if let Some(start) = &mut self.selection_start {
+            start.y = after(start.y);
+        }
+        if let Some(selection) = &mut self.selection {
+            (selection.y0, selection.y1) = (after(selection.y0), after(selection.y1));
+        }
+    }
+
+    fn replace_line_hunks(
+        &mut self,
+        hunks: &[crate::editing::LineHunk],
+        lines: &mut crate::editing::LineMap,
+    ) {
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
             self.replace_felix_hunks(hunks);
@@ -9051,8 +9162,8 @@ impl Editor {
             );
             self.replace_range(range, &hunk.new_text);
         }
-        let y = crate::editing::map_line(cursor.y, hunks);
-        let vtop = crate::editing::map_line(cursor.vtop, hunks).min(y);
+        let y = lines.nearest(cursor.y);
+        let vtop = lines.nearest(cursor.vtop).min(y);
         self.restore_cursor_snapshot(CursorSnapshot::new(cursor.x, y, vtop));
     }
 
@@ -15963,10 +16074,12 @@ impl Editor {
                 .special_marks
                 .get(&(buffer_id, '>'))
                 .ok_or_else(|| anyhow::anyhow!("last visual range is not set"))?;
-            (
-                start.fallback.line.min(end.fallback.line),
-                start.fallback.line.max(end.fallback.line),
-            )
+            let (first, last) = (start.fallback.line, end.fallback.line);
+            anyhow::ensure!(
+                first <= last.min(self.last_navigable_line()),
+                "the lines of the last visual range are gone"
+            );
+            (first, last)
         } else {
             let lines = range
                 .split(',')
@@ -20044,9 +20157,7 @@ impl Editor {
                         if index != self.buffer_manager.active_index() {
                             self.set_current_buffer(buffer, index).await?;
                         }
-                        anchor.fallback = self
-                            .current_buffer()
-                            .char_idx_to_position(anchor.char_index);
+                        anchor.fallback = self.marked_position(anchor.char_index);
                     } else if mark.is_ascii_uppercase() {
                         let Some(file) = anchor.file.clone() else {
                             self.set_legacy_message(Some(format!(
@@ -23875,7 +23986,6 @@ impl Editor {
         actions_end: usize,
         pending_action: ActionOnSelection,
     ) -> anyhow::Result<()> {
-        let selection = &pending_action.selection;
         let start = pending_action.action_index;
         let end = actions_end.saturating_sub(1);
 
@@ -23894,12 +24004,6 @@ impl Editor {
         }
         let batched_action = Self::batched_block_replay_text(&actions).map(Action::InsertString);
 
-        let (y0, y1) = if selection.y0 < selection.y1 {
-            (selection.y0, selection.y1)
-        } else {
-            (selection.y1, selection.y0)
-        };
-
         let primary_cursor = self.cursor_snapshot();
         let committed_deferred_render = self.deferred_motion_render;
         let committed_terminal_frame = self.previous_render_buffer.clone();
@@ -23915,13 +24019,13 @@ impl Editor {
         self.block_replay_depth += 1;
 
         let mut replay_result = Ok(());
-        for y in y0 + 1..=y1 {
+        for Point { x, y } in pending_action.rows.iter().copied() {
             if !self.is_within_viewport(y) {
                 self.window_mut().vtop = y;
             }
             let focused = self.window_mut();
             focused.cy = y.saturating_sub(focused.vtop);
-            focused.cx = selection.x0;
+            focused.cx = x;
             let batch = batched_action
                 .as_ref()
                 .filter(|_| self.can_batch_block_replay());
@@ -25696,12 +25800,8 @@ impl Editor {
             let saved = self.last_visual_selections.get(&buffer_id).copied()?;
             let start = self.special_marks.get(&(buffer_id, '<'))?;
             let end = self.special_marks.get(&(buffer_id, '>'))?;
-            let start = self.point_for_text_position(
-                self.current_buffer().char_idx_to_position(start.char_index),
-            );
-            let end = self.point_for_text_position(
-                self.current_buffer().char_idx_to_position(end.char_index),
-            );
+            let start = self.point_for_text_position(self.marked_position(start.char_index));
+            let end = self.point_for_text_position(self.marked_position(end.char_index));
             Some((saved.mode, Rect::new(start.x, start.y, end.x, end.y)))
         });
         let Some((mode, selection)) = selection else {
@@ -26729,6 +26829,32 @@ impl Editor {
         }
     }
 
+    /// The position of a mark of the last selection. If its line is gone, the selection starts
+    /// with the line below and ends with the one above. It is empty if it starts after its end or
+    /// after the text.
+    fn selected_position(&self, mark: char, char_index: usize, loses_line: bool) -> TextPosition {
+        let position = self.current_buffer().char_idx_to_position(char_index);
+        let last = self.last_navigable_line();
+        if position.line > last {
+            return TextPosition::new(last + 1, 0);
+        }
+        // At the start of a line, it is the line below that took the place.
+        if mark == '<' && loses_line && position.character > 0 {
+            return TextPosition::new(position.line + 1, 0);
+        }
+        position
+    }
+
+    /// The position of a mark. If the lines at the end of the file are gone, that is the last line.
+    fn marked_position(&self, char_index: usize) -> TextPosition {
+        let position = self.current_buffer().char_idx_to_position(char_index);
+        let last = self.last_navigable_line();
+        if position.line > last {
+            return TextPosition::new(last, 0);
+        }
+        position
+    }
+
     fn cursor_anchor(&self, affinity: AnchorAffinity) -> EditAnchor {
         let char_index = self
             .current_buffer()
@@ -26821,12 +26947,8 @@ impl Editor {
             self.capture_last_visual_selection();
         }
 
-        let start_position = self
-            .current_buffer()
-            .char_idx_to_position(start_anchor.char_index);
-        let end_position = self
-            .current_buffer()
-            .char_idx_to_position(end_anchor.char_index);
+        let start_position = self.marked_position(start_anchor.char_index);
+        let end_position = self.marked_position(end_anchor.char_index);
         let start = self.point_for_text_position(start_position);
         let end = self.point_for_text_position(end_position);
         let (anchor, cursor) = if selection.anchor_at_start {
@@ -26861,9 +26983,22 @@ impl Editor {
     }
 
     fn adjust_views(&mut self, views: Option<TrackedViews>) {
-        if let Some(views) = views {
-            let buffer = self.buffer_manager.active_buffer().unwrap();
-            self.window_manager.adjust_views(buffer, views);
+        let Some(views) = views else {
+            return;
+        };
+        let windows = self.window_manager.windows();
+        let at_start: Vec<_> = windows.into_iter().map(Self::shows_start).collect();
+        let buffer = self.buffer_manager.active_buffer().unwrap();
+        self.window_manager.adjust_views(buffer, views);
+        for (index, _) in at_start.iter().enumerate().filter(|(_, start)| **start) {
+            let window = self.window_manager.windows()[index];
+            if Self::shows_start(window) {
+                continue;
+            }
+            // New lines at the top come into view as long as the cursor stays in it.
+            if let Some(view) = self.view_from_start(window) {
+                *self.window_manager.windows_mut()[index] = view;
+            }
         }
     }
 
@@ -26888,9 +27023,12 @@ impl Editor {
             }
             self.refresh_history_annotation_states();
         }
+    }
 
-        let has_marks = self
-            .local_marks
+    /// Whether the current file has marks or jumps, except for the last change.
+    fn has_marks(&self) -> bool {
+        let buffer_id = self.current_buffer().id();
+        self.local_marks
             .get(&buffer_id)
             .is_some_and(|marks| !marks.is_empty())
             || self
@@ -26906,26 +27044,33 @@ impl Editor {
                     .jump_list
                     .positions()
                     .any(|entry| entry.buffer_id == buffer_id)
-            });
+            })
+    }
+
+    /// Moves marks and jumps along with `edits` of `text`.
+    fn move_marks(&mut self, edits: &[crate::editing::AnchorEdit], text: Option<ropey::Rope>) {
         // Every caller replaces the last-change mark immediately after this
         // method, so its old anchor never needs an intermediate transformation.
-        if !has_marks {
+        let Some(text) = text.filter(|_| !edits.is_empty()) else {
             return;
-        }
-
+        };
+        let buffer_id = self.current_buffer().id();
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
             for anchor in marks.values_mut() {
-                (anchor).apply(edit);
+                anchor.follow(edits);
             }
         }
         for anchor in self.global_marks.values_mut() {
             if anchor.buffer_id == buffer_id {
-                (anchor).apply(edit);
+                anchor.follow(edits);
             }
         }
-        for ((anchor_buffer_id, mark), anchor) in &mut self.special_marks {
-            if *anchor_buffer_id == buffer_id && *mark != '.' {
-                (anchor).apply(edit);
+        let mut selected = Vec::new();
+        for (key, anchor) in &mut self.special_marks {
+            if key.0 == buffer_id && key.1 != '.' {
+                let loses_line = anchor.loses_line(edits, &text);
+                anchor.follow(edits);
+                selected.push((*key, anchor.char_index, loses_line));
             }
         }
         for window in self.window_manager.windows_mut() {
@@ -26938,13 +27083,12 @@ impl Editor {
                         fallback: entry.fallback,
                         affinity: AnchorAffinity::Right,
                     };
-                    anchor.apply(edit);
+                    anchor.follow(edits);
                     entry.char_index = anchor.char_index;
                 }
             }
         }
 
-        let buffer = self.current_buffer();
         let fallback_positions = self
             .local_marks
             .get(&buffer_id)
@@ -26955,14 +27099,6 @@ impl Editor {
                     .values()
                     .filter(|anchor| anchor.buffer_id == buffer_id),
             )
-            .chain(
-                self.special_marks
-                    .iter()
-                    .filter(|((anchor_buffer_id, mark), _)| {
-                        *anchor_buffer_id == buffer_id && *mark != '.'
-                    })
-                    .map(|(_, anchor)| anchor),
-            )
             .map(|anchor| anchor.char_index)
             .chain(
                 self.window_manager
@@ -26972,11 +27108,15 @@ impl Editor {
                     .filter(|entry| entry.buffer_id == buffer_id)
                     .map(|entry| entry.char_index),
             )
-            .map(|char_index| (char_index, buffer.char_idx_to_position(char_index)))
+            .map(|char_index| {
+                let position = self.marked_position(char_index);
+                let index = self.current_buffer().position_to_char_idx(position);
+                (char_index, (index, position))
+            })
             .collect::<HashMap<_, _>>();
         let update_fallback = |anchor: &mut EditAnchor| {
-            if let Some(position) = fallback_positions.get(&anchor.char_index) {
-                anchor.fallback = *position;
+            if let Some(place) = fallback_positions.get(&anchor.char_index) {
+                (anchor.char_index, anchor.fallback) = *place;
             }
         };
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
@@ -26986,19 +27126,20 @@ impl Editor {
             .values_mut()
             .filter(|anchor| anchor.buffer_id == buffer_id)
             .for_each(update_fallback);
-        self.special_marks
-            .iter_mut()
-            .filter(|((anchor_buffer_id, mark), _)| *anchor_buffer_id == buffer_id && *mark != '.')
-            .map(|(_, anchor)| anchor)
-            .for_each(update_fallback);
+        for (key, char_index, loses_line) in selected {
+            let position = self.selected_position(key.1, char_index, loses_line);
+            if let Some(anchor) = self.special_marks.get_mut(&key) {
+                anchor.fallback = position;
+            }
+        }
         for window in self.window_manager.windows_mut() {
             window
                 .jump_list_mut()
                 .positions_mut()
                 .filter(|entry| entry.buffer_id == buffer_id)
                 .for_each(|entry| {
-                    if let Some(position) = fallback_positions.get(&entry.char_index) {
-                        entry.fallback = *position;
+                    if let Some(place) = fallback_positions.get(&entry.char_index) {
+                        (entry.char_index, entry.fallback) = *place;
                     }
                 });
         }
@@ -27119,11 +27260,18 @@ impl Editor {
         } else {
             None
         };
+        let marked_text = self
+            .has_marks()
+            .then(|| self.current_buffer().contents_snapshot());
+        let mut marks = Vec::new();
         let Some(edit) =
             self.current_buffer_mut()
                 .replace_observing(range, new_text, |edit, before, after| {
                     if let Some(views) = &mut views {
                         views.observe(edit, before, after);
+                    }
+                    if marked_text.is_some() {
+                        marks = crate::editing::line_anchor_edits(edit.start_char, before, after);
                     }
                 })
         else {
@@ -27152,6 +27300,7 @@ impl Editor {
             self.rebase_felix_views(std::slice::from_ref(&edit));
         }
         self.update_anchors_for_edit(edit);
+        self.move_marks(&marks, marked_text);
         self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
     }
 
@@ -27811,11 +27960,20 @@ impl Editor {
         // continue from a revision that is no longer the current one.
         let resume = self.pause_edit_transaction();
         let mut siblings = self.track_views(FollowEdits::Siblings);
+        let marked_text = self
+            .has_marks()
+            .then(|| self.current_buffer().contents_snapshot());
+        let mut marks = Vec::new();
         let Some(replayed) =
             self.current_buffer_mut()
                 .replay_observing(direction, |edit, before, after| {
                     if let Some(views) = &mut siblings {
                         views.observe(edit, before, after);
+                    }
+                    if marked_text.is_some() {
+                        let edits =
+                            crate::editing::line_anchor_edits(edit.start_char, before, after);
+                        marks.extend(edits);
                     }
                 })
         else {
@@ -27842,6 +28000,7 @@ impl Editor {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
+        self.move_marks(&marks, marked_text);
         self.restore_cursor_snapshot(replayed.cursor);
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
@@ -30269,6 +30428,13 @@ impl Editor {
         } else {
             FollowEdits::Siblings
         };
+        let insertion = focused.then(|| self.insertion_places()).flatten();
+        let selection_start = self
+            .selection_start
+            .filter(|_| focused && self.selection.is_some());
+        let selection_start = selection_start.map(|start| {
+            TextPosition::new(start.y, self.grapheme_to_char_on_line(start.x, start.y))
+        });
         let resume = self.pause_edit_transaction();
         let mut views = self.track_views(scope);
         self.begin_transaction_with_origin(label, origin);
@@ -30282,10 +30448,29 @@ impl Editor {
             }
         }
         debug_assert_eq!(self.current_buffer().contents(), document.contents);
+        let insertion = insertion.zip(views.as_ref()).map(|(places, views)| {
+            let (before, after) = (&document.original_contents, &document.contents);
+            let hunks = crate::editing::line_hunks(before, after);
+            let mut lines = crate::editing::LineMap::new(before.as_str().into(), &hunks);
+            let buffer = self.current_buffer();
+            places
+                .without_removed_rows(&mut lines)
+                .map(|place| views.place(place, buffer))
+        });
+        let selection_start = selection_start
+            .zip(views.as_ref())
+            .map(|(start, views)| views.place(start, self.current_buffer()));
         self.adjust_views(views);
         if focused {
             // Redo and the final focus restore must use the same mapped position.
             self.check_bounds();
+            if let Some(start) = selection_start {
+                self.selection_start = Some(self.point_for_text_position(start));
+                self.update_selection();
+            }
+            if let Some(insertion) = insertion {
+                self.put_insertion(insertion);
+            }
             original_view.view = self.window().view();
         }
         let id = self.commit_transaction_id();
@@ -30324,9 +30509,8 @@ impl Editor {
     }
 
     fn select_buffer_for_edit(&mut self, index: usize) {
-        #[cfg(feature = "helix")]
-        if self.felix.edit_home.is_none() {
-            self.felix.edit_home = Some(self.current_buffer().id());
+        if self.edit_home.is_none() {
+            self.edit_home = Some(self.current_buffer().id());
         }
         self.remember_window_positions();
         self.buffer_manager.set_active_index_without_history(index);

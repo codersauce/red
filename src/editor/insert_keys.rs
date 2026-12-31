@@ -4,6 +4,8 @@
 //! the rows of a block insertion repeat what is left. Older text and registers with whole
 //! lines or blocks are edits of their own, which dot makes again at the new place.
 
+use std::ops::Range;
+
 use super::{
     file_vim::{actual_file_edit, vim_register},
     with_line_ending, Action, BoxFuture, Content, ContentKind, Editor, KeyAction, Mode,
@@ -12,8 +14,10 @@ use super::{
 use crate::{
     buffer::BufferId,
     config::EditingModel,
+    editing::LineMap,
     keyboard::{modal_key, types_character},
     tab_stops::TabStops,
+    undo::CursorSnapshot,
     unicode_utils::{display_width_with_tabs, trim_line_ending},
     window_types::WindowId,
 };
@@ -58,7 +62,91 @@ pub(super) struct InsertionStop {
     edited: bool,
 }
 
+/// What a running insertion remembers, before something else than the user edits its file.
+pub(super) struct InsertionPlaces {
+    pub(super) cursor: TextPosition,
+    /// Where the typed text starts, and where Ctrl-U and Ctrl-W stop.
+    entry: Option<TextPosition>,
+    start: Option<TextPosition>,
+    stop: Option<TextPosition>,
+    /// The text that each cursor has typed, if there are several.
+    cursors: Option<Vec<Range<TextPosition>>>,
+    /// Where further lines of a selection get the same text.
+    rows: Vec<TextPosition>,
+}
+
+impl InsertionPlaces {
+    pub(super) fn without_removed_rows(mut self, lines: &mut LineMap) -> Self {
+        self.rows.retain(|row| lines.line(row.line).is_some());
+        self
+    }
+
+    pub(super) fn map(self, place: impl Fn(TextPosition) -> TextPosition) -> Self {
+        Self {
+            cursor: place(self.cursor),
+            entry: self.entry.map(&place),
+            start: self.start.map(&place),
+            stop: self.stop.map(&place),
+            cursors: self.cursors.map(|cursors| {
+                cursors
+                    .into_iter()
+                    .map(|typed| place(typed.start)..place(typed.end))
+                    .collect()
+            }),
+            rows: self.rows.into_iter().map(&place).collect(),
+        }
+    }
+}
+
 impl Editor {
+    /// Call this before an edit that doesn't come from the insertion, such as one of an agent,
+    /// and [`Self::put_insertion`] after it.
+    pub(super) fn insertion_places(&self) -> Option<InsertionPlaces> {
+        let cursors = self.inserting_cursors();
+        let insertion = self
+            .insertion_stop
+            .filter(|insertion| insertion.buffer == self.current_buffer().id());
+        (self.is_insert() && (insertion.is_some() || cursors.is_some())).then(|| InsertionPlaces {
+            cursor: self.cursor_text_position(),
+            entry: self.typed_text_start(),
+            start: insertion.map(|insertion| insertion.start),
+            stop: insertion.map(|insertion| insertion.stop),
+            cursors,
+            rows: self
+                .pending_select_action
+                .iter()
+                .flat_map(|block| &block.rows)
+                .map(|row| TextPosition::new(row.y, self.grapheme_to_char_on_line(row.x, row.y)))
+                .collect(),
+        })
+    }
+
+    /// Goes on with the insertion at `places`, which fit the text as it is now.
+    pub(super) fn put_insertion(&mut self, places: InsertionPlaces) {
+        if let Some(cursors) = &places.cursors {
+            self.move_inserting_cursors(cursors);
+            return;
+        }
+        if let Some(insertion) = &mut self.insertion_stop {
+            insertion.start = places.start.unwrap_or(insertion.start);
+            insertion.stop = places.stop.unwrap_or(insertion.stop);
+        }
+        self.insert_entry_cursor = places.entry.map(|entry| {
+            let x = self.char_to_grapheme_on_line(entry.character, entry.line);
+            CursorSnapshot::new(x, entry.line, self.window().vtop)
+        });
+        if self.pending_select_action.is_some() {
+            let rows = places
+                .rows
+                .iter()
+                .map(|row| self.point_for_text_position(*row))
+                .collect();
+            if let Some(block) = &mut self.pending_select_action {
+                block.rows = rows;
+            }
+        }
+    }
+
     /// Notes that an insertion starts at the cursor.
     pub(super) fn start_insertion(&mut self) {
         let start = self.cursor_text_position();

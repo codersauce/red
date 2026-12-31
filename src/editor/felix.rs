@@ -132,9 +132,6 @@ pub(super) struct FelixHost {
     // A Felix plan already specifies the active selections. Map other views and
     // jumps once against the committed text, using edits in application order.
     pending_rebase: Option<Vec<AppliedTextEdit>>,
-    /// The document a window showed before a background edit temporarily
-    /// selected another buffer. Cleared when the original view is restored.
-    pub(super) edit_home: Option<BufferId>,
     registers: felix_core::Registers,
     pub(super) clipboard: Vec<String>,
     pub(super) primary_clipboard: Vec<String>,
@@ -818,7 +815,7 @@ impl Editor {
         }
         // Workspace edits can temporarily show another buffer in the window.
         // Only an edit to the document the user is viewing restarts Felix input.
-        if self.felix.edit_home.is_none_or(|home| home == id)
+        if self.edit_home.is_none_or(|home| home == id)
             && self
                 .window_manager
                 .active_window()

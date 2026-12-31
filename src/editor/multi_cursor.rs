@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, ops::Range};
 
 use crate::{
     buffer::BufferId,
@@ -44,6 +44,28 @@ impl<'a> Piece<'a> {
             chars: text.chars().count(),
         }
     }
+}
+
+/// Cursors that meet go on as one, which has typed what the last one did.
+fn join_cursors(
+    ranges: Vec<CharRange>,
+    typed: Vec<usize>,
+    active: usize,
+) -> (Vec<CharRange>, Vec<usize>, usize) {
+    let active = ranges[..=active]
+        .windows(2)
+        .filter(|pair| pair[0] != pair[1])
+        .count();
+    let mut cursors: Vec<_> = ranges.into_iter().zip(typed).collect();
+    cursors.dedup_by(|next, kept| {
+        let meet = next.0 == kept.0;
+        if meet {
+            kept.1 = next.1;
+        }
+        meet
+    });
+    let (ranges, typed) = cursors.into_iter().unzip();
+    (ranges, typed, active)
 }
 
 #[derive(Clone, Copy)]
@@ -311,6 +333,47 @@ impl Editor {
     pub(super) fn multi_cursor_is_inserting(&self) -> bool {
         self.current_multi_cursor()
             .is_some_and(|session| session.phase == MultiCursorPhase::Inserting)
+    }
+
+    /// The text that each of several cursors has typed. It ends at the cursor.
+    pub(super) fn inserting_cursors(&self) -> Option<Vec<Range<TextPosition>>> {
+        let buffer = self.current_buffer();
+        let session = self
+            .current_multi_cursor()
+            .filter(|session| session.phase == MultiCursorPhase::Inserting)?;
+        let typed = session.typed.iter().copied().chain(std::iter::repeat(0));
+        let cursors = session.selections.ranges().zip(typed);
+        Some(
+            cursors
+                .map(|(cursor, typed)| {
+                    let start = cursor.start.saturating_sub(typed);
+                    buffer.char_idx_to_position(start)..buffer.char_idx_to_position(cursor.start)
+                })
+                .collect(),
+        )
+    }
+
+    /// Goes on at the ends of `cursors` after something else than the user has edited the file.
+    pub(super) fn move_inserting_cursors(&mut self, cursors: &[Range<TextPosition>]) {
+        let buffer = self.current_buffer();
+        let revision = buffer.revision();
+        let (ranges, typed) = cursors
+            .iter()
+            .map(|typed| {
+                let start = buffer.position_to_char_idx(typed.start);
+                let end = buffer.position_to_char_idx(typed.end);
+                (CharRange::new(end, end), end.saturating_sub(start))
+            })
+            .unzip();
+        let Some(session) = &mut self.multi_cursor else {
+            return;
+        };
+        let (ranges, typed, active) =
+            join_cursors(ranges, typed, session.selections.active_index());
+        session.revision = revision;
+        session.typed = typed;
+        session.selections.replace_ranges(ranges, active);
+        self.move_to_active_multi_cursor(true);
     }
 
     pub(super) fn clear_multi_cursor(&mut self) {
@@ -1203,20 +1266,7 @@ impl Editor {
         }
         let mut active = selected;
         if matches!(placement, Placement::Insert) {
-            active = updated[..=selected]
-                .windows(2)
-                .filter(|p| p[0] != p[1])
-                .count();
-            let mut cursors: Vec<_> = updated.into_iter().zip(typed).collect();
-            // Cursors that meet go on as one, which has typed what the last one did.
-            cursors.dedup_by(|next, kept| {
-                let meet = next.0 == kept.0;
-                if meet {
-                    kept.1 = next.1;
-                }
-                meet
-            });
-            (updated, typed) = cursors.into_iter().unzip();
+            (updated, typed, active) = join_cursors(updated, typed, selected);
         }
         let revision = self.current_buffer().revision();
         let session = self

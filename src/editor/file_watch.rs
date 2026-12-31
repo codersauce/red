@@ -21,6 +21,8 @@ use crate::{
 use super::{Editor, RenderBuffer};
 
 const OPEN_FILE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Programs often empty a file before they write it again. Wait this long for the new text.
+const EMPTIED_FILE_WAIT: Duration = Duration::from_millis(750);
 
 struct NativeFileWatcher {
     worker: WatchWorker,
@@ -159,6 +161,10 @@ enum FileFingerprint {
 }
 
 impl FileFingerprint {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Present { len: 0, .. })
+    }
+
     fn capture(path: &Path) -> Self {
         let metadata = match std::fs::metadata(path) {
             Ok(metadata) => metadata,
@@ -188,6 +194,8 @@ impl FileFingerprint {
 struct TrackedFile {
     path: PathBuf,
     fingerprint: FileFingerprint,
+    /// When the file became empty, until its change is reported.
+    emptied: Option<Instant>,
 }
 
 /// Watches every named, non-scratch buffer regardless of workspace or LSP configuration.
@@ -224,6 +232,7 @@ impl OpenFileWatcher {
                 Some(tracked) => {
                     tracked.path.clone_from(path);
                     tracked.fingerprint = FileFingerprint::capture(path);
+                    tracked.emptied = None;
                 }
                 None => {
                     self.files.insert(
@@ -231,6 +240,7 @@ impl OpenFileWatcher {
                         TrackedFile {
                             path: path.clone(),
                             fingerprint: FileFingerprint::capture(path),
+                            emptied: None,
                         },
                     );
                 }
@@ -267,7 +277,20 @@ impl OpenFileWatcher {
                 if current != tracked.fingerprint {
                     changed.insert(*id);
                 }
+                if !current.is_empty() {
+                    tracked.emptied = None;
+                } else if !tracked.fingerprint.is_empty() {
+                    tracked.emptied = Some(Instant::now());
+                }
                 tracked.fingerprint = current;
+            }
+            if let Some(emptied) = tracked.emptied {
+                if emptied.elapsed() < EMPTIED_FILE_WAIT {
+                    changed.remove(id);
+                } else {
+                    tracked.emptied = None;
+                    changed.insert(*id);
+                }
             }
         }
 
@@ -301,6 +324,13 @@ impl OpenFileWatcher {
     #[cfg(test)]
     pub(super) fn force_poll(&mut self) {
         self.last_poll = Instant::now() - OPEN_FILE_POLL_INTERVAL;
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_for_emptied_files(&mut self) {
+        for file in self.files.values_mut() {
+            file.emptied = file.emptied.map(|emptied| emptied - EMPTIED_FILE_WAIT);
+        }
     }
 }
 
@@ -538,7 +568,9 @@ impl Editor {
         self.current_buffer_mut().mark_saved();
         self.resume_insert_transaction(resume_insert_transaction);
 
-        self.restore_active_view(original_view);
+        if index != original {
+            self.restore_active_view(original_view);
+        }
         self.notify_buffer_change(index, runtime).await?;
         self.plugin_registry
             .notify(
