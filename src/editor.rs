@@ -8135,6 +8135,31 @@ impl Editor {
         old_position != (self.window().cx, self.window().cy, self.window().vtop)
     }
 
+    /// Whether the window begins with the first row of the file.
+    fn shows_start(window: &crate::window::Window) -> bool {
+        window.vtop == 0 && window.skipcol == 0
+    }
+
+    /// The window from the start of the file, if its cursor is in view there.
+    fn view_from_start(&self, window: &crate::window::Window) -> Option<crate::window::Window> {
+        let line = window.cursor_line();
+        if line >= self.window_content_height(window) {
+            return None;
+        }
+        let mut window = window.clone();
+        (window.vtop, window.skipcol, window.cy) = (0, 0, line);
+        let text = self.buffer_manager.get(window.buffer_index)?.get(line);
+        let column = self.config.editing_model.source_column(
+            trim_line_ending(&text.unwrap_or_default()),
+            window.cx,
+            self.tab_stops_for_buffer_index(window.buffer_index),
+        );
+        let layout = self.layout_for_window(&window);
+        let mut rows = layout.rows.iter().filter(|row| row.line == line);
+        rows.any(|row| !window.wrap || row.contains_cursor_col(column))
+            .then_some(window)
+    }
+
     /// Whether the cursor's row stays in the window with this first line. Another row of a
     /// long wrapped line isn't enough.
     fn cursor_visible_from(&self, vtop: usize, buffer_line: usize) -> bool {
@@ -9047,6 +9072,7 @@ impl Editor {
         }
         let before = self.current_buffer().contents_snapshot();
         let mut lines = crate::editing::LineMap::new(before, hunks);
+        let shows_start = Self::shows_start(self.window());
         let insertion = self.insertion_places().and_then(|places| {
             let mut views = self.track_views(FollowEdits::All { inserting: true })?;
             views.observe_hunks(hunks);
@@ -9061,6 +9087,13 @@ impl Editor {
             let vtop = self.window().vtop.min(cursor.line);
             self.restore_cursor_snapshot(CursorSnapshot::new(x, cursor.line, vtop));
             self.put_insertion(places);
+        }
+        if shows_start && !Self::shows_start(self.window()) {
+            // New lines at the top come into view as long as the cursor stays in it.
+            if let Some(window) = self.view_from_start(self.window()) {
+                *self.window_mut() = window;
+                self.check_bounds();
+            }
         }
         let id = self.current_buffer().id();
         if self.edit_home.is_some_and(|home| home != id) {
@@ -16008,6 +16041,10 @@ impl Editor {
                 .special_marks
                 .get(&(buffer_id, '>'))
                 .ok_or_else(|| anyhow::anyhow!("last visual range is not set"))?;
+            anyhow::ensure!(
+                !self.is_past_text(start.char_index.min(end.char_index)),
+                "the lines of the last visual range are gone"
+            );
             (
                 start.fallback.line.min(end.fallback.line),
                 start.fallback.line.max(end.fallback.line),
@@ -26761,6 +26798,14 @@ impl Editor {
         }
     }
 
+    /// Whether a mark was in lines at the end of the file that are gone.
+    fn is_past_text(&self, char_index: usize) -> bool {
+        let text = self.current_buffer().contents_snapshot();
+        let position = self.current_buffer().char_idx_to_position(char_index);
+        position.line > self.last_navigable_line()
+            || position.character > 0 && char_index >= text.len_chars()
+    }
+
     /// The position of a mark. If the lines at the end of the file are gone, that is the last line.
     fn marked_position(&self, char_index: usize) -> TextPosition {
         let position = self.current_buffer().char_idx_to_position(char_index);
@@ -26899,9 +26944,22 @@ impl Editor {
     }
 
     fn adjust_views(&mut self, views: Option<TrackedViews>) {
-        if let Some(views) = views {
-            let buffer = self.buffer_manager.active_buffer().unwrap();
-            self.window_manager.adjust_views(buffer, views);
+        let Some(views) = views else {
+            return;
+        };
+        let windows = self.window_manager.windows();
+        let at_start: Vec<_> = windows.into_iter().map(Self::shows_start).collect();
+        let buffer = self.buffer_manager.active_buffer().unwrap();
+        self.window_manager.adjust_views(buffer, views);
+        for (index, _) in at_start.iter().enumerate().filter(|(_, start)| **start) {
+            let window = self.window_manager.windows()[index];
+            if Self::shows_start(window) {
+                continue;
+            }
+            // New lines at the top come into view as long as the cursor stays in it.
+            if let Some(view) = self.view_from_start(window) {
+                *self.window_manager.windows_mut()[index] = view;
+            }
         }
     }
 
@@ -27037,8 +27095,12 @@ impl Editor {
         self.special_marks
             .iter_mut()
             .filter(|((anchor_buffer_id, mark), _)| *anchor_buffer_id == buffer_id && *mark != '.')
-            .map(|(_, anchor)| anchor)
-            .for_each(update_fallback);
+            .for_each(|(_, anchor)| {
+                // It keeps its place past the end, which tells that the selected lines are gone.
+                if let Some((_, position)) = fallback_positions.get(&anchor.char_index) {
+                    anchor.fallback = *position;
+                }
+            });
         for window in self.window_manager.windows_mut() {
             window
                 .jump_list_mut()
@@ -30332,6 +30394,12 @@ impl Editor {
             FollowEdits::Siblings
         };
         let insertion = focused.then(|| self.insertion_places()).flatten();
+        let selection_start = self
+            .selection_start
+            .filter(|_| focused && self.selection.is_some());
+        let selection_start = selection_start.map(|start| {
+            TextPosition::new(start.y, self.grapheme_to_char_on_line(start.x, start.y))
+        });
         let resume = self.pause_edit_transaction();
         let mut views = self.track_views(scope);
         self.begin_transaction_with_origin(label, origin);
@@ -30354,10 +30422,17 @@ impl Editor {
                 .without_removed_rows(&mut lines)
                 .map(|place| views.place(place, buffer))
         });
+        let selection_start = selection_start
+            .zip(views.as_ref())
+            .map(|(start, views)| views.place(start, self.current_buffer()));
         self.adjust_views(views);
         if focused {
             // Redo and the final focus restore must use the same mapped position.
             self.check_bounds();
+            if let Some(start) = selection_start {
+                self.selection_start = Some(self.point_for_text_position(start));
+                self.update_selection();
+            }
             if let Some(insertion) = insertion {
                 self.put_insertion(insertion);
             }

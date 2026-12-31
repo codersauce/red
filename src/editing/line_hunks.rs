@@ -7,12 +7,15 @@
 //! and rendered as an ordinary unified diff.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     ops::Range,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use similar::{DiffTag, TextDiff};
+use similar::{
+    algorithms::{patience, Capture},
+    DiffOp, DiffTag, TextDiff,
+};
 
 use crate::{
     diff_ranges::{changed_ranges, op_ranges},
@@ -22,6 +25,10 @@ use crate::{
 /// Bounds diffing on very large or very different files; a timed-out diff is still
 /// correct, only less minimal.
 const DIFF_TIMEOUT: Duration = Duration::from_millis(250);
+/// Longer blocks are not compared word by word, so that this needs little memory.
+const MAX_WORD_DIFF_BYTES: usize = 4 * 1024 * 1024;
+/// In longer lines, only the words that a diff finds in the same order count.
+const MAX_LINE_WORDS: usize = 200;
 /// Longest line text a diff preview keeps, so a changed line in a minified or
 /// generated file does not copy the whole file into the preview.
 pub(crate) const MAX_DIFF_LINE_CHARS: usize = 1_000;
@@ -50,7 +57,23 @@ pub(crate) struct LineHunk {
 
 /// Returns the changed line runs from `before` to `after`, in document order.
 pub(crate) fn line_hunks(before: &str, after: &str) -> Vec<LineHunk> {
+    let old_lines: Vec<&str> = before.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = after.split_inclusive('\n').collect();
+    if before != after && !have_common_line(&old_lines, &new_lines) {
+        return vec![LineHunk {
+            old_lines: 0..old_lines.len(),
+            new_lines: 0..new_lines.len(),
+            old_chars: 0..before.chars().count(),
+            new_text: after.to_string(),
+        }];
+    }
     hunks_from_diff(&line_diff(before, after))
+}
+
+/// Whether any line is in both texts. Comparing long texts without one only takes time.
+fn have_common_line(old: &[&str], new: &[&str]) -> bool {
+    let new: HashSet<&str> = new.iter().copied().collect();
+    old.iter().any(|line| new.contains(line))
 }
 
 pub(crate) type LineDiff<'a> = TextDiff<'a, 'a, 'a, str>;
@@ -149,21 +172,8 @@ pub(crate) fn line_anchor_edits(start: usize, before: &str, after: &str) -> Vec<
     let mut changes = Vec::new();
     let mut cursor = before.chars();
     let mut offset = 0;
-    let deadline = std::time::Instant::now() + DIFF_TIMEOUT;
-    let new_lines: HashSet<&str> = after.split_inclusive('\n').collect();
-    let mut old_lines = before.split_inclusive('\n');
-    let hunks = if old_lines.any(|line| new_lines.contains(line)) {
-        line_hunks(before, after)
-    } else {
-        // Comparing long texts without a common line would only use up the time limit.
-        vec![LineHunk {
-            old_lines: 0..before.split_inclusive('\n').count(),
-            new_lines: 0..after.split_inclusive('\n').count(),
-            old_chars: 0..before.chars().count(),
-            new_text: after.to_string(),
-        }]
-    };
-    for hunk in hunks {
+    let deadline = Instant::now() + DIFF_TIMEOUT;
+    for hunk in line_hunks(before, after) {
         if hunk.old_chars.start > offset {
             cursor.nth(hunk.old_chars.start - offset - 1);
         }
@@ -227,37 +237,138 @@ fn split_line_ending(line: &str) -> (&str, &str) {
     line.split_at(text.len())
 }
 
-/// Pairs each old line with the new one that replaces it. Lines that only differ in the spaces
-/// around them belong together, and between those, lines at the same place.
-fn paired_lines<'a>(
-    old: &[&'a str],
-    new: &[&'a str],
-    deadline: std::time::Instant,
-) -> Vec<(Option<&'a str>, Option<&'a str>)> {
-    let trimmed = |lines: &[&'a str]| lines.iter().map(|line| line.trim()).collect::<Vec<_>>();
-    let (old_text, new_text) = (trimmed(old), trimmed(new));
-    let diff = TextDiff::configure()
-        .deadline(deadline)
-        .diff_slices(&old_text, &new_text);
-    let mut pairs = Vec::new();
-    let mut pair =
-        |old: Range<usize>, new: Range<usize>, old_lines: &[&'a str], new_lines: &[&'a str]| {
-            for index in 0..old.len().max(new.len()) {
-                pairs.push((
-                    old_lines[old.clone()].get(index).copied(),
-                    new_lines[new.clone()].get(index).copied(),
-                ));
-            }
-        };
-    let (mut old_at, mut new_at) = (0, 0);
-    for (tag, old_range, new_range) in op_ranges((0, 0), diff.ops()) {
-        if tag == DiffTag::Equal {
-            pair(old_at..old_range.start, new_at..new_range.start, old, new);
-            (old_at, new_at) = (old_range.end, new_range.end);
-            pair(old_range, new_range, old, new);
+/// The words of lines and the line that each is in. Signs such as `=` say little about a line.
+fn words<'a>(lines: &[&'a str]) -> (Vec<&'a str>, Vec<usize>) {
+    let words = lines.iter().enumerate().flat_map(|(row, line)| {
+        line.split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|word| !word.is_empty())
+            .map(move |word| (word, row))
+    });
+    words.unzip()
+}
+
+/// How many bytes the words that both lines have make up, in any order.
+fn shared_bytes(old: &[&str], new: &[&str]) -> usize {
+    let mut left: HashMap<&str, usize> = HashMap::new();
+    for word in old {
+        *left.entry(word).or_default() += 1;
+    }
+    let mut shared = 0;
+    for word in new {
+        if let Some(count) = left.get_mut(word).filter(|count| **count > 0) {
+            *count -= 1;
+            shared += word.len();
         }
     }
-    pair(old_at..old.len(), new_at..new.len(), old, new);
+    shared
+}
+
+/// The old and new lines that belong together by their words, in the order of both texts.
+/// Without time left there are none.
+fn similar_lines(old: &[&str], new: &[&str], deadline: Instant) -> Vec<(usize, usize)> {
+    let bytes: usize = old.iter().chain(new).map(|line| line.len()).sum();
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() || bytes > MAX_WORD_DIFF_BYTES {
+        return Vec::new();
+    }
+    let ((old_words, old_rows), (new_words, new_rows)) = (words(old), words(new));
+    // Words that are there only once come first, which is fast in long texts. The other half
+    // of the time is for comparing the lines themselves.
+    // `TextDiff` would also tidy up the result, which takes far too long with many matches.
+    let mut diff = Capture::new();
+    let until = Some(deadline - left / 2);
+    let (old_all, new_all) = (0..old_words.len(), 0..new_words.len());
+    let Ok(()) =
+        patience::diff_deadline(&mut diff, &old_words, old_all, &new_words, new_all, until);
+    let mut candidates = BTreeMap::new();
+    for op in diff.into_ops() {
+        if let DiffOp::Equal {
+            old_index,
+            new_index,
+            len,
+        } = op
+        {
+            for at in 0..len {
+                let pair = (old_rows[old_index + at], new_rows[new_index + at]);
+                *candidates.entry(pair).or_insert(0) += old_words[old_index + at].len();
+            }
+        }
+    }
+    let row = |rows: &[usize], row| {
+        rows.partition_point(|other| *other < row)..rows.partition_point(|other| *other <= row)
+    };
+    let mut pairs: Vec<((usize, usize), usize)> = Vec::new();
+    for (pair, mut shared) in candidates {
+        let (old, new) = (row(&old_rows, pair.0), row(&new_rows, pair.1));
+        if old.len().max(new.len()) <= MAX_LINE_WORDS {
+            shared = shared_bytes(&old_words[old], &new_words[new]);
+        }
+        match pairs.last_mut() {
+            Some((last, most)) if last.0 == pair.0 || last.1 == pair.1 => {
+                if shared > *most {
+                    (*last, *most) = (pair, shared);
+                }
+            }
+            _ => pairs.push((pair, shared)),
+        }
+    }
+    pairs.into_iter().map(|(pair, _)| pair).collect()
+}
+
+type LinePair<'a> = (Option<&'a str>, Option<&'a str>);
+
+/// Pairs the lines of a rewritten block: those that share the most words, and between them,
+/// lines at the same place.
+fn pair_rewritten<'a>(
+    old: &[&'a str],
+    new: &[&'a str],
+    deadline: Instant,
+    pairs: &mut Vec<LinePair<'a>>,
+) {
+    let similar = if old.len().max(new.len()) > 1 && !old.is_empty() && !new.is_empty() {
+        similar_lines(old, new, deadline)
+    } else {
+        Vec::new()
+    };
+    let (mut old_at, mut new_at) = (0, 0);
+    for (old_end, new_end) in similar.into_iter().chain([(old.len(), new.len())]) {
+        let (gone, added) = (&old[old_at..old_end], &new[new_at..new_end]);
+        for index in 0..gone.len().max(added.len()) {
+            pairs.push((gone.get(index).copied(), added.get(index).copied()));
+        }
+        if let (Some(old), Some(new)) = (old.get(old_end), new.get(new_end)) {
+            pairs.push((Some(old), Some(new)));
+        }
+        (old_at, new_at) = (old_end + 1, new_end + 1);
+    }
+}
+
+/// Pairs each old line with the new one that replaces it. Lines that only differ in the spaces
+/// around them belong together, and [`pair_rewritten`] pairs the others.
+fn paired_lines<'a>(old: &[&'a str], new: &[&'a str], deadline: Instant) -> Vec<LinePair<'a>> {
+    let trimmed = |lines: &[&'a str]| lines.iter().map(|line| line.trim()).collect::<Vec<_>>();
+    let (old_text, new_text) = (trimmed(old), trimmed(new));
+    if !have_common_line(&old_text, &new_text) {
+        let mut pairs = Vec::new();
+        pair_rewritten(old, new, deadline, &mut pairs);
+        return pairs;
+    }
+    let left = deadline.saturating_duration_since(Instant::now());
+    let diff = TextDiff::configure()
+        .deadline(deadline - left / 2)
+        .diff_slices(&old_text, &new_text);
+    let mut pairs = Vec::new();
+    let (mut old_at, mut new_at) = (0, 0);
+    for (tag, same_old, same_new) in op_ranges((0, 0), diff.ops()) {
+        if tag == DiffTag::Equal {
+            let (before, after) = (&old[old_at..same_old.start], &new[new_at..same_new.start]);
+            pair_rewritten(before, after, deadline, &mut pairs);
+            (old_at, new_at) = (same_old.end, same_new.end);
+            let same = old[same_old].iter().zip(&new[same_new]);
+            pairs.extend(same.map(|(old, new)| (Some(*old), Some(*new))));
+        }
+    }
+    pair_rewritten(&old[old_at..], &new[new_at..], deadline, &mut pairs);
     pairs
 }
 
@@ -314,7 +425,7 @@ impl<'a> LineMap<'a> {
             let new: Vec<&str> = hunk.new_text.split_inclusive('\n').collect();
             let mut next = hunk.new_lines.start;
             let mut lines = Vec::with_capacity(old.len());
-            let deadline = std::time::Instant::now() + DIFF_TIMEOUT;
+            let deadline = Instant::now() + DIFF_TIMEOUT;
             for (old, new) in paired_lines(&old, &new, deadline) {
                 if old.is_some() {
                     lines.push(new.map(|_| next));
@@ -649,6 +760,43 @@ mod tests {
         let (lines, _, total) = unified_diff(&line_diff(&before, &after), 2, 4);
         assert_eq!(lines.len(), 4);
         assert_eq!(total, 13, "the full length is kept when lines are cut");
+    }
+
+    /// The rows of the first and last pairs, if every line is rewritten and one is added on top.
+    fn rewritten(count: usize, deadline: Instant) -> Vec<(Option<usize>, Option<usize>)> {
+        let row = |row: usize| format!("let value_{row} = call({row});\n");
+        let old: Vec<String> = (0..count).map(row).collect();
+        let mut new = vec!["use other;\n".to_string()];
+        new.extend(old.iter().map(|line| line.replace("let", "const")));
+        let old: Vec<&str> = old.iter().map(String::as_str).collect();
+        let new: Vec<&str> = new.iter().map(String::as_str).collect();
+        let row_of = |lines: &[&str], line: Option<&str>| {
+            line.map(|line| lines.iter().position(|other| *other == line).unwrap())
+        };
+        let pairs = paired_lines(&old, &new, deadline);
+        let few = pairs.iter().take(50).chain(pairs.iter().rev().take(50));
+        few.map(|pair| (row_of(&old, pair.0), row_of(&new, pair.1)))
+            .collect()
+    }
+
+    #[test]
+    fn rewritten_lines_are_paired_by_their_words() {
+        // Long enough to notice when the time grows with the square of the number of lines.
+        for count in [3, 20_000] {
+            let pairs = rewritten(count, Instant::now() + Duration::from_secs(60));
+            assert!(pairs.contains(&(None, Some(0))), "{count}");
+            for (old, new) in pairs {
+                assert_eq!(new, Some(old.map_or(0, |old| old + 1)), "{count}");
+            }
+        }
+    }
+
+    #[test]
+    fn rewritten_lines_are_paired_by_place_without_time() {
+        let pairs = rewritten(3, Instant::now());
+        let expected = [(0, 0), (1, 1), (2, 2)].map(|(old, new)| (Some(old), Some(new)));
+        assert_eq!(pairs[..3], expected);
+        assert_eq!(pairs[3], (None, Some(3)));
     }
 }
 

@@ -1,6 +1,6 @@
 //! Marks and the last selection while something else than the user edits the file.
 
-use super::outside::{apply_from_server, change_on_disk, editor_on_disk, look_at_disk};
+use super::outside::{apply_from_server, change_on_disk, editor_on_disk, look_at_disk, SPLIT};
 use super::*;
 
 /// Lines that can be told apart, with some that cannot.
@@ -45,7 +45,7 @@ fn marked(editor: &Editor, mark: char) -> Option<String> {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum By {
+pub(super) enum By {
     /// A reload, a formatter or an agent.
     Lines,
     /// A server that names each changed line.
@@ -57,7 +57,7 @@ enum By {
 }
 
 /// Applies `after` in the way that `by` does.
-fn apply(editor: &mut Editor, by: By, after: &str) {
+pub(super) fn apply(editor: &mut Editor, by: By, after: &str) {
     let before = editor.current_buffer().contents();
     let hunks = crate::editing::line_hunks(&before, after);
     match by {
@@ -160,9 +160,44 @@ async fn marks_stay_on_their_lines_at_random() {
             if every {
                 lines.iter_mut().for_each(|line| line.insert(0, '\t'));
             }
+            if random.below(2) == 0 {
+                // Rewrites lines next to each other. Some go in between and others come.
+                let from = random.below(lines.len());
+                let count = 1 + random.below(lines.len() - from);
+                let mut block = Vec::new();
+                for old in lines.drain(from..from + count) {
+                    if random.below(4) == 0 {
+                        block.push(line(next));
+                        next += 1;
+                    }
+                    if random.below(5) > 0 {
+                        block.push(match random.below(3) {
+                            0 => format!("{old} + 1"),
+                            1 => old.replace(" = ", " = new "),
+                            _ => format!("  {old};"),
+                        });
+                    }
+                }
+                lines.splice(from..from, block);
+                if lines.is_empty() {
+                    lines.push(line(next));
+                    next += 1;
+                }
+            }
             let after = text(&lines, ["\n", ""][random.below(2)]);
             let by = [By::Lines, By::ServerLines, By::ServerText, By::Inline][random.below(4)];
+            let row = random.below(lines_of(&editor).len());
+            editor.move_to_text_position(TextPosition::new(row, 0));
+            let at = lines_of(&editor)[row].clone();
             apply(&mut editor, by, &after);
+            if !matches!(by, By::Inline) && lines.iter().any(|line| name(line) == name(&at)) {
+                let now = editor.cursor_text_position().line;
+                if name(&lines[now]) != name(&at) {
+                    let example = format!("seed {seed}: {at}\n  {before:?}\n  {after:?}");
+                    let key = format!("{by:?} cursor off its line");
+                    wrong.entry(key).or_insert((0, example)).0 += 1;
+                }
+            }
             for step in ["", "u", "<C-r>", "u", "<C-r>"] {
                 if before == after {
                     break;
@@ -208,7 +243,12 @@ async fn marks_stay_on_their_lines_at_random() {
             // Start again from where the marks are now.
             expected = marks
                 .iter()
-                .map(|mark| marked(&editor, *mark))
+                .map(|mark| {
+                    let at = editor.named_mark(*mark).unwrap().char_index;
+                    // The lines of the selection are gone, and with them its place.
+                    let gone = matches!(mark, '<' | '>') && editor.is_past_text(at);
+                    marked(&editor, *mark).filter(|_| !gone)
+                })
                 .map(|line| (line.as_deref().map(|line| name(line).to_string()), line))
                 .collect();
         }
@@ -297,7 +337,8 @@ async fn places_in_deleted_lines_at_the_end_lead_to_a_line() {
         for ending in ["\n", ""] {
             for (keys, expected) in [
                 ("'aix<Esc>", "a|xb"),
-                (":'<lt>,'>s/^/>/<CR>", "a|>b"),
+                // The selected lines are gone, and `b` was never selected.
+                (":'<lt>,'>s/^/>/<CR>", "a|b"),
                 ("gvd", "a"),
             ] {
                 let mut editor = editor("a\nb\nc\nd\n", (3, 0));
@@ -312,4 +353,42 @@ async fn places_in_deleted_lines_at_the_end_lead_to_a_line() {
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn marks_stay_on_their_lines_when_the_one_above_is_split() {
+    let (before, after) = SPLIT;
+    for by in [By::Lines, By::ServerLines, By::ServerText, By::Inline] {
+        let mut editor = editor(before, (0, 0));
+        type_keys(&mut editor, "majmbjmcjmdjmegg").await;
+        apply(&mut editor, by, after);
+        for step in ["", "u", "<C-r>"] {
+            type_keys(&mut editor, step).await;
+            let lines: Vec<_> = ('a'..='e')
+                .map(|mark| marked(&editor, mark).unwrap())
+                .map(|line| line.chars().take(7).collect::<String>())
+                .collect();
+            let expected = ["head", "let a =", "let b =", "let c =", "tail"];
+            assert_eq!(lines, expected, "{by:?} {step}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_range_covers_the_selected_lines_that_are_left() {
+    for by in [By::Lines, By::ServerLines, By::ServerText, By::Inline] {
+        for (keys, after, expected) in [
+            ("jVjj", "a\nb\n", "a|>b"),
+            ("jVj", "a\nc\nd\n", "a|>c|d"),
+            ("GV", "a\nb\nc\n", "a|b|c"),
+            ("GV", "a\nb\nc\nd\ne\n", "a|b|c|>d|e"),
+        ] {
+            let mut editor = editor("a\nb\nc\nd\n", (0, 0));
+            type_keys(&mut editor, keys).await;
+            type_keys(&mut editor, "<Esc>").await;
+            apply(&mut editor, by, after);
+            type_keys(&mut editor, ":'<lt>,'>s/^/>/<CR>").await;
+            assert_eq!(outcome(&editor).0, expected, "{by:?} {keys}");
+        }
+    }
 }

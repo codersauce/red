@@ -78,6 +78,10 @@ async fn an_insertion_goes_on_at_its_text() {
         ("one\ntwo\n", "jAxy<C-s>", "above\none\ntwoxy\n", "z<Esc>gg.", "abovexyz|one|twoxyz"),
         // Lines above the insertion can go, change and come at once.
         ("one\ntwo\nsix\n", "jjA", "ONE\nnew\nnew\nsix\n", "x<C-u>", "ONE|new|new|six"),
+        // So can lines right above it that are rewritten together with it.
+        ("one 1\ntwo 2\n", "jA", "new\npub one 1\npub two 2\n", "x", "new|pub one 1|pub two 2x"),
+        ("one 1\ntwo 2\n", "jA", "pub two 2\n", "x", "pub two 2x"),
+        ("one 1\ntwo 2\nsix 6\n", "jA", "pub two 2\npub six 6\nnew\n", "x", "pub two 2x|pub six 6|new"),
     ])
     .await;
 }
@@ -107,6 +111,13 @@ async fn the_cursor_marks_and_selections_stay_at_their_text() {
     check(&[
         ("one\ntwo\n", "j", "above\none\ntwo\n", "x", "above|one|wo"),
         ("a\nb c\nd\ne\nf\n", "jma", "above\na\nb c\nd\ne\nf\n", "'adl", "above|a| c|d|e|f"),
+        (
+            "first apple\nsecond pear\nthird plum\nfourth fig\n",
+            "jma",
+            "intro\nfirst red apple\nsecond red pear\nthird red plum\nfourth red fig\n",
+            "gg'ax",
+            "intro|first red apple|econd red pear|third red plum|fourth red fig",
+        ),
         ("a\nb c\nd\ne\nf\n", "jV<Esc>", "a\nb c\nd\nE\nf\n", "gvd", "a|d|E|f"),
         ("a\nb c\nd\ne\nf\n", "jV<Esc>", "a\nb c\nd\nE\nf\n", ":'<lt>,'>s/^/>/<CR>", "a|>b c|d|E|f"),
         ("a\nb\nc\nd\n", "jVj", "above\na\nb\nc\nd\n", "d", "above|a|d"),
@@ -314,4 +325,61 @@ async fn an_insertion_on_several_rows_goes_on_after_edits_of_a_language_server()
         type_keys(&mut editor, "X<Esc>").await;
         assert_eq!(outcome(&editor).0, expected, "{edits:?}");
     }
+}
+
+/// Every line, and the lines after a formatter split the first and changed the others.
+pub(super) const SPLIT: (&str, &str) = (
+    "head\nlet a = first(1)\nlet b = second(2)\nlet c = third(3)\ntail\n",
+    "head\nlet a = first(\n    1\n);\nlet b = second(2);\nlet c = third(3);\ntail\n",
+);
+
+#[tokio::test]
+async fn the_cursor_stays_on_its_line_when_the_one_above_is_split() {
+    let (before, after) = SPLIT;
+    let block = (5, before.len() - 5, &after[5..after.len() - 5]);
+    let whole = (0, before.len(), after);
+    for edit in [block, whole] {
+        for (keys, then, expected) in [
+            ("jj", "x", "et b = second(2);"),
+            ("jjj", "x", "et c = third(3);"),
+            ("jjA", "xy<C-u>z", "let b = second(2);z"),
+            ("jjjA", "z", "let c = third(3);z"),
+            ("jjjA", "z<Esc>u", "let c = third(3);"),
+        ] {
+            let mut editor = editor(before, (0, 0));
+            type_keys(&mut editor, keys).await;
+            apply_from_server(&mut editor, &[edit]);
+            type_keys(&mut editor, then).await;
+            let row = editor.cursor_text_position().line;
+            let line = editor.current_buffer().get(row).unwrap();
+            assert_eq!(line.trim_end(), expected, "{keys} {then}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_selection_stays_at_its_text_after_edits_of_a_language_server() {
+    let whole = (0, 8, "above\na\nb\nc\nd\n");
+    for edit in [(0, 0, "above\n"), whole] {
+        for (keys, then, expected) in [
+            ("jVj", "d", "above|a|d"),
+            ("jjVk", "d", "above|a|d"),
+            ("jV", "jd", "above|a|d"),
+            ("jvj", "d", "above|a||d"),
+            ("j<C-v>j", "d", "above|a|||d"),
+            ("jVj", "<Esc>gvd", "above|a|d"),
+        ] {
+            let mut editor = editor("a\nb\nc\nd\n", (0, 0));
+            type_keys(&mut editor, keys).await;
+            apply_from_server(&mut editor, &[edit]);
+            type_keys(&mut editor, then).await;
+            assert_eq!(outcome(&editor).0, expected, "{keys} {then}");
+        }
+    }
+    // On one line, both ends move by what comes before them.
+    let mut editor = editor("ab cd ef\n", (0, 3));
+    type_keys(&mut editor, "vl").await;
+    apply_from_server(&mut editor, &[(0, 0, "new ")]);
+    type_keys(&mut editor, "d").await;
+    assert_eq!(outcome(&editor).0, "new ab  ef");
 }
