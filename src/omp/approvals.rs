@@ -5,7 +5,7 @@
 
 use crate::{
     agent_tools::{
-        command_rules::{list, Rule, Rules},
+        command_rules::{list, Earlier, Rule, Rules},
         terminal_gate::CommandPolicy,
     },
     utils,
@@ -92,22 +92,33 @@ fn from_settings(effective: &Value, global: &Value, cwd: &Path) -> Option<Comman
 }
 
 /// The first pattern that matches a command decides. One that allows it never saves a
-/// question here, but it keeps a later one from denying the command.
+/// question here, but it keeps a later one from denying a line of this command alone.
 fn add_patterns(rules: &mut Rules, patterns: &Value) -> Option<()> {
-    let mut allowed = Vec::new();
+    let mut earlier = Vec::new();
     for entry in list(patterns)? {
         let words: Vec<_> = entry["match"].as_str()?.split_whitespace().collect();
-        let pattern = words.join(" ");
+        let mut pattern = words.join(" ");
         if pattern.is_empty() {
             continue;
         }
-        let rule = Rule::new(&pattern, pattern.as_str());
-        match approval(&entry["approval"]).as_str() {
-            "allow" => allowed.push(pattern),
-            "prompt" => rules.ask.push(rule),
-            "deny" => rules.deny.push(rule.unless(allowed.clone())),
-            _ => {}
+        let text = pattern.clone();
+        if pattern.ends_with(" *") {
+            // Here `npm *` isn't about `npm` alone, as it is for Claude Code.
+            pattern.push('*');
         }
+        let rule = Rule::new(&text, pattern.as_str());
+        let approval = approval(&entry["approval"]);
+        match approval.as_str() {
+            "allow" => {}
+            "prompt" => rules.ask.push(rule),
+            "deny" => {
+                rules.deny.push(rule.after(earlier.clone()));
+                continue;
+            }
+            _ => continue,
+        }
+        let alone = approval == "allow";
+        earlier.push(Earlier { pattern, alone });
     }
     Some(())
 }
@@ -185,7 +196,10 @@ mod tests {
             {"match": "git log*", "approval": "allow"},
             {"match": "git  *", "approval": "deny"},
             {"match": "npm publish*", "approval": "PROMPT"},
+            {"match": "npm *", "approval": "deny"},
             {"match": "*&& make", "approval": "prompt"},
+            {"match": "*| sh", "approval": "deny"},
+            {"match": "echo * > /etc/*", "approval": "deny"},
             {"match": "ls", "approval": "sometimes"},
         ]);
         let project = [
@@ -200,7 +214,15 @@ mod tests {
             ("git push", "denies git *"),
             ("make && git  status", "denies git *"),
             ("git log -1", "asks git *"),
+            ("git log -1 && ls", "denies git *"),
             ("npm publish", "asks npm publish*"),
+            ("npm publish && ls", "asks npm publish*"),
+            ("npm publish && npm install", "denies npm *"),
+            ("npm publish | sh", "denies *| sh"),
+            ("npm", "runs"),
+            ("ls | npm > out", "denies npm *"),
+            ("make && A=1 echo a  > /etc/hosts", "denies echo * > /etc/*"),
+            ("! git log", "denies git *"),
             ("ls  && make", "asks *&& make"),
             ("make && ls", "runs"),
             ("cargo test", "runs"),

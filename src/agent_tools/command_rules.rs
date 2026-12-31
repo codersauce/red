@@ -43,7 +43,8 @@ pub(crate) struct Rules {
     pub ask: Vec<Rule>,
     /// Paths that the agent may not use freely. It applies them to some commands too.
     pub files: Vec<String>,
-    /// A pattern can also match the whole line, and not only a command in it.
+    /// A pattern can also match a whole line of several commands, and a command together
+    /// with its redirects.
     pub whole_lines: bool,
 }
 
@@ -52,8 +53,15 @@ pub(crate) struct Rule {
     /// As in the settings.
     text: String,
     pattern: String,
-    /// Patterns that allow a command before this rule can deny it.
-    unless: Vec<String>,
+    /// Rules that come before this one and decide instead of it.
+    earlier: Vec<Earlier>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Earlier {
+    pub pattern: String,
+    /// It counts only for a line that is a single command.
+    pub alone: bool,
 }
 
 impl Rule {
@@ -61,17 +69,18 @@ impl Rule {
         Self {
             text: label(text, 128),
             pattern: pattern.into(),
-            unless: Vec::new(),
+            earlier: Vec::new(),
         }
     }
 
-    pub fn unless(self, unless: Vec<String>) -> Self {
-        Self { unless, ..self }
+    pub fn after(self, earlier: Vec<Earlier>) -> Self {
+        Self { earlier, ..self }
     }
 
-    fn yields_to_another(&self, command: &str) -> bool {
-        let mut others = self.unless.iter().map(|it| Self::new("", it.as_str()));
-        others.any(|other| other.matches(command))
+    fn comes_too_late(&self, command: &str, is_alone: bool) -> bool {
+        self.earlier.iter().any(|earlier| {
+            (is_alone || !earlier.alone) && Self::new("", earlier.pattern.as_str()).matches(command)
+        })
     }
 
     /// `*` stands for any text. Only one at the end, after a space, also for none at all.
@@ -242,10 +251,6 @@ impl Rules {
             // `((x=1))` runs no command, but `Bash(*)` is about it too.
             line.commands.push(script.trim().to_string());
         }
-        if self.whole_lines {
-            let words: Vec<_> = script.split_whitespace().collect();
-            line.commands.push(words.join(" "));
-        }
         let doubt = self.unclear
             || line.is_unclear
             || self.may_name_file(&line)
@@ -258,14 +263,33 @@ impl Rules {
         } else {
             Verdict::Clear
         };
+        if self.whole_lines {
+            line.commands.append(&mut line.redirected);
+        }
+        let is_alone = !doubt && !script.trim().contains(|c| "\n;&|()<>$`#!".contains(c));
         for command in &line.commands {
-            for rule in self.deny.iter().filter(|rule| rule.matches(command)) {
-                if !rule.yields_to_another(command) {
-                    return Verdict::Deny(rule.text.clone());
-                }
+            if let Some(rule) = self.ask.iter().find(|rule| rule.matches(command)) {
                 verdict = verdict.max(Verdict::Ask(rule.text.clone()));
             }
-            if let Some(rule) = self.ask.iter().find(|rule| rule.matches(command)) {
+            for rule in self.deny.iter().filter(|rule| rule.matches(command)) {
+                if !rule.comes_too_late(command, is_alone) {
+                    return Verdict::Deny(rule.text.clone());
+                }
+                if !matches!(verdict, Verdict::Ask(_)) {
+                    verdict = Verdict::Ask(rule.text.clone());
+                }
+            }
+        }
+        if self.whole_lines {
+            let words: Vec<_> = script.split_whitespace().collect();
+            let whole = words.join(" ");
+            let is_about_all = |rule: &&Rule| {
+                rule.matches(&whole) && !line.commands.iter().any(|it| rule.matches(it))
+            };
+            if let Some(rule) = self.deny.iter().find(is_about_all) {
+                return Verdict::Deny(rule.text.clone());
+            }
+            if let Some(rule) = self.ask.iter().find(is_about_all) {
                 verdict = verdict.max(Verdict::Ask(rule.text.clone()));
             }
         }
@@ -530,6 +554,8 @@ struct Line {
     /// Each command in every form that a rule can match: as written, without quotes, and
     /// without the wrappers and the folder in front of its name.
     commands: Vec<String>,
+    /// Commands with their redirects, as in `git log > file`.
+    redirected: Vec<String>,
     /// Words that could be files.
     arguments: Vec<String>,
     is_unclear: bool,
@@ -641,6 +667,26 @@ impl Line {
                         }
                     }
                     self.add(&words, depth);
+                }
+            }
+            "redirected_statement" => {
+                // In `a | b > file` the redirect stands around both, but it belongs to `b`.
+                let mut last = node.child_by_field_name("body");
+                while let Some(part) = last.filter(|part| part.kind() != "command") {
+                    let count = part.named_child_count();
+                    last = count
+                        .checked_sub(1)
+                        .and_then(|at| part.named_child(at as _));
+                }
+                if let Some(command) = last {
+                    let name = command.child_by_field_name("name").unwrap_or(command);
+                    for start in [command, name] {
+                        let text = &script[start.start_byte()..node.end_byte()];
+                        if self.spend(text.len(), depth) {
+                            let words: Vec<_> = text.split_whitespace().collect();
+                            self.redirected.push(words.join(" "));
+                        }
+                    }
                 }
             }
             "declaration_command" | "unset_command" | "test_command" => {
