@@ -413,7 +413,7 @@ plugin, move to it and press `Enter`. If you go on typing in your file, Flare wa
 remaining steps until you are back.
 
 Flare uses the agent you [configured](#agent-workflow): the current Sonnet with Claude Code,
-or the current Sol with Codex. To choose another model, set `flare_model` in your
+the current Sol with Codex, or the current oh-my-pi model. To choose another model, set `flare_model` in your
 `config.toml` and restart Red:
 
 ```toml
@@ -657,8 +657,9 @@ from either window returns to the diff.
 ## Agent workflow
 
 The Agent pane uses Codex CLI 0.144.1 or newer with a completed `codex login`,
-or Claude Code 2.1.322 or newer with a completed `claude auth login` and
-`agent.backend = "claude"`. Inline assist and commit messages require Codex.
+Claude Code 2.1.322 or newer with a completed `claude auth login` and
+`agent.backend = "claude"`, or oh-my-pi 19.8.16 or newer with
+`agent.backend = "omp"`. The first oh-my-pi session asks you to trust the workspace. Native tools then follow your oh-my-pi approval settings, and the default `yolo` runs commands without asking. Inline assist and commit messages require Codex.
 Run `red --agent-check` for an offline prerequisite report, or use
 `red --agent-check --strict` to return a non-zero status when setup is incomplete.
 

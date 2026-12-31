@@ -311,7 +311,7 @@ impl Editor {
         let saved = self.saved_session(&session_id, contract);
         // Selecting a closed conversation explicitly authorizes rejoining it.
         // Claude drops the old process and its entire event channel on close.
-        if saved.backend == BackendKind::Claude {
+        if matches!(saved.backend, BackendKind::Claude | BackendKind::Omp) {
             self.agent_manager.take_forgotten_conversation(&session_id);
         }
         self.restore_agent_session(

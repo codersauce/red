@@ -9742,6 +9742,119 @@ red.command { name = "AgentClose", run = function(ctx) ctx.agent.close_session("
     }
 
     #[tokio::test]
+    async fn bundled_agent_shows_the_name_and_session_lists_that_the_core_gives() {
+        use crate::{agent_backend::ids::BackendKind, editor::agent_pane_host::AgentPaneHost};
+        for (backend, labels) in [
+            (
+                BackendKind::Codex,
+                &["Red", "This workspace", "All Codex"][..],
+            ),
+            (BackendKind::Claude, &["Claude Code · Red sessions"]),
+            (BackendKind::Omp, &["oh-my-pi · This workspace"]),
+        ] {
+            drain_requests();
+            let mut runtime = Runtime::new();
+            runtime.load_bundled_plugin("agent").await.unwrap();
+            let snapshot = AgentPaneHost::new(backend).snapshot();
+            runtime
+                .notify("agent:pane_state", serde_json::to_value(&snapshot).unwrap())
+                .await
+                .unwrap();
+            runtime.execute_command("AgentSessions").await.unwrap();
+            let mut tabs = None;
+            while let Some(request) = ACTION_DISPATCHER.try_recv_request() {
+                match request {
+                    PluginRequest::GetConfig { request_id, .. } => {
+                        runtime
+                            .resolve_request(request_id, serde_json::json!({"value": "/workspace"}))
+                            .await
+                            .unwrap();
+                    }
+                    PluginRequest::EnterTextPanelContext { options, .. } => {
+                        assert_eq!(options.tab, options.tabs[0].id);
+                        tabs = Some(options.tabs);
+                    }
+                    _ => {}
+                }
+            }
+            let tabs = tabs.expect("the session browser opens");
+            let shown: Vec<_> = tabs.iter().map(|tab| tab.label.as_str()).collect();
+            assert_eq!(shown, labels);
+        }
+    }
+
+    #[tokio::test]
+    async fn bundled_agent_corrects_the_name_of_a_pane_restored_before_it_was_known() {
+        use crate::{agent_backend::ids::BackendKind, editor::agent_pane_host::AgentPaneHost};
+        drain_requests();
+        let mut runtime = Runtime::new();
+        runtime.load_bundled_plugin("agent").await.unwrap();
+        runtime
+            .notify(
+                "editor:panes_restore",
+                serde_json::json!({"panels": [{"id": "agent-conversation", "visible": true}]}),
+            )
+            .await
+            .unwrap();
+        drain_requests();
+        let snapshot = AgentPaneHost::new(BackendKind::Omp).snapshot();
+        runtime
+            .notify("agent:pane_state", serde_json::to_value(&snapshot).unwrap())
+            .await
+            .unwrap();
+        let title =
+            std::iter::from_fn(|| ACTION_DISPATCHER.try_recv_request()).find_map(|request| {
+                match request {
+                    PluginRequest::SetTextPanelHeaderDetail { detail, .. } => detail,
+                    _ => None,
+                }
+            });
+        assert_eq!(title.unwrap().text, "oh-my-pi");
+    }
+
+    /// The core describes the agent. A list in the plugin would miss the next one.
+    #[test]
+    fn bundled_agent_does_not_tell_agents_apart_itself() {
+        use crate::agent_backend::ids::BackendKind;
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("plugins/agent");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|it| it != "lua") {
+                continue;
+            }
+            checked += 1;
+            for line in std::fs::read_to_string(&path).unwrap().lines() {
+                let code = line.split("--").next().unwrap();
+                let names_one = BackendKind::all().any(|it| code.contains(it.name()));
+                let asks = code
+                    .split("pane.backend")
+                    .skip(1)
+                    .any(|rest| !rest.starts_with("_name"));
+                assert!(!names_one && !asks, "{}: {line}", path.display());
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn the_plugin_schema_lists_every_agent() {
+        use crate::agent_backend::ids::BackendKind;
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("host_api.json")).unwrap();
+        let kinds: Vec<_> = BackendKind::all()
+            .map(|kind| {
+                let id = serde_json::to_value(kind).unwrap();
+                format!("'{}'", id.as_str().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            schema["events"]["agent:pane_state"]["backend"],
+            kinds.join("|")
+        );
+    }
+
+    #[tokio::test]
     async fn bundled_agent_session_browser_cycles_scope_and_continues_in_the_same_pane() {
         drain_requests();
         let mut runtime = Runtime::new();

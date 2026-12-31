@@ -114,11 +114,22 @@ impl Editor {
                 return Ok(());
             }
         }
+        let cwd = get_workspace_path();
+        if !matches!(request, ModelQuery::Set { .. }) && self.models_wait_for_trust(&cwd) {
+            self.plugin_registry
+                .resolve_request(
+                    runtime,
+                    request_id,
+                    json!({"error": "Trust the workspace first"}),
+                )
+                .await?;
+            return Ok(());
+        }
         self.submit_agent_callback(
             runtime,
             request_id,
             CallbackKind::Model,
-            get_workspace_path(),
+            cwd,
             |agents, id| match request {
                 ModelQuery::ReadDefault { cwd } => agents.default_model(id, &cwd),
                 ModelQuery::List => agents.list_models(id),

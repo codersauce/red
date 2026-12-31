@@ -412,7 +412,7 @@ impl<H: ToolHost + Clone> AgentBackend for CodexBackend<H> {
         match saved.backend {
             BackendKind::Codex if saved.contract == Some(self.contract()) => Continuity::Rejoin,
             BackendKind::Codex => Continuity::Fork,
-            BackendKind::Claude => Continuity::Foreign,
+            BackendKind::Claude | BackendKind::Omp => Continuity::Foreign,
         }
     }
 

@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use crate::{agent_backend::ids::BackendKind, claude::launch};
+use crate::{agent_backend::ids::BackendKind, claude::launch, omp::launch as omp_launch};
 use serde::Serialize;
 
 use crate::{
@@ -168,6 +168,11 @@ pub fn run(config: &Config) -> AgentCheckReport {
             launch::MINIMUM_VERSION,
             "installed Claude Code (`claude auth login` or API credentials)",
         ),
+        BackendKind::Omp => (
+            config.agent.omp_command.as_deref().unwrap_or("omp"),
+            omp_launch::MINIMUM_VERSION,
+            "installed oh-my-pi (`omp`, then `/login`)",
+        ),
     };
     let command = command.to_string();
     if config.disable_ai {
@@ -197,6 +202,7 @@ pub fn run(config: &Config) -> AgentCheckReport {
         .as_deref()
         .is_some_and(|version| match backend {
             BackendKind::Claude => launch::supported(version),
+            BackendKind::Omp => omp_launch::supported(version),
             BackendKind::Codex => version
                 .split_whitespace()
                 .last()
@@ -234,7 +240,7 @@ pub fn run(config: &Config) -> AgentCheckReport {
                 .to_string(),
         );
     }
-    if backend == BackendKind::Claude {
+    if matches!(backend, BackendKind::Claude | BackendKind::Omp) {
         messages.push(if crate::utils::find_executable(codex).is_some(){
             "Inline assist and commit messages use a separate Codex CLI. Check it with -c agent.backend=codex.".into()
         }else{

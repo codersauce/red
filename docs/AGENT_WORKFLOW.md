@@ -1,8 +1,40 @@
 # Agent workflow and safety
 
-The Agent pane supports Codex and Claude Code. Choose the provider at startup.
-The models and conversation history belong to that provider. Both use the same
+The Agent pane supports Codex, Claude Code and oh-my-pi. Choose the provider at startup.
+The models and conversation history belong to that provider. They use the same
 Red editor tools and save decisions.
+
+## oh-my-pi
+
+Install oh-my-pi 19.8.16 or newer. Sign in and try it for one launch.
+
+```sh
+omp
+red --agent-check --strict -c agent.backend=omp
+red -c agent.backend=omp
+```
+
+To keep this choice, add the following settings to your Red `config.toml`
+and restart Red.
+
+```toml
+[agent]
+backend = "omp"
+# omp_command = "/absolute/path/to/omp"
+```
+
+`red --agent-check` checks the selected executable and version offline.
+Sign in by running `omp` and `/login`. Red starts `omp --mode rpc` and
+registers its editor tools on that process. oh-my-pi keeps its own tools and
+settings. Prefer the editor tools when a change should stay in Red's undo
+history. Native writes see saved files and sit outside that history.
+
+The first oh-my-pi session in a workspace asks you to trust that workspace. Red remembers the answer separately from Codex. Declining sends no prompt, and oh-my-pi is not started with the project's configuration before you accept.
+Native tools then follow your own oh-my-pi approval settings. The oh-my-pi default, `yolo`, runs commands without asking. When oh-my-pi does ask, Red shows its dialog. Allow once runs that call. Decline stops it. Commands show in Follow.
+Red's editor tools stay allowed, including when oh-my-pi would otherwise ask before `list_files`.
+
+Inline assist and generated Git commit messages still use Codex. Flare uses
+oh-my-pi when that is the configured backend.
 
 ## Claude Code
 
@@ -387,7 +419,9 @@ the conversation composer, and matching sessions appear newest first. The tabs
 under the search field choose the scope: **Red** lists Red sessions from this
 workspace, **This workspace** every Codex session started here, and **All
 Codex** every interactive Codex session. Press `Tab` or `Shift-Tab`, press
-`Alt-s` again, or click a tab to switch. Typing matches session titles and first
+`Alt-s` again, or click a tab to switch. Claude Code has only its Red sessions
+and oh-my-pi only the sessions of this workspace, so each shows a single tab.
+Typing matches session titles and first
 prompts right away, then searches conversation text, which Codex takes longer
 to do. Move between sessions with the arrow keys or `Ctrl-j` / `Ctrl-k`, press
 `Alt-p` to peek at the latest exchange, and press `Enter` to continue the
@@ -541,8 +575,8 @@ Red saves pictures from the clipboard in `agent-images` in its configuration
 directory. Pasting another one removes those older than 30 days, except pictures
 attached in the current session. Prompt history keeps the text of a message, not
 its pictures. A file that you attach by its path stays where
-it is. Codex reads the files itself. For Claude, Red sends the picture, and
-scales down one that is longer than 2,000 pixels. Several large pictures are
+it is. Codex reads the files itself. For Claude and oh-my-pi, Red sends the picture,
+and scales down one that is longer than 2,000 pixels. Several large pictures are
 scaled down further to fit into one message, and the message names any that still
 find no room.
 

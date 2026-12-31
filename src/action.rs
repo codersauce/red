@@ -263,9 +263,9 @@ pub enum Action {
     RevertTransaction(String),
     /// The user's answer about an agent edit to a buffer with unsaved changes.
     AgentUnsavedEditChoice(AgentUnsavedChoice),
-    /// Bound to a pending thread start, never available to config or plugins.
+    /// Bound to a pending agent start, never available to config or plugins.
     #[serde(skip)]
-    ConfirmCodexWorkspace {
+    ConfirmAgentWorkspace {
         id: uuid::Uuid,
         allow: bool,
     },

@@ -71,6 +71,7 @@ pub mod markdown_outline;
 pub mod matchit;
 mod mermaid;
 pub mod notification;
+mod omp;
 pub mod onboarding;
 mod perf;
 pub mod plugin;

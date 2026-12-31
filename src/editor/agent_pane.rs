@@ -56,6 +56,10 @@ pub struct AgentPanePrompt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AgentPaneSnapshot {
     pub backend: crate::agent_backend::ids::BackendKind,
+    /// What the pane calls the agent, so that the plugin needs no list of them.
+    pub backend_name: &'static str,
+    /// The tabs of the session browser.
+    pub session_scopes: &'static [crate::agent_backend::types::SessionScope],
     pub phase: AgentPanePhase,
     pub session_id: Option<String>,
     pub turn_id: Option<String>,
@@ -203,6 +207,8 @@ impl AgentPaneLifecycle {
     pub fn snapshot(&self) -> AgentPaneSnapshot {
         AgentPaneSnapshot {
             backend: self.backend,
+            backend_name: self.backend.name(),
+            session_scopes: self.backend.session_scopes(),
             phase: self.phase,
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
