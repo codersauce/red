@@ -13,7 +13,7 @@ type Change = (
 );
 
 /// An editor on a file of its own, so that another program can change it. `Ctrl-s` saves.
-async fn editor_on_disk(text: &str) -> (tempfile::TempDir, Editor) {
+pub(super) async fn editor_on_disk(text: &str) -> (tempfile::TempDir, Editor) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("file.txt");
     std::fs::write(&path, text).unwrap();
@@ -25,7 +25,7 @@ async fn editor_on_disk(text: &str) -> (tempfile::TempDir, Editor) {
     (directory, editor)
 }
 
-async fn look_at_disk(editor: &mut Editor) {
+pub(super) async fn look_at_disk(editor: &mut Editor) {
     editor.open_file_watcher.force_poll();
     let mut frame = RenderBuffer::new(80, 24, &crate::theme::Style::default());
     editor
@@ -34,7 +34,7 @@ async fn look_at_disk(editor: &mut Editor) {
         .unwrap();
 }
 
-async fn change_on_disk(editor: &mut Editor, text: &str) {
+pub(super) async fn change_on_disk(editor: &mut Editor, text: &str) {
     look_at_disk(editor).await;
     let path = editor.current_buffer().file.clone().unwrap();
     std::fs::write(path, text).unwrap();
@@ -213,7 +213,7 @@ async fn an_insertion_goes_on_after_a_formatter_on_save() {
 }
 
 /// Applies edits of a language server, each with its first and last character.
-fn apply_from_server(editor: &mut Editor, edits: &[(usize, usize, &str)]) {
+pub(super) fn apply_from_server(editor: &mut Editor, edits: &[(usize, usize, &str)]) {
     let before = editor.current_buffer().contents();
     let mut after = before.clone();
     for (start, end, text) in edits.iter().rev() {

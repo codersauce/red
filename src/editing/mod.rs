@@ -38,8 +38,9 @@ mod reflow;
 mod textarea;
 
 pub(crate) use line_hunks::{
-    anchor_edits, changed_span, hunks_from_diff, line_after, line_diff, line_hunks, map_line,
-    preview_line_text, unified_diff, DiffLine, DiffLineKind, DiffStat, LineDiff, LineHunk,
+    anchor_edits, changed_span, hunks_from_diff, line_after, line_anchor_edits, line_diff,
+    line_hunks, map_line, preview_line_text, unified_diff, AnchorEdit, DiffLine, DiffLineKind,
+    DiffStat, LineDiff, LineHunk,
 };
 pub use motion::{CharacterMotion, MotionResolver, TextObjectKind, TextObjectScope};
 pub(crate) use multi_selection::{CharRange, SelectionSet};

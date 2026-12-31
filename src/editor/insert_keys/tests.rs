@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod outside;
+mod outside_marks;
 
 /// The text that most cases start from.
 const TEXT: &str = "above word\nfoo bar baz\nbelow text qq\n";

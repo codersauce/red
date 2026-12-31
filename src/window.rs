@@ -883,6 +883,29 @@ impl TrackedViews {
         Some(buffer.contents_snapshot().char_to_line(start))
     }
 
+    /// Observes the edits that replace `hunks`.
+    pub(crate) fn observe_hunks(&mut self, hunks: &[crate::editing::LineHunk]) {
+        for hunk in hunks.iter().rev() {
+            let old = self.before.slice(hunk.old_chars.clone()).to_string();
+            let edit = AppliedTextEdit {
+                start_char: hunk.old_chars.start,
+                end_char: hunk.old_chars.end,
+                new_char_len: hunk.new_text.chars().count(),
+            };
+            self.observe(edit, &old, &hunk.new_text);
+        }
+    }
+
+    /// Like [`Self::place`], but text that is added right at `place` comes after it.
+    pub(crate) fn place_before_added(&self, place: TextPosition, buffer: &Buffer) -> TextPosition {
+        if place.character == 0 {
+            return self.place(place, buffer);
+        }
+        let line = place.line.min(self.before.len_lines() - 1);
+        let at = self.before.line_to_char(line) + place.character;
+        buffer.char_idx_to_position(self.offset(at).min(self.offset(at - 1) + 1))
+    }
+
     /// Where the text at `place` is now.
     pub(crate) fn place(&self, place: TextPosition, buffer: &Buffer) -> TextPosition {
         if let Some(line) = self.shifted_line(place.line, buffer) {

@@ -1065,6 +1065,12 @@ impl EditAnchor {
     fn apply(&mut self, edit: AppliedTextEdit) {
         self.char_index = edit.transform(self.char_index, self.affinity);
     }
+
+    fn follow(&mut self, edits: &[crate::editing::AnchorEdit]) {
+        for (edit, side) in edits {
+            self.char_index = edit.transform(self.char_index, side.unwrap_or(self.affinity));
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9039,9 +9045,21 @@ impl Editor {
         if hunks.is_empty() {
             return;
         }
-        let insertion = self.insertion_places();
+        let insertion = self.insertion_places().and_then(|places| {
+            let mut views = self.track_views(FollowEdits::All { inserting: true })?;
+            views.observe_hunks(hunks);
+            Some((places, views))
+        });
         self.replace_line_hunks(hunks);
-        self.move_insertion(insertion, hunks);
+        if let Some((places, views)) = insertion {
+            let buffer = self.current_buffer();
+            let places = places.map(|place| views.place_before_added(place, buffer));
+            let cursor = places.cursor;
+            let x = self.char_to_grapheme_on_line(cursor.character, cursor.line);
+            let vtop = self.window().vtop.min(cursor.line);
+            self.restore_cursor_snapshot(CursorSnapshot::new(x, cursor.line, vtop));
+            self.put_insertion(places, hunks);
+        }
         let id = self.current_buffer().id();
         if self.edit_home.is_some_and(|home| home != id) {
             // The selection belongs to the file in front.
@@ -20065,9 +20083,7 @@ impl Editor {
                         if index != self.buffer_manager.active_index() {
                             self.set_current_buffer(buffer, index).await?;
                         }
-                        anchor.fallback = self
-                            .current_buffer()
-                            .char_idx_to_position(anchor.char_index);
+                        anchor.fallback = self.marked_position(anchor.char_index);
                     } else if mark.is_ascii_uppercase() {
                         let Some(file) = anchor.file.clone() else {
                             self.set_legacy_message(Some(format!(
@@ -25711,12 +25727,8 @@ impl Editor {
             let saved = self.last_visual_selections.get(&buffer_id).copied()?;
             let start = self.special_marks.get(&(buffer_id, '<'))?;
             let end = self.special_marks.get(&(buffer_id, '>'))?;
-            let start = self.point_for_text_position(
-                self.current_buffer().char_idx_to_position(start.char_index),
-            );
-            let end = self.point_for_text_position(
-                self.current_buffer().char_idx_to_position(end.char_index),
-            );
+            let start = self.point_for_text_position(self.marked_position(start.char_index));
+            let end = self.point_for_text_position(self.marked_position(end.char_index));
             Some((saved.mode, Rect::new(start.x, start.y, end.x, end.y)))
         });
         let Some((mode, selection)) = selection else {
@@ -26744,6 +26756,16 @@ impl Editor {
         }
     }
 
+    /// The position of a mark. If the lines at the end of the file are gone, that is the last line.
+    fn marked_position(&self, char_index: usize) -> TextPosition {
+        let position = self.current_buffer().char_idx_to_position(char_index);
+        let last = self.last_navigable_line();
+        if position.line > last {
+            return TextPosition::new(last, 0);
+        }
+        position
+    }
+
     fn cursor_anchor(&self, affinity: AnchorAffinity) -> EditAnchor {
         let char_index = self
             .current_buffer()
@@ -26836,12 +26858,8 @@ impl Editor {
             self.capture_last_visual_selection();
         }
 
-        let start_position = self
-            .current_buffer()
-            .char_idx_to_position(start_anchor.char_index);
-        let end_position = self
-            .current_buffer()
-            .char_idx_to_position(end_anchor.char_index);
+        let start_position = self.marked_position(start_anchor.char_index);
+        let end_position = self.marked_position(end_anchor.char_index);
         let start = self.point_for_text_position(start_position);
         let end = self.point_for_text_position(end_position);
         let (anchor, cursor) = if selection.anchor_at_start {
@@ -26903,9 +26921,12 @@ impl Editor {
             }
             self.refresh_history_annotation_states();
         }
+    }
 
-        let has_marks = self
-            .local_marks
+    /// Whether the current file has marks or jumps, except for the last change.
+    fn has_marks(&self) -> bool {
+        let buffer_id = self.current_buffer().id();
+        self.local_marks
             .get(&buffer_id)
             .is_some_and(|marks| !marks.is_empty())
             || self
@@ -26921,26 +26942,30 @@ impl Editor {
                     .jump_list
                     .positions()
                     .any(|entry| entry.buffer_id == buffer_id)
-            });
+            })
+    }
+
+    /// Moves marks and jumps along with `edits`.
+    fn move_marks(&mut self, edits: &[crate::editing::AnchorEdit]) {
         // Every caller replaces the last-change mark immediately after this
         // method, so its old anchor never needs an intermediate transformation.
-        if !has_marks {
+        if edits.is_empty() {
             return;
         }
-
+        let buffer_id = self.current_buffer().id();
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
             for anchor in marks.values_mut() {
-                (anchor).apply(edit);
+                anchor.follow(edits);
             }
         }
         for anchor in self.global_marks.values_mut() {
             if anchor.buffer_id == buffer_id {
-                (anchor).apply(edit);
+                anchor.follow(edits);
             }
         }
         for ((anchor_buffer_id, mark), anchor) in &mut self.special_marks {
             if *anchor_buffer_id == buffer_id && *mark != '.' {
-                (anchor).apply(edit);
+                anchor.follow(edits);
             }
         }
         for window in self.window_manager.windows_mut() {
@@ -26953,13 +26978,12 @@ impl Editor {
                         fallback: entry.fallback,
                         affinity: AnchorAffinity::Right,
                     };
-                    anchor.apply(edit);
+                    anchor.follow(edits);
                     entry.char_index = anchor.char_index;
                 }
             }
         }
 
-        let buffer = self.current_buffer();
         let fallback_positions = self
             .local_marks
             .get(&buffer_id)
@@ -26987,11 +27011,15 @@ impl Editor {
                     .filter(|entry| entry.buffer_id == buffer_id)
                     .map(|entry| entry.char_index),
             )
-            .map(|char_index| (char_index, buffer.char_idx_to_position(char_index)))
+            .map(|char_index| {
+                let position = self.marked_position(char_index);
+                let index = self.current_buffer().position_to_char_idx(position);
+                (char_index, (index, position))
+            })
             .collect::<HashMap<_, _>>();
         let update_fallback = |anchor: &mut EditAnchor| {
-            if let Some(position) = fallback_positions.get(&anchor.char_index) {
-                anchor.fallback = *position;
+            if let Some(place) = fallback_positions.get(&anchor.char_index) {
+                (anchor.char_index, anchor.fallback) = *place;
             }
         };
         if let Some(marks) = self.local_marks.get_mut(&buffer_id) {
@@ -27012,8 +27040,8 @@ impl Editor {
                 .positions_mut()
                 .filter(|entry| entry.buffer_id == buffer_id)
                 .for_each(|entry| {
-                    if let Some(position) = fallback_positions.get(&entry.char_index) {
-                        entry.fallback = *position;
+                    if let Some(place) = fallback_positions.get(&entry.char_index) {
+                        (entry.char_index, entry.fallback) = *place;
                     }
                 });
         }
@@ -27134,11 +27162,16 @@ impl Editor {
         } else {
             None
         };
+        let has_marks = self.has_marks();
+        let mut marks = Vec::new();
         let Some(edit) =
             self.current_buffer_mut()
                 .replace_observing(range, new_text, |edit, before, after| {
                     if let Some(views) = &mut views {
                         views.observe(edit, before, after);
+                    }
+                    if has_marks {
+                        marks = crate::editing::line_anchor_edits(edit.start_char, before, after);
                     }
                 })
         else {
@@ -27167,6 +27200,7 @@ impl Editor {
             self.rebase_felix_views(std::slice::from_ref(&edit));
         }
         self.update_anchors_for_edit(edit);
+        self.move_marks(&marks);
         self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
     }
 
@@ -27826,11 +27860,18 @@ impl Editor {
         // continue from a revision that is no longer the current one.
         let resume = self.pause_edit_transaction();
         let mut siblings = self.track_views(FollowEdits::Siblings);
+        let has_marks = self.has_marks();
+        let mut marks = Vec::new();
         let Some(replayed) =
             self.current_buffer_mut()
                 .replay_observing(direction, |edit, before, after| {
                     if let Some(views) = &mut siblings {
                         views.observe(edit, before, after);
+                    }
+                    if has_marks {
+                        let edits =
+                            crate::editing::line_anchor_edits(edit.start_char, before, after);
+                        marks.extend(edits);
                     }
                 })
         else {
@@ -27857,6 +27898,7 @@ impl Editor {
             self.update_anchors_for_edit(edit);
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
+        self.move_marks(&marks);
         self.restore_cursor_snapshot(replayed.cursor);
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {

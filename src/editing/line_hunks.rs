@@ -6,11 +6,14 @@
 //! change to the lines that actually differ, so an edit can be applied hunk by hunk
 //! and rendered as an ordinary unified diff.
 
-use std::{ops::Range, time::Duration};
+use std::{collections::HashSet, ops::Range, time::Duration};
 
 use similar::{DiffTag, TextDiff};
 
-use crate::diff_ranges::{changed_ranges, op_ranges};
+use crate::{
+    diff_ranges::{changed_ranges, op_ranges},
+    undo::AnchorAffinity,
+};
 
 /// Bounds diffing on very large or very different files; a timed-out diff is still
 /// correct, only less minimal.
@@ -110,6 +113,10 @@ pub(crate) fn changed_span(before: &str, after: &str) -> Option<crate::undo::App
     })
 }
 
+/// A small edit for moving places in the text, and the side of it that every place right there
+/// goes to. Without one, the place decides.
+pub(crate) type AnchorEdit = (crate::undo::AppliedTextEdit, Option<AnchorAffinity>);
+
 /// Reduce a replacement to localized scalar edits for view anchors. The
 /// returned edits run backwards so every start offset uses the preimage.
 pub(crate) fn anchor_edits(
@@ -117,12 +124,42 @@ pub(crate) fn anchor_edits(
     before: &str,
     after: &str,
 ) -> Vec<crate::undo::AppliedTextEdit> {
-    use crate::undo::AppliedTextEdit;
+    let edits = line_anchor_edits(start, before, after);
+    edits.into_iter().map(|(edit, _)| edit).collect()
+}
+
+/// Like [`anchor_edits`]. A rewritten line is only compared with the line that replaces it, so
+/// a place in it stays on that line.
+pub(crate) fn line_anchor_edits(start: usize, before: &str, after: &str) -> Vec<AnchorEdit> {
+    let edit = |start_char, len, new_char_len| crate::undo::AppliedTextEdit {
+        start_char,
+        end_char: start_char + len,
+        new_char_len,
+    };
+    if before.is_empty() || after.is_empty() {
+        let (old, new) = (before.chars().count(), after.chars().count());
+        // Whole lines push down what is at their start.
+        let side = after.ends_with('\n').then_some(AnchorAffinity::Right);
+        return vec![(edit(start, old, new), side)];
+    }
     let mut changes = Vec::new();
     let mut cursor = before.chars();
     let mut offset = 0;
     let deadline = std::time::Instant::now() + DIFF_TIMEOUT;
-    for hunk in line_hunks(before, after) {
+    let new_lines: HashSet<&str> = after.split_inclusive('\n').collect();
+    let mut old_lines = before.split_inclusive('\n');
+    let hunks = if old_lines.any(|line| new_lines.contains(line)) {
+        line_hunks(before, after)
+    } else {
+        // Comparing long texts without a common line would only use up the time limit.
+        vec![LineHunk {
+            old_lines: 0..before.split_inclusive('\n').count(),
+            new_lines: 0..after.split_inclusive('\n').count(),
+            old_chars: 0..before.chars().count(),
+            new_text: after.to_string(),
+        }]
+    };
+    for hunk in hunks {
         if hunk.old_chars.start > offset {
             cursor.nth(hunk.old_chars.start - offset - 1);
         }
@@ -132,29 +169,92 @@ pub(crate) fn anchor_edits(
         }
         let old = &old[..old.len() - cursor.as_str().len()];
         offset = hunk.old_chars.end;
-        let base = start + hunk.old_chars.start;
-        // Bound character-level diff storage on large replacements.
-        if old.len().max(hunk.new_text.len()) > 64 * 1024 {
-            if let Some(mut edit) = changed_span(old, &hunk.new_text) {
-                edit.start_char += base;
-                edit.end_char += base;
-                changes.push(edit);
+        let mut at = start + hunk.old_chars.start;
+        let mut side = AnchorAffinity::Right;
+
+        let old: Vec<&str> = old.split_inclusive('\n').collect();
+        let new: Vec<&str> = hunk.new_text.split_inclusive('\n').collect();
+        for (old, new) in paired_lines(&old, &new, deadline) {
+            let (Some(old), Some(new)) = (old, new) else {
+                let count = |line: Option<&str>| line.map_or(0, |line| line.chars().count());
+                changes.push((edit(at, count(old), count(new)), new.map(|_| side)));
+                at += count(old);
+                continue;
+            };
+            let (old, old_ending) = split_line_ending(old);
+            let (new, new_ending) = split_line_ending(new);
+            // Bound character-level diff storage on large replacements.
+            if old.len().max(new.len()) > 64 * 1024 {
+                if let Some(mut span) = changed_span(old, new) {
+                    span.start_char += at;
+                    span.end_char += at;
+                    changes.push((span, None));
+                }
+            } else if old != new {
+                let diff = TextDiff::configure()
+                    .deadline(deadline)
+                    .diff_chars(old, new);
+                for (old, new) in changed_ranges(diff.ops()) {
+                    changes.push((edit(at + old.start, old.len(), new.len()), None));
+                }
             }
-            continue;
-        }
-        let diff = TextDiff::configure()
-            .deadline(deadline)
-            .diff_chars(old, hunk.new_text.as_str());
-        for (old, new) in changed_ranges(diff.ops()) {
-            changes.push(AppliedTextEdit {
-                start_char: base + old.start,
-                end_char: base + old.end,
-                new_char_len: new.len(),
-            });
+            at += old.chars().count();
+            if old_ending != new_ending {
+                let ending = edit(at, old_ending.len(), new_ending.len());
+                changes.push((ending, Some(AnchorAffinity::Left)));
+            }
+            if old_ending.is_empty() {
+                // This was the last line. More lines come after everything in it.
+                side = AnchorAffinity::Left;
+            }
+            at += old_ending.len();
         }
     }
     changes.reverse();
     changes
+}
+
+fn split_line_ending(line: &str) -> (&str, &str) {
+    let text = line.strip_suffix('\n').unwrap_or(line);
+    let text = text
+        .strip_suffix('\r')
+        .filter(|_| text.len() < line.len())
+        .unwrap_or(text);
+    line.split_at(text.len())
+}
+
+/// Pairs each old line with the new one that replaces it. Lines that only differ in the spaces
+/// around them belong together, and between those, lines at the same place.
+fn paired_lines<'a>(
+    old: &[&'a str],
+    new: &[&'a str],
+    deadline: std::time::Instant,
+) -> Vec<(Option<&'a str>, Option<&'a str>)> {
+    let trimmed = |lines: &[&'a str]| lines.iter().map(|line| line.trim()).collect::<Vec<_>>();
+    let (old_text, new_text) = (trimmed(old), trimmed(new));
+    let diff = TextDiff::configure()
+        .deadline(deadline)
+        .diff_slices(&old_text, &new_text);
+    let mut pairs = Vec::new();
+    let mut pair =
+        |old: Range<usize>, new: Range<usize>, old_lines: &[&'a str], new_lines: &[&'a str]| {
+            for index in 0..old.len().max(new.len()) {
+                pairs.push((
+                    old_lines[old.clone()].get(index).copied(),
+                    new_lines[new.clone()].get(index).copied(),
+                ));
+            }
+        };
+    let (mut old_at, mut new_at) = (0, 0);
+    for (tag, old_range, new_range) in op_ranges((0, 0), diff.ops()) {
+        if tag == DiffTag::Equal {
+            pair(old_at..old_range.start, new_at..new_range.start, old, new);
+            (old_at, new_at) = (old_range.end, new_range.end);
+            pair(old_range, new_range, old, new);
+        }
+    }
+    pair(old_at..old.len(), new_at..new.len(), old, new);
+    pairs
 }
 
 /// Where a line of the old document ends up after the hunks are applied. A line
