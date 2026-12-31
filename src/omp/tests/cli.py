@@ -14,6 +14,16 @@ if args == ["--version"]:
     print(version)
     sys.exit()
 
+if args[:3] == ["config", "list", "--json"]:
+    # Without the file, oh-my-pi's own defaults. An empty one is a broken configuration.
+    layer = "global" if "--scope=global" in args else "effective"
+    settings = {"effective": {"tools.approvalMode": "yolo"}, "global": {}}
+    path = os.path.join(os.path.dirname(sys.argv[0]), "settings.json")
+    if os.path.exists(path):
+        settings = json.load(open(path))
+    print(json.dumps({key: {"value": value} for key, value in settings[layer].items()}))
+    sys.exit()
+
 assert "--mode" in args and args[args.index("--mode") + 1] == "rpc"
 assert "--approval-mode" not in args
 assert "--config" in args
@@ -75,6 +85,8 @@ for line in sys.stdin:
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"protocolVersion": 2}})
     elif kind == "set_host_tools":
         names = [tool["name"] for tool in frame.get("tools", [])]
+        essential = [tool["name"] for tool in frame["tools"] if tool["loadMode"] == "essential"]
+        assert all("terminal" in name for name in essential)
         assert "read_file" in names and "write_file" in names
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"toolNames": names}})
     elif kind == "get_state":
@@ -122,6 +134,22 @@ for line in sys.stdin:
                 "toolCallId": "call-1",
                 "toolName": "write_file",
                 "arguments": {"path": "note", "content": "edit", "expected_revision": 2},
+            })
+            pending = ident
+            continue
+        if message.startswith("terminal "):
+            command = message.split(" ", 1)[1]
+            arguments = {"command": command}
+            if command.startswith("@shell "):
+                arguments = {"command": command.split(" ", 1)[1], "terminal": "@shell"}
+            assert "run_in_terminal: allow" in overlay and "run_in_terminal" in essential
+            assert "run_in_terminal" in args[args.index("--append-system-prompt") + 1]
+            send({
+                "type": "host_tool_call",
+                "id": "host-terminal",
+                "toolCallId": "call-terminal",
+                "toolName": "run_in_terminal",
+                "arguments": arguments,
             })
             pending = ident
             continue
@@ -182,6 +210,12 @@ for line in sys.stdin:
     elif kind == "host_tool_result" and frame.get("id") == "host-late":
         marker = os.path.join(os.path.dirname(sys.argv[0]), "late-result")
         open(marker, "w").write("error" if frame.get("isError") else "ok")
+        pending = None
+    elif kind == "host_tool_result" and frame.get("id") == "host-terminal":
+        text = frame["result"]["content"][0]["text"]
+        answer = ("error: " if frame.get("isError") else "") + text
+        send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": answer}})
+        send({"type": "prompt_result", "id": pending, "status": "completed", "agentInvoked": True, "sessionSettled": True})
         pending = None
     elif kind == "host_tool_result" and pending:
         if "waiting" in globals() and frame.get("id") == "host-a":

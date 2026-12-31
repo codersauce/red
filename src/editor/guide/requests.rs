@@ -14,7 +14,7 @@ use crate::{
     editor::{
         render_buffer::RenderBuffer,
         shared_terminals::{replace_mentions, without_mentions},
-        terminal_windows::default_shell,
+        terminal_windows::TerminalPane,
         Action, Editor, Mode, PluginRequest,
     },
     guide::{
@@ -629,19 +629,11 @@ impl Editor {
         }
     }
 
-    /// The user may say `@fish` for the shell that red calls `@shell`.
+    /// Puts `@shell` for a shell that the user calls `@fish`.
     fn with_terminal_names(&self, text: &str) -> String {
-        let shell = default_shell();
-        let shell = shell.rsplit('/').next().unwrap_or_default();
         replace_mentions(text, |name| {
-            let means_shell =
-                name.eq_ignore_ascii_case(shell) && self.terminals.own_terminal(name).is_none();
-            let mut own: Vec<_> = self.terminals.own_terminals().collect();
-            own.retain(|pane| pane.is_shell());
-            match own.last() {
-                Some(pane) if means_shell => pane.name(),
-                _ => format!("@{name}"),
-            }
+            let shell = self.terminals.own_shell_called(name);
+            shell.map_or_else(|| format!("@{name}"), TerminalPane::name)
         })
     }
 

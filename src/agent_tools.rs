@@ -1,8 +1,10 @@
 //! Strict editor-tool contract shared by Red and agent dynamic tools.
 
+pub(crate) mod command_rules;
 pub(crate) mod dispatch;
 pub(crate) mod presentation;
 pub(crate) mod terminal;
+pub(crate) mod terminal_gate;
 pub(crate) mod tool_error;
 
 use crate::agent_backend::ids::{SessionId, TurnId};

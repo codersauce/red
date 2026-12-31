@@ -1,32 +1,55 @@
-//! Commands Claude runs in Red's terminals.
+//! Commands that an agent without a sandbox of its own runs in Red's terminals.
 //!
-//! Claude Code cannot stream a terminal, so Red runs these itself, outside any sandbox.
-//! Nothing starts before the user has agreed to that exact command in that directory, and
-//! nothing that their `Bash` rules deny starts at all.
+//! Such an agent cannot stream a terminal, so Red runs these itself. Nothing that the
+//! user's rules deny starts at all. If the agent asks before a command, nothing starts
+//! before the user has agreed to that exact command in that directory.
 
-use super::rules::{Rules, Verdict};
-use crate::agent_tools::{
-    dispatch::{dispatch_turn_tool, ToolContext},
-    terminal::{check_command, declined, looks_destructive, place, OWN},
+use super::{
+    command_rules::{Rules, Verdict},
+    dispatch::{dispatch_turn_tool, tool_definitions, ToolContext},
+    terminal::{check_command, declined, definitions, looks_destructive, place, OWN},
     EditorToolCall, EditorToolHost,
 };
 use anyhow::Result;
 use serde_json::Value;
 use std::{
     collections::HashSet,
+    future::Future,
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
 };
 use tokio::sync::Mutex;
 
-pub(super) const AVAILABLE: bool = crate::embedded_terminal::AVAILABLE && !cfg!(windows);
-pub(super) const GUIDANCE: &str = " Run builds, tests, linters, scripts and dev servers with run_in_terminal: the user watches it live. Name the terminal after its job and use it again. Red asks them once for each exact command line and directory, so repeat the same line instead of varying it, and use Bash for quick lookups. When the user refers to a terminal of their own, as in @shell or \"my shell\", use list_terminals and request_terminal.";
+pub(crate) const AVAILABLE: bool = crate::embedded_terminal::AVAILABLE && !cfg!(windows);
+pub(crate) const GUIDANCE: &str = " Run builds, tests, linters, scripts and dev servers with run_in_terminal: the user watches it live. Name the terminal after its job and use it again. Red may ask them once for each exact command line and directory, so repeat the same line instead of varying it, and use Bash for quick lookups. When the user refers to a terminal of their own, as in @shell or \"my shell\", use list_terminals and request_terminal.";
 const DIRECTORIES_AND_COMMANDS: usize = 1024;
+
+/// What the user's settings for an agent say about its commands.
+#[derive(Clone)]
+pub(crate) struct CommandPolicy {
+    /// The agent's name, for the user.
+    pub agent: &'static str,
+    pub rules: Arc<Rules>,
+    /// Whether a command that no rule is about needs a yes.
+    pub asks: bool,
+}
+
+/// Red's tools for an agent that runs its commands through [`call`].
+pub(crate) fn tools() -> Vec<Value> {
+    let mut tools = match tool_definitions() {
+        Value::Array(tools) => tools,
+        _ => Vec::new(),
+    };
+    if AVAILABLE {
+        tools.extend(definitions());
+    }
+    tools
+}
 
 /// Commands the user agreed to in one conversation, with their directory, and whether Red
 /// could not check them against the user's rules.
 #[derive(Clone, Default)]
-pub(super) struct Approved(Arc<StdMutex<HashSet<Entry>>>);
+pub(crate) struct Approved(Arc<StdMutex<HashSet<Entry>>>);
 type Entry = (String, String, bool);
 
 impl Approved {
@@ -54,11 +77,12 @@ fn folder_of(list: &Value, name: &str) -> Option<PathBuf> {
     }
 }
 
-pub(super) async fn call(
+/// Runs a terminal tool. Only a command needs the `policy`.
+pub(crate) async fn call(
     context: ToolContext<'_>,
     host: &Mutex<EditorToolHost>,
     approved: &Approved,
-    rules: &Arc<Rules>,
+    policy: impl Future<Output = CommandPolicy>,
     tool: &str,
     arguments: Value,
 ) -> Result<Value> {
@@ -82,6 +106,7 @@ pub(super) async fn call(
         return dispatch(call).await;
     };
     check_command(command)?;
+    let CommandPolicy { agent, rules, asks } = policy.await;
     let own = terminal.as_deref().filter(|name| name.starts_with(OWN));
     let folder = match own {
         None => Some(context.cwd.join(directory.as_deref().unwrap_or("."))),
@@ -94,10 +119,10 @@ pub(super) async fn call(
     let verdict = rules.check_in_time(command, folder).await;
     let mut reason = match &verdict {
         Verdict::Clear => String::new(),
-        Verdict::Unknown => "Red could not check this against your Claude Code rules. ".to_string(),
-        Verdict::Ask(rule) => format!("Your Claude Code rule `{rule}` asks before this. "),
+        Verdict::Unknown => format!("Red could not check this against your {agent} rules. "),
+        Verdict::Ask(rule) => format!("Your {agent} rule `{rule}` asks before this. "),
         Verdict::Deny(rule) => anyhow::bail!(
-            "The user's Claude Code rule `{rule}` denies this command. Do not run it another way."
+            "The user's {agent} rule `{rule}` denies this command. Do not run it another way."
         ),
     };
     let ask = |message, lasting| {
@@ -115,7 +140,7 @@ pub(super) async fn call(
         }
         if !reason.is_empty() {
             let message = format!(
-                "Let Claude Code run this once?\n{reason}It runs in your terminal {name:?}, without a sandbox."
+                "Let {agent} run this once?\n{reason}It runs in your terminal {name:?}, without a sandbox."
             );
             if ask(message, false).await?["approved"] != true {
                 return Ok(declined());
@@ -128,11 +153,14 @@ pub(super) async fn call(
     if matches!(verdict, Verdict::Ask(_)) {
         // Such a rule asks every time.
         let message = format!(
-            "Let Claude Code run this once in a terminal you can watch?\n{reason}It runs {place}, without a sandbox."
+            "Let {agent} run this once in a terminal you can watch?\n{reason}It runs {place}, without a sandbox."
         );
         if ask(message, false).await?["approved"] != true {
             return Ok(declined());
         }
+        return dispatch(call).await;
+    }
+    if !asks && verdict == Verdict::Clear {
         return dispatch(call).await;
     }
     // A yes to a command that the rules allowed doesn't cover a later doubt.
@@ -143,7 +171,7 @@ pub(super) async fn call(
     );
     if !approved.contains(&entry) {
         let message = format!(
-            "Let Claude Code run this in a terminal you can watch?\n{reason}It runs {place}, without a sandbox. Red will not ask again for exactly this command in this conversation."
+            "Let {agent} run this in a terminal you can watch?\n{reason}It runs {place}, without a sandbox. Red will not ask again for exactly this command in this conversation."
         );
         if ask(message, true).await?["approved"] != true {
             return Ok(declined());

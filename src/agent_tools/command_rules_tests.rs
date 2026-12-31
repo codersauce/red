@@ -1,8 +1,9 @@
 use super::*;
+use crate::claude::rules::from_settings;
 use serde_json::json;
 
 fn rules(deny: &[&str], ask: &[&str]) -> Rules {
-    Rules::from_settings(&json!({"effective": {"permissions": {"deny": deny, "ask": ask}}}))
+    from_settings(&json!({"effective": {"permissions": {"deny": deny, "ask": ask}}}))
 }
 
 /// Rules for the lines below, each with what Claude Code 2.1.358 did with them.
@@ -574,10 +575,7 @@ fn both_ways_to_compare_agree_on_every_short_command() {
     };
     let commands = texts(&['a', 'A', ' ']);
     for pattern in texts(&['a', 'A', ' ', '*']) {
-        let rule = Rule {
-            text: String::new(),
-            pattern,
-        };
+        let rule = Rule::new("", pattern);
         let pattern = &rule.pattern;
         let bare = pattern.strip_suffix(" *").filter(|it| !it.contains('*'));
         for command in &commands {
@@ -761,7 +759,7 @@ fn a_link_into_a_protected_folder_is_a_doubt() {
 fn a_hook_of_the_user_for_bash_is_a_doubt() {
     let check = |matcher: Value| {
         let hooks = json!({"PreToolUse": [{"matcher": matcher, "hooks": []}]});
-        Rules::from_settings(&json!({"effective": {"hooks": hooks}})).check("ok", None)
+        from_settings(&json!({"effective": {"hooks": hooks}})).check("ok", None)
     };
     for matcher in ["", "*", "Bash", "Edit|Bash", "Edit, Bash", "B.*", "^Edit"] {
         assert_eq!(check(json!(matcher)), Verdict::Unknown, "{matcher}");
@@ -784,7 +782,7 @@ fn an_answer_in_an_unknown_form_is_a_doubt() {
         json!({"effective": {"hooks": {"PreToolUse": {}}}}),
     ] {
         assert_eq!(
-            Rules::from_settings(&reply).check("ok", None),
+            from_settings(&reply).check("ok", None),
             Verdict::Unknown,
             "{reply}"
         );
@@ -794,7 +792,7 @@ fn an_answer_in_an_unknown_form_is_a_doubt() {
         json!({"effective": {"permissions": {"allow": ["Bash"]}}}),
     ] {
         assert_eq!(
-            Rules::from_settings(&reply).check("rm $X", None),
+            from_settings(&reply).check("rm $X", None),
             Verdict::Clear,
             "{reply}"
         );

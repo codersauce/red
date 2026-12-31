@@ -7,9 +7,9 @@ use crate::{
         testing::{assert_turn_discipline, open_scripted},
         types::{ModelResult, ModelSelection},
     },
-    agent_tools::{editor_tool_channel, EditorToolCall, PendingEditorTool},
+    agent_tools::{editor_tool_channel, terminal_gate, EditorToolCall, PendingEditorTool},
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::time::Duration;
 
 struct Rig {
@@ -86,6 +86,26 @@ impl Rig {
         id
     }
 
+    async fn tool(&mut self) -> PendingEditorTool {
+        timeout(Duration::from_secs(10), self.tools.recv())
+            .await
+            .expect("no call from the mock oh-my-pi")
+            .unwrap()
+    }
+
+    /// The last message of the agent.
+    fn answer(&self) -> String {
+        let mut events = self.trace.iter().rev();
+        let text = events.find_map(|event| match event {
+            Event::Turn(TurnEvent {
+                kind: TurnEventKind::MessageDone(text),
+                ..
+            }) => Some(text.clone()),
+            _ => None,
+        });
+        text.unwrap()
+    }
+
     async fn end(&mut self, id: TurnId) -> TurnEnd {
         loop {
             if let Event::Turn(crate::agent_backend::events::TurnEvent {
@@ -152,6 +172,101 @@ async fn omp_asks_before_a_native_command() {
         .unwrap();
     call.response.send(Ok(json!({"approved": false}))).unwrap();
     assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
+}
+
+#[tokio::test]
+async fn omp_commands_in_a_terminal_follow_the_users_approval_settings() {
+    if !terminal_gate::AVAILABLE {
+        return;
+    }
+    let mut rig = Rig::new();
+    let path = rig.dir.path().join("settings.json");
+    let session = rig.open().await;
+    let layers = |mode: &str, global: Value| {
+        let mut effective = json!({"tools.approvalMode": mode, "bash.patterns": [
+            {"match": "git push*", "approval": "allow"},
+        ]});
+        let own = global.as_array().unwrap().clone();
+        let all = effective["bash.patterns"].as_array_mut().unwrap();
+        all.extend(own);
+        json!({"effective": effective, "global": {"bash.patterns": global}}).to_string()
+    };
+    let rules = json!([
+        {"match": "git push*", "approval": "deny"},
+        {"match": "npm publish*", "approval": "prompt"},
+    ]);
+    let yolo = layers("yolo", rules.clone());
+    let write = layers("write", rules);
+    const RULE: Option<&str> = Some("Your oh-my-pi rule `npm publish*` asks before this.");
+    const DOUBT: Option<&str> = Some("Red could not check this against your oh-my-pi rules.");
+    const ONCE: Option<&str> = Some("Let oh-my-pi run this in a terminal you can watch?");
+    const HARM: Option<&str> = Some("It can delete files or run as another user.");
+    // The settings from here on, the command, and what the question says.
+    for (settings, command, question) in [
+        (None, "rm -rf build", None),
+        (None, "@shell cargo test", None),
+        (None, "@shell rm -rf build", HARM),
+        (Some(yolo.as_str()), "cargo test", None),
+        (None, "npm publish", RULE),
+        (None, "npm publish", RULE),
+        (None, "@shell npm publish", RULE),
+        (None, "make $TARGET", DOUBT),
+        (Some(write.as_str()), "cargo test", ONCE),
+        (None, "cargo test", None),
+        (None, "@shell cargo test", None),
+        (Some(""), "cargo build", DOUBT),
+        (None, "@shell cargo build", DOUBT),
+    ] {
+        if let Some(settings) = settings {
+            std::fs::write(&path, settings).unwrap();
+        }
+        let turn = rig.prompt(&session, &format!("terminal {command}"));
+        let mut call = rig.tool().await;
+        let line = command.trim_start_matches("@shell ");
+        if let Some(question) = question {
+            let EditorToolCall::ApproveNative {
+                message,
+                command: shown,
+                ..
+            } = &call.request.call
+            else {
+                panic!("{command}: {:?}", call.request.call);
+            };
+            assert!(message.contains(question), "{command}: {message}");
+            assert_eq!(shown.as_deref(), Some(line));
+            call.response.send(Ok(json!({"approved": true}))).unwrap();
+            call = rig.tool().await;
+        }
+        let EditorToolCall::RunInTerminal { command: run, .. } = &call.request.call else {
+            panic!("{command}: {:?}", call.request.call);
+        };
+        assert_eq!(run, line);
+        let result = json!({"ok": true, "status": "exited", "exit_code": 1});
+        call.response.send(Ok(result)).unwrap();
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+        // A command that failed is a result, not a failed tool.
+        assert!(rig.answer().starts_with("{"), "{}", rig.answer());
+    }
+
+    std::fs::write(&path, yolo).unwrap();
+    for command in ["git push", "@shell make && git push"] {
+        let turn = rig.prompt(&session, &format!("terminal {command}"));
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+        assert!(rig.tools.try_recv().is_err(), "{command}");
+        let answer = rig.answer();
+        assert!(answer.starts_with("error: "), "{answer}");
+        assert!(answer.contains("oh-my-pi rule `git push*` denies this"));
+    }
+    let command = crate::agent_backend::types::TerminalCommand {
+        command: "ls".into(),
+        directory: rig.dir.path().into(),
+        cols: 80,
+        rows: 24,
+    };
+    assert!(matches!(
+        rig.backend.run_in_terminal(&session, command),
+        Ok(AgentProgram::RunByRed)
+    ));
 }
 
 #[tokio::test]

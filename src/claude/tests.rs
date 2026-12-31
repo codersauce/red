@@ -6,7 +6,7 @@ use crate::{
         testing::{assert_turn_discipline, open_scripted},
         types::Activity,
     },
-    agent_tools::{editor_tool_channel, EditorToolCall, PendingEditorTool},
+    agent_tools::{editor_tool_channel, terminal_gate, EditorToolCall, PendingEditorTool},
 };
 use serde_json::{json, Value};
 use std::{fs, time::Duration};
@@ -461,7 +461,7 @@ async fn claude_retires_reused_approval_ids_and_accepts_claude_bypass_mode() {
 
 #[tokio::test]
 async fn claude_terminal_commands_ask_once_for_each_exact_command() {
-    if !terminal::AVAILABLE {
+    if !terminal_gate::AVAILABLE {
         return;
     }
     let mut rig = Rig::new();
@@ -531,7 +531,7 @@ async fn claude_terminal_commands_ask_once_for_each_exact_command() {
 
 #[tokio::test]
 async fn claude_bash_rules_hold_in_every_terminal() {
-    if !terminal::AVAILABLE {
+    if !terminal_gate::AVAILABLE {
         return;
     }
     let mut rig = Rig::new();
@@ -612,7 +612,7 @@ async fn claude_bash_rules_hold_in_every_terminal() {
 
 #[tokio::test]
 async fn a_rule_about_files_counts_in_the_folder_of_the_users_terminal() {
-    if !terminal::AVAILABLE {
+    if !terminal_gate::AVAILABLE {
         return;
     }
     let mut rig = Rig::new();

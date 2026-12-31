@@ -32,6 +32,8 @@ history. Native writes see saved files and sit outside that history.
 The first oh-my-pi session in a workspace asks you to trust that workspace. Red remembers the answer separately from Codex. Declining sends no prompt, and oh-my-pi is not started with the project's configuration before you accept.
 Native tools then follow your own oh-my-pi approval settings. The oh-my-pi default, `yolo`, runs commands without asking. When oh-my-pi does ask, Red shows its dialog. Allow once runs that call. Decline stops it. Commands show in Follow.
 Red's editor tools stay allowed, including when oh-my-pi would otherwise ask before `list_files`.
+Commands in [Red's terminals](#commands-in-reds-terminals) follow
+[the same settings](#oh-my-pis-approval-settings).
 
 Inline assist and generated Git commit messages still use Codex. Flare uses
 oh-my-pi when that is the configured backend.
@@ -822,6 +824,8 @@ This needs the `terminal` feature and is not available on Windows.
 - **Claude Code** commands run without a sandbox. Red asks once for each exact
   command and directory in a conversation, and follows your
   [`Bash` permission rules](#claude-codes-bash-rules).
+- **oh-my-pi** commands run without a sandbox and follow your
+  [oh-my-pi approval settings](#oh-my-pis-approval-settings).
 
 When a command is too long for the question, a line says how much more there is.
 You can allow it once you have scrolled to the end, and decline it at any time.
@@ -888,6 +892,24 @@ As in Claude Code, a rule can't see what a script, an alias or `make` runs, or w
 files a program opens that the line doesn't name. Red doesn't know about hooks that a
 Claude Code plugin brings.
 
+#### oh-my-pi's approval settings
+
+Red reads these settings from oh-my-pi the first time a message leads to a command in a
+terminal, so a change counts from your next message.
+
+- `tools.approvalMode`: with `yolo`, the default, commands run without a question. With
+  every other mode, Red asks once for each exact command and directory in a conversation.
+- `tools.approval` for `bash` or `run_in_terminal`: with `deny` no command runs, and with
+  `prompt` Red asks every time. `bash.enabled: false` also stops every command.
+- `bash.patterns`: `deny` and `prompt` work as Claude Code's `deny` and `ask` rules do
+  above, doubts included. An `allow` never saves a question. A project's settings can add
+  to your own patterns, but not lift them.
+- With `bash.gitGuard`, Red asks before every Git command. With `tools.restrictedFolders`,
+  it asks before every line in such a folder, and before every line that names a file.
+
+Red asks before every command if it can't read the settings. It doesn't know about
+oh-my-pi extensions that check the `bash` tool.
+
 #### Share your own terminal
 
 Your terminals have names such as `@shell` and `@shell-2`, shown in the
@@ -895,8 +917,9 @@ statusline. An agent can list their names, their folders and whether they are
 busy. It sees nothing else until you share one:
 
 - Mention it, as in "why did this fail in @shell?", and the agent can read that
-  terminal, earlier output included. `@terminal` means the one you used last. A
-  message that waits in the queue shares it only when it is sent.
+  terminal, earlier output included. `@terminal` means the one you used last, and
+  the name of your shell, such as `@fish`, the shell you used last. A message that
+  waits in the queue shares it only when it is sent.
 - Say it in words, as in "take over my shell". The agent then asks, and you
   choose **Decline**, **Let it read** or **Hand over**. After you decline, it
   cannot ask for that terminal again before your next message is sent.
@@ -904,9 +927,9 @@ busy. It sees nothing else until you share one:
 After **Hand over** the agent runs commands in your shell: as you, with your
 folder and variables, and without a sandbox. It runs one line at a time, only
 while the shell waits at its prompt. It cannot type an answer to a program. Your
-Codex rules and Claude Code's `Bash` permission rules still apply. With both,
-Red also asks before a command such as `rm -f` or `sudo`. Text you left at
-the prompt is cancelled but stays in sight.
+Codex rules, Claude Code's `Bash` permission rules and oh-my-pi's patterns still
+apply. With all three, Red also asks before a command such as `rm -f` or `sudo`.
+Text you left at the prompt is cancelled but stays in sight.
 
 Your keys stay out while the agent has control. Ctrl-w Enter takes the terminal
 back, and what runs in it goes on. The agent can still read it until you press

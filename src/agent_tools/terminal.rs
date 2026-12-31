@@ -1,7 +1,8 @@
 //! Tools that run the agent's commands in a terminal the user can watch.
 //!
-//! Only a provider that can apply its own rules to a command offers them, so they are
-//! kept apart from the tools every provider gets.
+//! Only a provider that applies the user's rules to a command offers them, so they are
+//! kept apart from the tools every provider gets. One without a sandbox of its own runs
+//! them through `terminal_gate`.
 
 use std::{ffi::OsStr, path::Path, time::Duration};
 

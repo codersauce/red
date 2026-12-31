@@ -14,10 +14,10 @@ use tokio::{
     time::timeout,
 };
 
-use super::{terminal, trust};
+use super::trust;
 use crate::{
     agent_backend::types::{EffortOption, ModelInfo, ModelOption, ModelSelection},
-    agent_tools::{dispatch::tool_definitions, presentation::label},
+    agent_tools::{dispatch::tool_definitions, presentation::label, terminal_gate},
     private_storage, utils,
 };
 
@@ -117,11 +117,9 @@ impl Launch {
         );
         let mut tools = tool_definitions();
         let mut guidance = NATIVE_GUIDANCE.to_string();
-        if conversation.is_some() && terminal::AVAILABLE {
-            guidance.push_str(terminal::GUIDANCE);
-            if let Value::Array(tools) = &mut tools {
-                tools.extend(crate::agent_tools::terminal::definitions());
-            }
+        if conversation.is_some() && terminal_gate::AVAILABLE {
+            guidance.push_str(terminal_gate::GUIDANCE);
+            tools = terminal_gate::tools().into();
         }
         let mut command = Command::new(executable);
         command

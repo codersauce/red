@@ -323,6 +323,17 @@ impl TerminalManager {
         self.own_terminals().last().map(|pane| pane.buffer_id)
     }
 
+    /// The user may say `@fish` for the shell that Red calls `@shell`. Of several it is the
+    /// one used last.
+    pub(super) fn own_shell_called(&self, program: &str) -> Option<&TerminalPane> {
+        let shell = default_shell();
+        let shell = shell.rsplit('/').next().unwrap_or_default();
+        if !program.eq_ignore_ascii_case(shell) || self.own_terminal(program).is_some() {
+            return None;
+        }
+        self.own_terminals().filter(|pane| pane.is_shell()).last()
+    }
+
     /// Names a terminal of the user's after what runs in it: `shell`, `shell-2`, `npm`.
     pub(super) fn give_handle(&mut self, id: BufferId) {
         let Some(pane) = self.pane(id) else {

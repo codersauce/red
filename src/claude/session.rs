@@ -3,8 +3,7 @@ use super::{
     history,
     launch::{validate_model, Launch, Process, SETUP_TIMEOUT},
     native::NativeTools,
-    rules::Rules,
-    terminal,
+    rules,
 };
 use crate::{
     agent_backend::{
@@ -20,8 +19,11 @@ use crate::{
     },
     agent_conversation::{EDITOR_CONTEXT_PREFIX, RECAP_FOLLOW_UP, RECAP_PREFIX},
     agent_tools::{
+        command_rules::Rules,
         dispatch::{tool_timeout, ToolContext, TOOL_CONTENT_BYTES},
-        presentation, tool_error, EditorToolHost,
+        presentation,
+        terminal_gate::{self, CommandPolicy},
+        tool_error, EditorToolHost,
     },
 };
 use anyhow::{ensure, Context, Result};
@@ -96,7 +98,7 @@ struct Actor {
     calls: JoinSet<ToolReply>,
     native: NativeTools,
     /// Commands the user agreed to in this conversation.
-    approved: terminal::Approved,
+    approved: terminal_gate::Approved,
     /// The user's rules for commands, as of the current turn.
     rules: Arc<Rules>,
     rules_request: String,
@@ -414,7 +416,7 @@ impl Actor {
                 return Ok(());
             }
             "control_response" if f["response"]["request_id"] == self.rules_request => {
-                self.rules = Arc::new(Rules::from_settings(&f["response"]["response"]));
+                self.rules = Arc::new(rules::from_settings(&f["response"]["response"]));
                 return Ok(());
             }
             "control_response" => return self.receipt(&f["response"]).await,
@@ -679,7 +681,11 @@ impl Actor {
         let allow_sensitive_paths = self.session.launch.allow_sensitive_paths;
         let arguments = params["arguments"].clone();
         let approved = self.approved.clone();
-        let rules = Arc::clone(&self.rules);
+        let policy = CommandPolicy {
+            agent: "Claude Code",
+            rules: Arc::clone(&self.rules),
+            asks: true,
+        };
         let mut activity = presentation::started(id, name, &arguments, &cwd);
         self.session
             .emit(
@@ -702,7 +708,8 @@ impl Actor {
             let is_terminal = crate::agent_tools::terminal::is_tool(&name);
             let call = async {
                 if is_terminal {
-                    terminal::call(context, &host, &approved, &rules, &name, arguments).await
+                    let policy = std::future::ready(policy);
+                    terminal_gate::call(context, &host, &approved, policy, &name, arguments).await
                 } else {
                     context.call(&host, &name, arguments).await
                 }
