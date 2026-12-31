@@ -419,7 +419,9 @@ the conversation composer, and matching sessions appear newest first. The tabs
 under the search field choose the scope: **Red** lists Red sessions from this
 workspace, **This workspace** every Codex session started here, and **All
 Codex** every interactive Codex session. Press `Tab` or `Shift-Tab`, press
-`Alt-s` again, or click a tab to switch. Typing matches session titles and first
+`Alt-s` again, or click a tab to switch. Claude Code has only its Red sessions
+and oh-my-pi only the sessions of this workspace, so each shows a single tab.
+Typing matches session titles and first
 prompts right away, then searches conversation text, which Codex takes longer
 to do. Move between sessions with the arrow keys or `Ctrl-j` / `Ctrl-k`, press
 `Alt-p` to peek at the latest exchange, and press `Enter` to continue the

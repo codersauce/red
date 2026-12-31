@@ -311,6 +311,24 @@ async fn omp_lists_models_and_rejects_a_bad_thinking_level() {
 }
 
 #[tokio::test]
+async fn omp_reports_each_message_of_a_reply() {
+    let mut rig = Rig::new();
+    let session = rig.open().await;
+    rig.prompt(&session, "talk");
+    let mut messages = Vec::new();
+    loop {
+        if let Event::Turn(event) = rig.next().await {
+            match event.kind {
+                TurnEventKind::MessageDone(text) => messages.push(text),
+                TurnEventKind::End(_) => break,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(messages, ["Let me look.", "Done."]);
+}
+
+#[tokio::test]
 async fn omp_yield_keeps_the_turn_open_until_the_session_settles() {
     let mut rig = Rig::new();
     let session = rig.open().await;

@@ -15,6 +15,9 @@ use crate::{
     agent_tools::{EditorToolReply, EditorToolRequest, PendingEditorTool},
 };
 
+/// Between two messages of one reply, as in a restored conversation.
+const MESSAGE_BREAK: &str = "\n\n";
+
 /// Encapsulates the agent backend, active turn metrics, and the tool channel.
 pub struct AgentManager {
     agents: Box<dyn AgentBackend>,
@@ -28,6 +31,8 @@ pub struct AgentManager {
     turn_started_at: HashMap<String, Instant>,
     next_model: Option<crate::agent_backend::types::ModelSelection>,
     conversation: Option<AgentConversationSnapshot>,
+    /// The messages that the latest turn has finished, joined, after its id.
+    finished_reply: Option<(String, String)>,
     /// Bumped on every change to `conversation`, so the editor can tell when the
     /// saved copy is out of date without comparing transcripts.
     conversation_revision: u64,
@@ -67,6 +72,7 @@ impl AgentManager {
             turn_started_at: HashMap::new(),
             next_model: None,
             conversation: None,
+            finished_reply: None,
             conversation_revision: 0,
             forgotten_conversations: HashSet::new(),
             queued_prompts: HashMap::new(),
@@ -461,17 +467,40 @@ impl AgentManager {
         let Some(turn_id) = self.active_turn_ids.get(session_id).cloned() else {
             return;
         };
+        let finished = self.finished_reply(&turn_id).map(str::len);
         if let Some(conversation) = self
             .conversation_mut()
             .filter(|conversation| conversation.thread_id == session_id)
         {
+            let saved = conversation
+                .items
+                .last()
+                .filter(|item| item.turn_id.as_deref() == Some(turn_id.as_str()))
+                .map(|item| item.text.len());
+            // Nothing follows the finished messages yet, so this starts the next one.
+            if !text.is_empty() && finished.is_some() && finished == saved {
+                conversation.append_agent_delta(&turn_id, MESSAGE_BREAK);
+            }
             conversation.append_agent_delta(&turn_id, text);
         }
     }
 
+    fn finished_reply(&self, turn_id: &str) -> Option<&str> {
+        self.finished_reply
+            .as_ref()
+            .filter(|(turn, _)| turn == turn_id)
+            .map(|(_, text)| text.as_str())
+    }
+
+    /// Saves the final text of the message that was streamed last. A turn can have
+    /// several, and the earlier ones stay in front of it.
     pub fn complete_agent_message(&mut self, session_id: &str, text: &str) {
         let Some(turn_id) = self.active_turn_ids.get(session_id).cloned() else {
             return;
+        };
+        let reply = match self.finished_reply(&turn_id) {
+            Some(finished) => format!("{finished}{MESSAGE_BREAK}{text}"),
+            None => text.to_string(),
         };
         let Some(conversation) = self
             .conversation_mut()
@@ -483,10 +512,11 @@ impl AgentManager {
             item.role == crate::agent_conversation::AgentTranscriptRole::Agent
                 && item.turn_id.as_deref() == Some(turn_id.as_str())
         }) {
-            item.text = text.to_string();
+            item.text.clone_from(&reply);
         } else {
-            conversation.append_agent_delta(&turn_id, text);
+            conversation.append_agent_delta(&turn_id, &reply);
         }
+        self.finished_reply = Some((turn_id, reply));
     }
 }
 
@@ -519,6 +549,31 @@ mod tests {
         assert!(manager.conversation_snapshot().is_none());
         assert!(manager.take_forgotten_conversation("session-1"));
         assert!(!manager.take_forgotten_conversation("session-1"));
+    }
+
+    #[test]
+    fn a_turn_keeps_every_message_of_its_reply() {
+        let mut manager = AgentManager::for_test();
+        manager.begin_conversation("session-1", Path::new("/workspace"));
+        manager.mark_session_active("session-1");
+        manager.set_turn_id("session-1", "turn-1");
+        manager.record_user_message("session-1", "turn-1", "Question");
+        let reply = |manager: &AgentManager| {
+            let conversation = manager.conversation_snapshot().unwrap();
+            assert_eq!(conversation.items.len(), 2);
+            conversation.items[1].text.clone()
+        };
+
+        manager.record_agent_delta("session-1", "Let me");
+        manager.complete_agent_message("session-1", "Let me look.");
+        assert_eq!(reply(&manager), "Let me look.");
+        manager.record_agent_delta("session-1", "Do");
+        manager.record_agent_delta("session-1", "ne");
+        assert_eq!(reply(&manager), "Let me look.\n\nDone");
+        manager.complete_agent_message("session-1", "Done.");
+        // A message can also arrive in one piece.
+        manager.complete_agent_message("session-1", "Bye.");
+        assert_eq!(reply(&manager), "Let me look.\n\nDone.\n\nBye.");
     }
 
     #[test]

@@ -125,6 +125,13 @@ for line in sys.stdin:
             })
             pending = ident
             continue
+        if message == "talk":
+            for text in ("Let me look.", "Done."):
+                send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": text}})
+                send({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+                send({"type": "message_end", "message": {"role": "toolResult", "content": []}})
+            send({"type": "prompt_result", "id": ident, "status": "completed", "agentInvoked": True, "sessionSettled": True})
+            continue
         if message == "yield":
             send({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "first"}})
             send({"type": "prompt_result", "id": ident, "status": "completed", "agentInvoked": True, "sessionSettled": False})

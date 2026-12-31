@@ -5,6 +5,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::types::SessionScope;
+
 /// Red's id for one agent conversation.
 ///
 /// Opaque to the editor: it is never parsed or sliced, only compared with
@@ -91,6 +93,17 @@ impl BackendKind {
         matches!(self, Self::Codex)
     }
 
+    /// Every agent, for tests of what each one has to have. A new agent goes at the
+    /// end of the chain.
+    #[cfg(test)]
+    pub(crate) fn all() -> impl Iterator<Item = Self> {
+        std::iter::successors(Some(Self::Codex), |kind| match kind {
+            Self::Codex => Some(Self::Claude),
+            Self::Claude => Some(Self::Omp),
+            Self::Omp => None,
+        })
+    }
+
     /// Name of the subprocess used in startup and disconnect diagnostics.
     pub(crate) fn worker(self) -> &'static str {
         match self {
@@ -105,6 +118,21 @@ impl BackendKind {
             Self::Codex => "Codex",
             Self::Claude => "Claude Code",
             Self::Omp => "oh-my-pi",
+        }
+    }
+
+    /// The lists of saved conversations that this agent can tell apart, in the order
+    /// of their tabs. The first one is shown at first.
+    pub fn session_scopes(self) -> &'static [SessionScope] {
+        match self {
+            Self::Codex => &[
+                SessionScope::Red,
+                SessionScope::Workspace,
+                SessionScope::All,
+            ],
+            Self::Claude => &[SessionScope::Red],
+            // Red opens only sessions of this workspace, whoever started them.
+            Self::Omp => &[SessionScope::Workspace],
         }
     }
 }

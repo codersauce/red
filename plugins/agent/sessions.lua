@@ -53,9 +53,9 @@ function M.session_browser_cwd_loaded(result)
         selected_index = util.integer(previous.selected_index)
         preview = util.boolean(previous.preview)
     end
-    local claude = red.state.pane.backend == "claude"
-    if claude then
-        scope = "red"
+    local scopes = M.session_scopes()
+    if not util.contains(scopes, scope) then
+        scope = scopes[1]
     end
     red.state.session_browser_cwd = cwd
     red.state.session_browser_scope = scope
@@ -70,13 +70,7 @@ function M.session_browser_cwd_loaded(result)
         query = query,
         tab = scope,
         tab_shortcut = "Alt-s",
-        tabs = claude and {
-            { id = "red", label = "Claude Code · Red sessions", compact_label = "Red" },
-        } or {
-            { id = "red", label = "Red", compact_label = "Red" },
-            { id = "workspace", label = "This workspace", compact_label = "Here" },
-            { id = "all", label = "All Codex", compact_label = "All" },
-        },
+        tabs = M.session_tabs(),
     })
     M.refresh_session_browser_header()
     M.render_session_browser(red.array(), "", true, false, false)
@@ -89,14 +83,38 @@ function M.session_browser_cwd_loaded(result)
     M.request_sessions(false)
 end
 
-function M.session_scope_label()
-    if red.state.session_browser_scope == "workspace" then
+-- The core says which lists the agent has.
+function M.session_scopes()
+    local scopes = red.state.pane.session_scopes
+    if not util.present(scopes) or #scopes == 0 then
+        return { "red" }
+    end
+    return scopes
+end
+
+function M.session_scope_label(scope)
+    if scope == "workspace" then
         return "This workspace"
     end
-    if red.state.session_browser_scope == "all" then
-        return "All Codex"
+    if scope == "all" then
+        return "All " .. M.backend_name()
     end
     return "Red"
+end
+
+function M.session_tabs()
+    local compact = { red = "Red", workspace = "Here", all = "All" }
+    local scopes = M.session_scopes()
+    local tabs = red.array()
+    for _, scope in ipairs(scopes) do
+        local label = M.session_scope_label(scope)
+        -- A single tab is a title, so it also names the agent.
+        if #scopes == 1 then
+            label = M.backend_name() .. " · " .. (scope == "red" and "Red sessions" or label)
+        end
+        table.insert(tabs, { id = scope, label = label, compact_label = compact[scope] })
+    end
+    return tabs
 end
 
 function M.refresh_session_browser_header()
@@ -111,7 +129,7 @@ function M.request_sessions(contents)
     if not red.state.session_browser_open then
         return
     end
-    local label = "Searching " .. M.session_scope_label() .. " sessions…"
+    local label = "Searching " .. M.session_scope_label(red.state.session_browser_scope) .. " sessions…"
     if contents then
         label = "Searching conversation text…"
     end
@@ -449,13 +467,7 @@ function M.session_preview_loaded(result, request_id)
 end
 
 function M.select_session_scope(scope)
-    if red.state.pane.backend == "claude" then
-        return
-    end
-    if not red.state.session_browser_open then
-        return
-    end
-    if scope ~= "red" and scope ~= "workspace" and scope ~= "all" then
+    if not red.state.session_browser_open or not util.contains(M.session_scopes(), scope) then
         return
     end
     if scope == red.state.session_browser_scope then

@@ -1,14 +1,10 @@
 local red = require("red")
+local util = red.util
 local M = {}
 
+-- The core names the agent, so that a new one needs no change here.
 function M.backend_name()
-    if red.state.pane.backend == "claude" then
-        return "Claude Code"
-    end
-    if red.state.pane.backend == "omp" then
-        return "oh-my-pi"
-    end
-    return "Codex"
+    return util.text(red.state.pane.backend_name, "Agent")
 end
 
 function M.initial_state()

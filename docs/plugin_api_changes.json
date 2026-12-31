@@ -1,6 +1,12 @@
 {
-  "api_version": "0.25.0",
+  "api_version": "0.26.0",
   "changes": [
+    {
+      "version": "0.26.0",
+      "kind": "introduced",
+      "symbols": ["agent:pane_state.backend=omp", "agent:pane_state.backend_name", "agent:pane_state.session_scopes"],
+      "migration_note": "docs/PLUGIN_API.md#agent-pane-lifecycle"
+    },
     {
       "version": "0.25.0",
       "kind": "introduced",
