@@ -265,7 +265,7 @@ use crate::{
     },
     undo::{
         AnchorAffinity, AppliedTextEdit, CursorSnapshot, EditOrigin, HistoryDirection, RevertEdit,
-        TextPosition, TextRange,
+        SavedMark, TextPosition, TextRange,
     },
     utils::{
         expand_user_path, get_workspace_path, git_checkout_root, git_common_directory,
@@ -1059,9 +1059,16 @@ struct EditAnchor {
     char_index: usize,
     fallback: TextPosition,
     affinity: AnchorAffinity,
+    /// Tells a mark from the one of the same name that was set before it.
+    id: u64,
 }
 
 impl EditAnchor {
+    fn next_id() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
     fn apply(&mut self, edit: AppliedTextEdit) {
         self.char_index = edit.transform(self.char_index, self.affinity);
     }
@@ -26826,6 +26833,7 @@ impl Editor {
             char_index,
             fallback: self.current_buffer().char_idx_to_position(char_index),
             affinity,
+            id: EditAnchor::next_id(),
         }
     }
 
@@ -27047,6 +27055,53 @@ impl Editor {
             })
     }
 
+    /// The marks of the current file that undo and redo put back, and the last selection.
+    fn marks(&self) -> impl Iterator<Item = &EditAnchor> {
+        let buffer_id = self.current_buffer().id();
+        self.local_marks
+            .get(&buffer_id)
+            .into_iter()
+            .flat_map(HashMap::values)
+            .chain(self.global_marks.values())
+            .chain(
+                self.special_marks
+                    .iter()
+                    .filter(|((_, mark), _)| *mark != '.')
+                    .map(|(_, anchor)| anchor),
+            )
+            .filter(move |anchor| anchor.buffer_id == buffer_id)
+    }
+
+    fn saved_mark(&self, anchor: &EditAnchor) -> SavedMark {
+        SavedMark {
+            id: anchor.id,
+            char_index: anchor.char_index,
+            loses_line: anchor.fallback
+                != self
+                    .current_buffer()
+                    .char_idx_to_position(anchor.char_index),
+        }
+    }
+
+    /// Puts marks back to where they were on this side of an undo step, unless they were set
+    /// again since.
+    fn put_marks_back(&mut self, saved: &[SavedMark]) {
+        for mark in saved {
+            // Only the start of a selection can count for another line than the one it is in.
+            let fallback = self.selected_position('<', mark.char_index, mark.loses_line);
+            let anchor = self
+                .local_marks
+                .values_mut()
+                .flat_map(HashMap::values_mut)
+                .chain(self.global_marks.values_mut())
+                .chain(self.special_marks.values_mut())
+                .find(|anchor| anchor.id == mark.id);
+            if let Some(anchor) = anchor {
+                (anchor.char_index, anchor.fallback) = (mark.char_index, fallback);
+            }
+        }
+    }
+
     /// Moves marks and jumps along with `edits` of `text`.
     fn move_marks(&mut self, edits: &[crate::editing::AnchorEdit], text: Option<ropey::Rope>) {
         // Every caller replaces the last-change mark immediately after this
@@ -27082,6 +27137,7 @@ impl Editor {
                         char_index: entry.char_index,
                         fallback: entry.fallback,
                         affinity: AnchorAffinity::Right,
+                        id: 0,
                     };
                     anchor.follow(edits);
                     entry.char_index = anchor.char_index;
@@ -27263,6 +27319,13 @@ impl Editor {
         let marked_text = self
             .has_marks()
             .then(|| self.current_buffer().contents_snapshot());
+        let replaced = self.current_buffer().position_to_char_idx(range.start)
+            ..=self.current_buffer().position_to_char_idx(range.end);
+        let replaced = self
+            .marks()
+            .filter(|mark| replaced.contains(&mark.char_index))
+            .map(|mark| self.saved_mark(mark))
+            .collect();
         let mut marks = Vec::new();
         let Some(edit) =
             self.current_buffer_mut()
@@ -27300,6 +27363,7 @@ impl Editor {
             self.rebase_felix_views(std::slice::from_ref(&edit));
         }
         self.update_anchors_for_edit(edit);
+        self.current_buffer_mut().undo_history.save_marks(replaced);
         self.move_marks(&marks, marked_text);
         self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
     }
@@ -27963,6 +28027,11 @@ impl Editor {
         let marked_text = self
             .has_marks()
             .then(|| self.current_buffer().contents_snapshot());
+        // Each mark as it is, as it moves, and whether the text around it is replaced.
+        let mut replaced: Vec<_> = self
+            .marks()
+            .map(|mark| (self.saved_mark(mark), mark.clone(), false))
+            .collect();
         let mut marks = Vec::new();
         let Some(replayed) =
             self.current_buffer_mut()
@@ -27973,6 +28042,11 @@ impl Editor {
                     if marked_text.is_some() {
                         let edits =
                             crate::editing::line_anchor_edits(edit.start_char, before, after);
+                        for (_, mark, is_replaced) in &mut replaced {
+                            *is_replaced |=
+                                (edit.start_char..=edit.end_char).contains(&mark.char_index);
+                            mark.follow(&edits);
+                        }
                         marks.extend(edits);
                     }
                 })
@@ -28001,6 +28075,14 @@ impl Editor {
             self.set_special_mark_at_char('.', edit.start_char, AnchorAffinity::Left);
         }
         self.move_marks(&marks, marked_text);
+        let replaced = replaced
+            .into_iter()
+            .map(|(mark, _, is_replaced)| (mark, is_replaced));
+        let saved = self
+            .current_buffer_mut()
+            .undo_history
+            .swap_marks(&replayed.transaction_id, replaced);
+        self.put_marks_back(&saved);
         self.restore_cursor_snapshot(replayed.cursor);
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
@@ -28576,6 +28658,7 @@ impl Editor {
                 SessionAnchorAffinity::Left => AnchorAffinity::Left,
                 SessionAnchorAffinity::Right => AnchorAffinity::Right,
             },
+            id: EditAnchor::next_id(),
         })
     }
 

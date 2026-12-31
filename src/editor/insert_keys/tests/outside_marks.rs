@@ -23,10 +23,14 @@ fn is_gone(editor: &Editor, mark: char) -> bool {
     matches!(mark, '<' | '>') && anchor.fallback.line > position.line
 }
 
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -39,7 +43,7 @@ fn name(line: &str) -> &str {
     line.trim_start().split(' ').next().unwrap()
 }
 
-fn lines_of(editor: &Editor) -> Vec<String> {
+pub(super) fn lines_of(editor: &Editor) -> Vec<String> {
     let contents = editor.current_buffer().contents();
     contents.lines().map(str::to_string).collect()
 }
@@ -116,7 +120,7 @@ pub(super) fn apply(editor: &mut Editor, by: By, after: &str) {
 async fn marks_stay_on_their_lines_at_random() {
     let mut wrong: std::collections::BTreeMap<String, (usize, String)> = Default::default();
     for seed in 1..=60u64 {
-        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let mut random = Random::new(seed);
         let mut next = 1 + random.below(12);
         let lines: Vec<_> = (0..next).map(line).collect();
         let ending = ["\n", ""][random.below(2)];

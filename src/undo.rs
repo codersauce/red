@@ -191,6 +191,37 @@ impl CursorSnapshot {
     }
 }
 
+/// A mark in text that an undo step changed, and its place on the other side of that step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SavedMark {
+    /// Which mark it is. Setting it again makes it another one.
+    pub id: u64,
+    pub char_index: usize,
+    /// Whether the line that it was in was already gone there, so that it counts for the next.
+    pub loses_line: bool,
+}
+
+impl SavedMark {
+    /// Its place before `edits`, none of which changed the text it is in.
+    fn before(mut self, edits: &[TextEdit]) -> Self {
+        for edit in edits.iter().rev() {
+            let TextEdit::Replace {
+                start_char,
+                old_text,
+                new_text,
+                ..
+            } = edit;
+            let undone = AppliedTextEdit {
+                start_char: *start_char,
+                end_char: start_char + new_text.chars().count(),
+                new_char_len: old_text.chars().count(),
+            };
+            self.char_index = undone.transform(self.char_index, AnchorAffinity::Left);
+        }
+        self
+    }
+}
+
 /// One logical, attributed undo step and its cursor boundary.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct EditTransaction {
@@ -208,6 +239,9 @@ pub struct EditTransaction {
     pub before_cursor: CursorSnapshot,
     /// Cursor state after the final replacement.
     pub after_cursor: CursorSnapshot,
+    /// Where undo puts marks back, or redo once the step is undone. Not kept across a restart.
+    #[serde(skip)]
+    marks: Vec<SavedMark>,
     before_revision: u64,
     after_revision: u64,
 }
@@ -234,6 +268,7 @@ impl EditTransaction {
             edits: Vec::new(),
             before_cursor,
             after_cursor: before_cursor,
+            marks: Vec::new(),
             before_revision,
             after_revision: before_revision,
         }
@@ -533,6 +568,56 @@ impl UndoHistory {
         }
     }
 
+    /// Remembers `marks` in the text that the last edit of the open transaction replaced.
+    pub(crate) fn save_marks(&mut self, marks: Vec<SavedMark>) {
+        let Some(transaction) = &mut self.active_transaction else {
+            return;
+        };
+        let Some((_, earlier)) = transaction.edits.split_last() else {
+            return;
+        };
+        for mark in marks {
+            if transaction.marks.iter().all(|saved| saved.id != mark.id) {
+                transaction.marks.push(mark.before(earlier));
+            }
+        }
+    }
+
+    /// How many marks all steps remember together.
+    #[cfg(test)]
+    pub(crate) fn saved_marks(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|node| node.transaction.marks.len())
+            .sum()
+    }
+
+    /// Exchanges the marks that a transaction remembers when it is undone or redone.
+    ///
+    /// Takes all marks as they were before that, and whether their text was replaced now. What is
+    /// put back on one side is also remembered for the other.
+    pub(crate) fn swap_marks(
+        &mut self,
+        transaction_id: &str,
+        marks: impl IntoIterator<Item = (SavedMark, bool)>,
+    ) -> Vec<SavedMark> {
+        let Some(transaction) = self
+            .nodes
+            .iter_mut()
+            .map(|node| &mut node.transaction)
+            .find(|transaction| transaction.id == transaction_id)
+        else {
+            return Vec::new();
+        };
+        let saved = std::mem::take(&mut transaction.marks);
+        transaction.marks = marks
+            .into_iter()
+            .filter(|(mark, replaced)| *replaced || saved.iter().any(|other| other.id == mark.id))
+            .map(|(mark, _)| mark)
+            .collect();
+        saved
+    }
+
     /// Commits the active non-empty transaction as a new child of the current node.
     ///
     /// Returns `true` only when history advanced. Empty transactions are discarded and
@@ -567,6 +652,12 @@ impl UndoHistory {
                 && previous.transaction.origin == EditOrigin::User
                 && previous.transaction.after_revision != self.saved_revision
             {
+                for mark in transaction.marks {
+                    let previous = &mut previous.transaction;
+                    if previous.marks.iter().all(|saved| saved.id != mark.id) {
+                        previous.marks.push(mark.before(&previous.edits));
+                    }
+                }
                 previous.transaction.edits.append(&mut transaction.edits);
                 previous.transaction.after_cursor = transaction.after_cursor;
                 previous.transaction.after_revision = transaction.after_revision;

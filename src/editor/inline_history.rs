@@ -1606,6 +1606,7 @@ impl Editor {
                 char_index: location.start_char,
                 fallback: location.range.start,
                 affinity: AnchorAffinity::Right,
+                id: 0,
             };
             let mut end = EditAnchor {
                 buffer_id: id,
@@ -1613,6 +1614,7 @@ impl Editor {
                 char_index: location.end_char,
                 fallback: location.range.end,
                 affinity: AnchorAffinity::Left,
+                id: 0,
             };
             Self::transform_inline_comment_anchor(&mut start, edit, buffer);
             Self::transform_inline_comment_anchor(&mut end, edit, buffer);
