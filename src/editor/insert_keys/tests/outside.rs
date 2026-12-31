@@ -89,6 +89,9 @@ async fn an_insertion_on_several_rows_stays_on_them() {
         ("aa\nbb\ncc\n", "VjI", "above\naa\nbb\ncc\n", "X<Esc>", "above|Xaa|Xbb|cc"),
         ("aa\nbb\ncc\n", "VjI", "aa\nnew\nbb\ncc\n", "X<Esc>", "Xaa|new|Xbb|cc"),
         ("aa\nbb\ncc\n", "VjjI", "aa\ncc\ndd\n", "X<Esc>", "Xaa|Xcc|dd"),
+        // Every line is rewritten, and one is added or removed.
+        ("aa\nbb\ncc\n", "VjI", "head\n  aa\n  bb\n  cc\n", "X<Esc>", "head|  Xaa|  Xbb|  cc"),
+        ("aa\nbb\ncc\n", "VjjI", "  aa\n  cc\n", "X<Esc>", "  Xaa|  Xcc"),
         // Vimlet keeps the further rows of a block and the count to itself, and gives them up
         // when the file changes. What is typed still goes to the right line.
         ("aa\nbb\ncc\n", "<C-v>jI", "above\naa\nbb\ncc\n", "X<Esc>", "above|Xaa|bb|cc"),
@@ -107,6 +110,8 @@ async fn the_cursor_marks_and_selections_stay_at_their_text() {
         ("a\nb c\nd\ne\nf\n", "jV<Esc>", "a\nb c\nd\nE\nf\n", "gvd", "a|d|E|f"),
         ("a\nb c\nd\ne\nf\n", "jV<Esc>", "a\nb c\nd\nE\nf\n", ":'<lt>,'>s/^/>/<CR>", "a|>b c|d|E|f"),
         ("a\nb\nc\nd\n", "jVj", "above\na\nb\nc\nd\n", "d", "above|a|d"),
+        ("a\nb\nc\nd\n", "jVj", "head\n  a\n  b\n  c\n  d\n", "d", "head|  a|  d"),
+        ("a\nb\nc\nd\n", "jj", "head\n  a\n  b\n  c\n  d\n", "dd", "head|  a|  b|  d"),
         ("a\nb\nc\nd\n", "jV", "above\na\nb\nc\nd\n", "jd", "above|a|d"),
         ("abc\nabc\nabc\n", "jvl", "above\nabc\nabc\nabc\n", "d", "above|abc|c|abc"),
         ("abc\nabc\nabc\n", "l<C-v>j", "above\nabc\nabc\nabc\n", "d", "above|ac|ac|abc"),
@@ -290,5 +295,23 @@ async fn every_cursor_goes_on_after_edits_of_a_language_server() {
         apply_from_server(&mut editor, &edits);
         type_keys(&mut editor, after).await;
         assert_eq!(outcome(&editor).0, expected, "{keys} {edits:?} {after}");
+    }
+}
+
+#[tokio::test]
+async fn an_insertion_on_several_rows_goes_on_after_edits_of_a_language_server() {
+    for (edits, expected) in [
+        (
+            vec![(0, 9, "head\n  aa\n  bb\n  cc\n")],
+            "head|  Xaa|  Xbb|  cc",
+        ),
+        (vec![(0, 0, "  "), (3, 6, ""), (6, 6, "  ")], "  Xaa|  Xcc"),
+    ] {
+        let mut editor = editor("aa\nbb\ncc\n", (0, 0));
+        let keys = if edits.len() == 1 { "VjI" } else { "VjjI" };
+        type_keys(&mut editor, keys).await;
+        apply_from_server(&mut editor, &edits);
+        type_keys(&mut editor, "X<Esc>").await;
+        assert_eq!(outcome(&editor).0, expected, "{edits:?}");
     }
 }

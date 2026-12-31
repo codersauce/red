@@ -6,7 +6,11 @@
 //! change to the lines that actually differ, so an edit can be applied hunk by hunk
 //! and rendered as an ordinary unified diff.
 
-use std::{collections::HashSet, ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    time::Duration,
+};
 
 use similar::{DiffTag, TextDiff};
 
@@ -275,12 +279,59 @@ pub(crate) fn map_line(line: usize, hunks: &[LineHunk]) -> usize {
     line.saturating_add_signed(shift)
 }
 
-/// Like [`map_line`], or `None` if the line was removed.
-pub(crate) fn line_after(line: usize, hunks: &[LineHunk]) -> Option<usize> {
-    let changed = hunks.iter().find(|hunk| hunk.old_lines.contains(&line));
-    changed
-        .is_none_or(|hunk| line - hunk.old_lines.start < hunk.new_lines.len())
-        .then(|| map_line(line, hunks))
+/// Where lines of the old document are after the hunks are applied. In a replaced run, each old
+/// line leads to the new one that replaces it.
+pub(crate) struct LineMap<'a> {
+    before: ropey::Rope,
+    hunks: &'a [LineHunk],
+    /// The new line for each old one, for the hunks that were asked for.
+    replaced: HashMap<usize, Vec<Option<usize>>>,
+}
+
+impl<'a> LineMap<'a> {
+    pub(crate) fn new(before: ropey::Rope, hunks: &'a [LineHunk]) -> Self {
+        Self {
+            before,
+            hunks,
+            replaced: HashMap::new(),
+        }
+    }
+
+    /// The line that `line` is now, or `None` if it was removed.
+    pub(crate) fn line(&mut self, line: usize) -> Option<usize> {
+        let hunks = self.hunks;
+        let index = hunks.partition_point(|hunk| hunk.old_lines.end <= line);
+        let Some(hunk) = hunks
+            .get(index)
+            .filter(|hunk| hunk.old_lines.contains(&line))
+        else {
+            return Some(map_line(line, hunks));
+        };
+        let before = &self.before;
+        let replaced = self.replaced.entry(index).or_insert_with(|| {
+            let old = before.slice(hunk.old_chars.clone()).to_string();
+            let old: Vec<&str> = old.split_inclusive('\n').collect();
+            let new: Vec<&str> = hunk.new_text.split_inclusive('\n').collect();
+            let mut next = hunk.new_lines.start;
+            let mut lines = Vec::with_capacity(old.len());
+            let deadline = std::time::Instant::now() + DIFF_TIMEOUT;
+            for (old, new) in paired_lines(&old, &new, deadline) {
+                if old.is_some() {
+                    lines.push(new.map(|_| next));
+                }
+                next += usize::from(new.is_some());
+            }
+            lines
+        });
+        let index = line - hunk.old_lines.start;
+        replaced.get(index).copied().flatten()
+    }
+
+    /// Like [`Self::line`]. A removed line leads to one next to it.
+    pub(crate) fn nearest(&mut self, line: usize) -> usize {
+        self.line(line)
+            .unwrap_or_else(|| map_line(line, self.hunks))
+    }
 }
 
 /// The role of one line in a unified diff.

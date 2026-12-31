@@ -14,7 +14,7 @@ use super::{
 use crate::{
     buffer::BufferId,
     config::EditingModel,
-    editing::{line_after, LineHunk},
+    editing::LineMap,
     keyboard::{modal_key, types_character},
     tab_stops::TabStops,
     undo::CursorSnapshot,
@@ -71,9 +71,16 @@ pub(super) struct InsertionPlaces {
     stop: Option<TextPosition>,
     /// The text that each cursor has typed, if there are several.
     cursors: Option<Vec<Range<TextPosition>>>,
+    /// Where further lines of a selection get the same text.
+    rows: Vec<TextPosition>,
 }
 
 impl InsertionPlaces {
+    pub(super) fn without_removed_rows(mut self, lines: &mut LineMap) -> Self {
+        self.rows.retain(|row| lines.line(row.line).is_some());
+        self
+    }
+
     pub(super) fn map(self, place: impl Fn(TextPosition) -> TextPosition) -> Self {
         Self {
             cursor: place(self.cursor),
@@ -86,6 +93,7 @@ impl InsertionPlaces {
                     .map(|typed| place(typed.start)..place(typed.end))
                     .collect()
             }),
+            rows: self.rows.into_iter().map(&place).collect(),
         }
     }
 }
@@ -104,11 +112,17 @@ impl Editor {
             start: insertion.map(|insertion| insertion.start),
             stop: insertion.map(|insertion| insertion.stop),
             cursors,
+            rows: self
+                .pending_select_action
+                .iter()
+                .flat_map(|block| &block.rows)
+                .map(|row| TextPosition::new(row.y, self.grapheme_to_char_on_line(row.x, row.y)))
+                .collect(),
         })
     }
 
-    /// Goes on with the insertion at `places`, which fit the text after `hunks`.
-    pub(super) fn put_insertion(&mut self, places: InsertionPlaces, hunks: &[LineHunk]) {
+    /// Goes on with the insertion at `places`, which fit the text as it is now.
+    pub(super) fn put_insertion(&mut self, places: InsertionPlaces) {
         if let Some(cursors) = &places.cursors {
             self.move_inserting_cursors(cursors);
             return;
@@ -121,14 +135,15 @@ impl Editor {
             let x = self.char_to_grapheme_on_line(entry.character, entry.line);
             CursorSnapshot::new(x, entry.line, self.window().vtop)
         });
-        if let Some(block) = &mut self.pending_select_action {
-            block.rows.retain_mut(|row| match line_after(*row, hunks) {
-                Some(line) => {
-                    *row = line;
-                    true
-                }
-                None => false,
-            });
+        if self.pending_select_action.is_some() {
+            let rows = places
+                .rows
+                .iter()
+                .map(|row| self.point_for_text_position(*row))
+                .collect();
+            if let Some(block) = &mut self.pending_select_action {
+                block.rows = rows;
+            }
         }
     }
 

@@ -1686,9 +1686,8 @@ impl From<Rect> for (usize, usize, usize, usize) {
 /// Editor action captured with the selection it should operate on.
 pub struct ActionOnSelection {
     action: Action,
-    selection: Rect,
-    /// The lines that get the same text as the first one.
-    rows: Vec<usize>,
+    /// Where the lines after the first one get the same text.
+    rows: Vec<Point>,
     action_index: usize,
 }
 
@@ -1700,8 +1699,9 @@ impl ActionOnSelection {
         );
         Self {
             action,
-            selection,
-            rows: (first + 1..=last).collect(),
+            rows: (first + 1..=last)
+                .map(|y| Point::new(selection.x0, y))
+                .collect(),
             action_index,
         }
     }
@@ -9045,12 +9045,14 @@ impl Editor {
         if hunks.is_empty() {
             return;
         }
+        let before = self.current_buffer().contents_snapshot();
+        let mut lines = crate::editing::LineMap::new(before, hunks);
         let insertion = self.insertion_places().and_then(|places| {
             let mut views = self.track_views(FollowEdits::All { inserting: true })?;
             views.observe_hunks(hunks);
-            Some((places, views))
+            Some((places.without_removed_rows(&mut lines), views))
         });
-        self.replace_line_hunks(hunks);
+        self.replace_line_hunks(hunks, &mut lines);
         if let Some((places, views)) = insertion {
             let buffer = self.current_buffer();
             let places = places.map(|place| views.place_before_added(place, buffer));
@@ -9058,14 +9060,14 @@ impl Editor {
             let x = self.char_to_grapheme_on_line(cursor.character, cursor.line);
             let vtop = self.window().vtop.min(cursor.line);
             self.restore_cursor_snapshot(CursorSnapshot::new(x, cursor.line, vtop));
-            self.put_insertion(places, hunks);
+            self.put_insertion(places);
         }
         let id = self.current_buffer().id();
         if self.edit_home.is_some_and(|home| home != id) {
             // The selection belongs to the file in front.
             return;
         }
-        let after = |line| crate::editing::map_line(line, hunks);
+        let mut after = |line| lines.nearest(line);
         if let Some(start) = &mut self.selection_start {
             start.y = after(start.y);
         }
@@ -9074,7 +9076,11 @@ impl Editor {
         }
     }
 
-    fn replace_line_hunks(&mut self, hunks: &[crate::editing::LineHunk]) {
+    fn replace_line_hunks(
+        &mut self,
+        hunks: &[crate::editing::LineHunk],
+        lines: &mut crate::editing::LineMap,
+    ) {
         #[cfg(feature = "helix")]
         if self.config.editing_model == crate::config::EditingModel::Helix {
             self.replace_felix_hunks(hunks);
@@ -9090,8 +9096,8 @@ impl Editor {
             );
             self.replace_range(range, &hunk.new_text);
         }
-        let y = crate::editing::map_line(cursor.y, hunks);
-        let vtop = crate::editing::map_line(cursor.vtop, hunks).min(y);
+        let y = lines.nearest(cursor.y);
+        let vtop = lines.nearest(cursor.vtop).min(y);
         self.restore_cursor_snapshot(CursorSnapshot::new(cursor.x, y, vtop));
     }
 
@@ -23912,7 +23918,6 @@ impl Editor {
         actions_end: usize,
         pending_action: ActionOnSelection,
     ) -> anyhow::Result<()> {
-        let selection = &pending_action.selection;
         let start = pending_action.action_index;
         let end = actions_end.saturating_sub(1);
 
@@ -23946,13 +23951,13 @@ impl Editor {
         self.block_replay_depth += 1;
 
         let mut replay_result = Ok(());
-        for y in pending_action.rows.iter().copied() {
+        for Point { x, y } in pending_action.rows.iter().copied() {
             if !self.is_within_viewport(y) {
                 self.window_mut().vtop = y;
             }
             let focused = self.window_mut();
             focused.cy = y.saturating_sub(focused.vtop);
-            focused.cx = selection.x0;
+            focused.cx = x;
             let batch = batched_action
                 .as_ref()
                 .filter(|_| self.can_batch_block_replay());
@@ -30341,16 +30346,20 @@ impl Editor {
         }
         debug_assert_eq!(self.current_buffer().contents(), document.contents);
         let insertion = insertion.zip(views.as_ref()).map(|(places, views)| {
+            let (before, after) = (&document.original_contents, &document.contents);
+            let hunks = crate::editing::line_hunks(before, after);
+            let mut lines = crate::editing::LineMap::new(before.as_str().into(), &hunks);
             let buffer = self.current_buffer();
-            places.map(|place| views.place(place, buffer))
+            places
+                .without_removed_rows(&mut lines)
+                .map(|place| views.place(place, buffer))
         });
         self.adjust_views(views);
         if focused {
             // Redo and the final focus restore must use the same mapped position.
             self.check_bounds();
             if let Some(insertion) = insertion {
-                let (before, after) = (&document.original_contents, &document.contents);
-                self.put_insertion(insertion, &crate::editing::line_hunks(before, after));
+                self.put_insertion(insertion);
             }
             original_view.view = self.window().view();
         }
