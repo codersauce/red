@@ -32,8 +32,8 @@ continue to load. Packages using the theme browser action should target `"red_ap
 
 ## Host API 0.26.0
 
-`agent:pane_state` can report `omp` as its `backend`. See
-[Agent pane lifecycle](#agent-pane-lifecycle).
+`agent:pane_state` can report `omp` as its `backend`, and says what to call the agent and
+which lists of sessions it has. See [Agent pane lifecycle](#agent-pane-lifecycle).
 
 ## Host API 0.25.0
 
@@ -662,7 +662,9 @@ the state the core publishes.
 
 After every change the core sends `agent:pane_state` with `backend` (`codex` or
 `claude` since host API 0.23.0, also `omp` for oh-my-pi since 0.26.0, default to `codex` on
-earlier hosts) and `phase` (`idle`,
+earlier hosts), `backend_name` (the name to show, such as `Claude Code`) and `session_scopes`
+(the values that `AgentListSessions` can tell apart for this agent: `red`, `workspace` and
+`all`), both since 0.26.0, and `phase` (`idle`,
 `starting`, `restoring`, `working`, or `stopping`), `session_id`, `turn_id`,
 `in_flight` (the running turn's `{ id, text }` message), `queued` (unsent
 messages, oldest first), `paused`, `stop_failed`, `recap_pending`,

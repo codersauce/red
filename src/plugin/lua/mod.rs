@@ -785,7 +785,18 @@ impl Runtime {
         let path = crate::assets::bundled_plugin_specifier(&format!("{name}.lua"))
             .context("unknown bundled plugin")?;
         self.load_plugin_from_path(name, std::path::Path::new(&path))
-            .await
+            .await?;
+        if name == "agent" {
+            // The editor publishes the idle state at startup.
+            let idle = crate::editor::agent_pane_host::AgentPaneHost::default().snapshot();
+            self.notify("agent:pane_state", serde_json::to_value(idle)?)
+                .await?;
+            while crate::plugin::host::ACTION_DISPATCHER
+                .try_recv_request()
+                .is_some()
+            {}
+        }
+        Ok(())
     }
 
     pub(super) fn lua_state(&self, name: &str) -> serde_json::Value {

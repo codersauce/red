@@ -850,7 +850,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_model_that_does_not_exist_is_an_error_that_names_the_setting() {
-        for kind in [BackendKind::Claude, BackendKind::Codex, BackendKind::Omp] {
+        for kind in BackendKind::all() {
             for model in ["sonet", " "] {
                 let (mut voice, _directory) = stand_in(kind, Some(model));
                 let text = "where are you?".to_string();

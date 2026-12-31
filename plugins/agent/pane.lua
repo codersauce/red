@@ -98,6 +98,9 @@ function M.pane_state_changed(_, event)
     elseif was == "restoring" and phase ~= "restoring" then
         -- Clear the header's "restoring…" once the thread is back.
         M.refresh_model_header()
+    elseif previous.backend_name ~= event.backend_name then
+        -- A pane restored at startup is drawn before the core names the agent.
+        M.refresh_model_header()
     end
     local had_session = false
     if util.present(previous.session_id) then
