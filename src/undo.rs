@@ -860,22 +860,24 @@ impl UndoHistory {
         );
         descendants.reverse();
 
-        let target_edits = &self.nodes[target].transaction.edits;
-        let mut revert = Vec::with_capacity(target_edits.len());
-        for (edit_index, edit) in target_edits.iter().enumerate() {
-            let TextEdit::Replace {
-                start_char,
-                old_text,
-                new_text,
-                ..
-            } = edit;
-            let mut start = *start_char;
-            let mut end = start + new_text.chars().count();
-            for later in target_edits.iter().skip(edit_index + 1).chain(
-                descendants
-                    .iter()
-                    .flat_map(|index| &self.nodes[*index].transaction.edits),
-            ) {
+        let mut hunks = Vec::new();
+        for TextEdit::Replace {
+            start_char,
+            old_text,
+            new_text,
+            ..
+        } in &self.nodes[target].transaction.edits
+        {
+            add_to_hunks(&mut hunks, *start_char, old_text, new_text);
+        }
+
+        let mut revert = Vec::with_capacity(hunks.len());
+        for hunk in hunks {
+            let (mut start, mut end) = (hunk.start, hunk.end());
+            for later in descendants
+                .iter()
+                .flat_map(|index| &self.nodes[*index].transaction.edits)
+            {
                 let TextEdit::Replace {
                     start_char: later_start,
                     old_text: later_old,
@@ -904,13 +906,13 @@ impl UndoHistory {
                 );
             }
             anyhow::ensure!(
-                matches(start, end, new_text),
+                matches(start, end, &hunk.new),
                 "transaction post-image no longer matches the buffer"
             );
             revert.push(RevertEdit {
                 start_char: start,
                 end_char: end,
-                replacement: old_text.clone(),
+                replacement: hunk.old,
             });
         }
         Ok(revert)
@@ -1066,6 +1068,80 @@ fn branch_key(parent: Option<usize>) -> usize {
     parent.unwrap_or(usize::MAX)
 }
 
+/// What one transaction changed at one place, all its edits taken together.
+struct Hunk {
+    start: usize,
+    old: String,
+    new: String,
+}
+
+impl Hunk {
+    fn end(&self) -> usize {
+        self.start + self.new.chars().count()
+    }
+}
+
+/// Adds the next edit of a transaction. The hunks stay in the order of the text, also those that
+/// only deleted something and now share a position.
+fn add_to_hunks(hunks: &mut Vec<Hunk>, start: usize, old: &str, new: &str) {
+    let end = start + old.chars().count();
+    let touches = |hunk: &Hunk| ranges_overlap(hunk.start, hunk.end(), start, end);
+    let first = hunks
+        .iter()
+        .position(touches)
+        .unwrap_or_else(|| hunks.partition_point(|hunk| hunk.end() <= start));
+    let count = hunks[first..]
+        .iter()
+        .take_while(|hunk| touches(hunk))
+        .count();
+    let touched = hunks.splice(first..first + count, []).collect::<Vec<_>>();
+
+    // Text between the hunks was not changed before, so this edit knows it.
+    let unchanged = |from: usize, to: usize| {
+        old.chars()
+            .skip(from - start)
+            .take(to - from)
+            .collect::<String>()
+    };
+    let mut merged = Hunk {
+        start: touched.first().map_or(start, |hunk| hunk.start.min(start)),
+        old: String::new(),
+        new: String::new(),
+    };
+    let mut position = merged.start;
+    for hunk in &touched {
+        if position < hunk.start {
+            let text = unchanged(position, hunk.start);
+            merged.old.push_str(&text);
+            merged.new.push_str(&text);
+        }
+        merged.old.push_str(&hunk.old);
+        merged.new.push_str(&hunk.new);
+        position = hunk.end();
+    }
+    if position < end {
+        let text = unchanged(position, end);
+        merged.old.push_str(&text);
+        merged.new.push_str(&text);
+    }
+    let offset = start - merged.start;
+    let tail = merged.new.chars().skip(offset + end - start);
+    merged.new = merged
+        .new
+        .chars()
+        .take(offset)
+        .chain(new.chars())
+        .chain(tail)
+        .collect();
+
+    for hunk in &mut hunks[first..] {
+        hunk.start = hunk.start + new.chars().count() - (end - start);
+    }
+    if merged.old != merged.new {
+        hunks.insert(first, merged);
+    }
+}
+
 fn ranges_overlap(
     left_start: usize,
     left_end: usize,
@@ -1112,7 +1188,7 @@ fn transform_char_index(
 
 #[cfg(test)]
 mod tests {
-    use super::{CursorSnapshot, TextPosition, TextRange, UndoHistory};
+    use super::{add_to_hunks, CursorSnapshot, TextPosition, TextRange, UndoHistory};
     use crate::buffer::Buffer;
 
     fn commit_insertion(history: &mut UndoHistory, character: usize, text: &str) {
@@ -1124,6 +1200,32 @@ mod tests {
             text.to_string(),
         );
         assert!(history.commit_transaction(CursorSnapshot::default()));
+    }
+
+    #[test]
+    fn hunks_of_many_edits_take_all_of_them_back() {
+        let mut seed = 7_usize;
+        let mut random = |below: usize| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345) % (1 << 31);
+            (seed >> 8) % below
+        };
+        for _ in 0..5_000 {
+            let original = "añbc終de".chars().collect::<Vec<_>>();
+            let (mut text, mut hunks) = (original.clone(), Vec::new());
+            for edit in 0..random(7) {
+                let start = random(text.len() + 1);
+                let end = start + random((text.len() - start).min(3) + 1);
+                let new = ["", "1", "23", "é"][random(4)].replace('1', &edit.to_string());
+                let old = text.splice(start..end, new.chars()).collect::<String>();
+                add_to_hunks(&mut hunks, start, &old, &new);
+            }
+            assert!(hunks.windows(2).all(|pair| pair[0].end() <= pair[1].start));
+            for hunk in hunks.iter().rev() {
+                let new = text.splice(hunk.start..hunk.end(), hunk.old.chars());
+                assert_eq!(new.collect::<String>(), hunk.new);
+            }
+            assert_eq!(text, original);
+        }
     }
 
     #[test]

@@ -1122,3 +1122,81 @@ async fn reverting_an_older_edit_counts_what_is_being_typed() {
         assert_eq!(editor.current_buffer().contents(), expected);
     }
 }
+
+/// Reverts the newest change as `:AgentHistory` does.
+async fn revert_newest(editor: &mut Editor) {
+    let history = &editor.current_buffer().undo_history;
+    let id = history.latest_transaction().unwrap().id.clone();
+    let mut frame = RenderBuffer::new(80, 24, &crate::theme::Style::default());
+    editor
+        .revert_transaction(&id, &mut frame, &mut Runtime::new())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn reverting_a_step_puts_deleted_letters_back_in_order() {
+    for (text, cursor, keys) in [
+        ("xyfoo\n", (0, 2), "i<BS><BS><Esc>"),
+        ("wxyzfoo\n", (0, 3), "i<BS><Del><BS><Del><Esc>"),
+        ("xyfoo\n", (0, 2), "i<BS><BS>new<Esc>"),
+        ("xyfoo\n", (0, 2), "i<BS>a<BS><BS>b<Esc>"),
+        ("one two three\n", (0, 4), "cwnew<Esc>"),
+        ("one\ntwo\n", (1, 1), "i<BS><BS><BS>z<CR><Esc>"),
+    ] {
+        let mut editor = editor(text, cursor);
+        type_keys(&mut editor, keys).await;
+        assert_ne!(editor.current_buffer().contents(), text, "{keys}");
+        revert_newest(&mut editor).await;
+        assert_eq!(editor.current_buffer().contents(), text, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn enter_in_a_snippet_keeps_the_other_placeholders() {
+    for (keys, expected) in [
+        ("<CR><Tab>b", "head f(|, b)"),
+        ("<CR>a<Tab>b", "head f(|a, b)"),
+        ("<CR><Tab><CR>b", "head f(|, |b)"),
+        ("<CR><Tab><Tab>b", "head f(|, two)b"),
+    ] {
+        let mut editor = editor("head \n", (0, 5));
+        type_keys(&mut editor, "a").await;
+        let snippet = crate::editor::snippet::parse_snippet("f(${1:one}, ${2:two})$0");
+        let start = TextPosition::new(0, 5);
+        editor.move_to_insert_text_position(start);
+        editor.replace_range(TextRange::insertion(start), &snippet.text);
+        editor.activate_snippet_session(start, &snippet);
+        editor.move_to_insert_text_position(TextPosition::new(0, 7));
+        type_keys(&mut editor, keys).await;
+        assert_eq!(outcome(&editor).0, expected, "{keys}");
+    }
+}
+
+#[tokio::test]
+async fn ctrl_u_after_changing_the_file_deletes_only_what_was_typed_there() {
+    let mut editor = editor("first line\n", (0, 5));
+    let mut other = Buffer::new(None, "older words\n".into());
+    other.pos = (6, 0);
+    editor.buffer_manager.push_buffer(other);
+    let next = KeyAction::Single(Action::NextBuffer);
+    editor.config.keys.insert.insert("Ctrl-n".into(), next);
+    type_keys(&mut editor, "iab<C-n>").await;
+    assert_eq!(outcome(&editor), ("older words".into(), (0, 6)));
+    type_keys(&mut editor, "new<C-u>").await;
+    assert_eq!(outcome(&editor).0, "older words");
+}
+
+#[tokio::test]
+async fn dot_does_not_repeat_the_answer_to_a_substitution() {
+    for answer in ["a", "l", "y"] {
+        let mut editor = editor("abe\ncd\nxyz\n", (1, 0));
+        type_keys(&mut editor, "xk:s/e//c<CR>").await;
+        type_keys(&mut editor, answer).await;
+        let text = editor.current_buffer().contents();
+        type_keys(&mut editor, "j0.").await;
+        assert!(editor.is_normal(), "{answer}");
+        assert_ne!(editor.current_buffer().contents(), text, "{answer}");
+        assert_eq!(outcome(&editor).0.split('|').nth(1), Some(""), "{answer}");
+    }
+}

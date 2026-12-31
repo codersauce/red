@@ -8687,6 +8687,8 @@ impl Editor {
 
         let start_char = self.current_buffer().position_to_char_idx(range.start);
         let changed = replacement != expected_text;
+        // Letters typed just before stay a step of their own.
+        self.pause_edit_transaction();
         let transaction_id = if changed {
             self.begin_transaction_with_origin(
                 "inline assist",
@@ -9580,8 +9582,7 @@ impl Editor {
             .undo_history
             .prepare_revert(transaction_id, self.current_buffer());
         match prepared {
-            Ok(mut edits) => {
-                edits.sort_by_key(|edit| edit.start_char);
+            Ok(edits) => {
                 let who = if by_agent { "agent edit" } else { "edit" };
                 self.begin_transaction(format!("revert {who} {name}"));
                 for RevertEdit {
@@ -12618,7 +12619,13 @@ impl Editor {
             return;
         }
 
-        if started_in_normal && action.is_some_and(KeyAction::repeats_last_change) {
+        let answers_substitution = matches!(
+            action,
+            Some(KeyAction::Single(Action::ConfirmSubstitute(_)))
+        );
+        if answers_substitution
+            || (started_in_normal && action.is_some_and(KeyAction::repeats_last_change))
+        {
             self.pending_semantic_change = None;
             return;
         }
@@ -19792,6 +19799,10 @@ impl Editor {
                 if started_transaction {
                     self.begin_transaction("insert newline");
                 }
+                if let Some(range) = self.take_selected_snippet_range() {
+                    self.replace_range(range, "");
+                    self.move_to_insert_text_position(range.start);
+                }
                 let source_line = self.buffer_line();
                 let fallback_indent = self.autoindent_prefix(source_line);
                 self.cleanup_generated_indent();
@@ -19837,39 +19848,43 @@ impl Editor {
                 };
 
                 let line = self.buffer_line();
-                let (replacement, inserted_prefix) = if split_pair {
+                let (kept_before, inserted, kept_after, inserted_prefix) = if split_pair {
                     (
-                        format!(
-                            "{}\n{}\n{}{}",
-                            before_cursor.trim_end(),
-                            fallback_indent,
-                            fallback_indent,
-                            after_cursor.trim_start()
-                        ),
+                        before_cursor.trim_end(),
+                        format!("\n{fallback_indent}\n{fallback_indent}"),
+                        after_cursor.trim_start(),
                         fallback_indent.as_str(),
                     )
                 } else if let Some(comment_prefix) = comment_prefix.as_deref() {
                     (
-                        format!(
-                            "{}\n{}{}",
-                            before_cursor,
-                            comment_prefix,
-                            after_cursor.trim_start()
-                        ),
+                        before_cursor.as_str(),
+                        format!("\n{comment_prefix}"),
+                        after_cursor.trim_start(),
                         comment_prefix,
                     )
                 } else {
                     (
-                        format!("{}\n{}{}", before_cursor, fallback_indent, after_cursor),
+                        before_cursor.as_str(),
+                        format!("\n{fallback_indent}"),
+                        after_cursor.as_str(),
                         fallback_indent.as_str(),
                     )
                 };
+                // Edit only what changes, so that marks and placeholders in the rest of the line
+                // keep their text.
+                let at = |character| TextPosition::new(line, character);
+                let split_end = current_line_for_split.chars().count();
+                let line_end = current_line_without_ending.chars().count();
+                let line_ending = self.line_ending_near(line);
+                if split_end < line_end {
+                    self.replace_range(TextRange::new(at(split_end), at(line_end)), "");
+                }
                 self.replace_range(
                     TextRange::new(
-                        TextPosition::new(line, 0),
-                        TextPosition::new(line, current_line_without_ending.chars().count()),
+                        at(kept_before.chars().count()),
+                        at(split_end - kept_after.chars().count()),
                     ),
-                    &with_line_ending(&replacement, self.line_ending_near(line)),
+                    &with_line_ending(&inserted, line_ending),
                 );
 
                 let focused = self.window_mut();

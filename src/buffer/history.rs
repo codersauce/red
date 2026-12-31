@@ -139,6 +139,7 @@ impl Buffer {
 impl UndoHistory {
     /// Prepares inverse edits when a committed transaction still matches the current text.
     ///
+    /// The edits are in the order of the text, so apply them from the last to the first.
     /// Overlapping edits or mismatched text return a conflict before any mutation.
     pub fn prepare_revert(
         &self,
