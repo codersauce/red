@@ -188,7 +188,8 @@ pub(super) fn decode(mut file: File, access: Access) -> io::Result<SessionSnapsh
         file.rewind()?;
         check_prefix(BufReader::new(file), length, MAX_SESSION_SNAPSHOT_BYTES)?;
     }
-    let snapshot: SessionSnapshot = decoded?;
+    let mut snapshot: SessionSnapshot = decoded?;
+    snapshot.bring_back_later_agent();
     ensure_supported(u64::from(snapshot.version), access)?;
     validate_snapshot(snapshot).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
