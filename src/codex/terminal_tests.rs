@@ -125,7 +125,7 @@ fn a_command_runs_asks_or_is_refused_as_codex_would() {
         ),
         (Value::Null, "workspaceWrite", "cargo test", Clear, "refuse"),
     ] {
-        let decision = with(approval.clone(), sandbox).decide(command, verdict);
+        let decision = with(approval.clone(), sandbox).decide(command, None, verdict);
         let kind = match &decision {
             Decision::Run => "run",
             Decision::Ask(_) => "ask",
@@ -153,12 +153,12 @@ fn a_permission_profile_of_the_users_own_is_left_to_codex() {
         (json!({"id": 7}), false),
     ] {
         let thread = thread(profile);
-        let decision = settings(&thread, &thread["sandbox"]).decide("ls", Verdict::Clear);
+        let decision = settings(&thread, &thread["sandbox"]).decide("ls", None, Verdict::Clear);
         assert_eq!(decision == Decision::Run, runs, "{thread}");
     }
     let nothing = settings(&json!({"approvalPolicy": "never"}), &Value::Null);
     assert!(matches!(
-        nothing.decide("ls", Verdict::Clear),
+        nothing.decide("ls", None, Verdict::Clear),
         Decision::Refuse(_)
     ));
 }
@@ -222,6 +222,44 @@ fn deleting_by_force_and_sudo_are_found_anywhere() {
     for script in ["rm x", "cargo rm serde", "farm -f", "ls -f", "rm -r x"] {
         assert!(!tools::looks_destructive(script), "{script}");
     }
+}
+
+#[test]
+fn quotes_and_escapes_do_not_hide_a_destructive_command() {
+    for script in [
+        r"s\udo x",
+        "s''udo x",
+        "s\"ud\"o x",
+        "r''m -r\"f\" x",
+        r"$'\x73udo' x",
+        r"\rm \-rf x",
+    ] {
+        assert!(tools::looks_destructive(script), "{script}");
+    }
+}
+
+#[test]
+fn a_line_that_the_users_shell_may_read_differently_is_asked_about() {
+    let doubt = shell_line::read(Some("fish"), r"ec\x68o a");
+    let sure = shell_line::read(Some("fish"), "echo a");
+    let decide = |approval: &str, sandbox, reading, verdict| {
+        with(json!(approval), sandbox).decide("echo a", Some(reading), verdict)
+    };
+    for approval in ["on-request", "on-failure", "untrusted"] {
+        for sandbox in ["workspaceWrite", "dangerFullAccess"] {
+            let decision = decide(approval, sandbox, &doubt, Verdict::Clear);
+            assert!(matches!(decision, Decision::Ask(_)), "{decision:?}");
+        }
+    }
+    let decision = decide("on-request", "workspaceWrite", &sure, Verdict::Clear);
+    assert_eq!(decision, Decision::Run);
+    let decision = decide("never", "workspaceWrite", &doubt, Verdict::Clear);
+    assert!(matches!(decision, Decision::Refuse(_)), "{decision:?}");
+    // Nothing is asked about here, unless the user has rules.
+    let decision = decide("never", "dangerFullAccess", &doubt, Verdict::Clear);
+    assert_eq!(decision, Decision::Run);
+    let decision = decide("never", "dangerFullAccess", &doubt, Verdict::Unknown);
+    assert!(matches!(decision, Decision::Refuse(_)), "{decision:?}");
 }
 
 /// A stand-in for `codex execpolicy check` that records what it was asked.
@@ -452,6 +490,65 @@ async fn an_allowed_command_reaches_the_editor_and_a_refused_one_does_not() {
         let mut call = Call::new(&mut sessions, arguments.clone()).await;
         assert!(call.tools.recv().await.is_none(), "{arguments}");
         assert!(call.answer().await.is_err());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rule_holds_for_what_the_users_shell_makes_of_a_line() {
+    let root = tempfile::tempdir().unwrap();
+    let forbid_curl = r#"case "$*" in *"-- curl "*) echo '{"decision":"forbidden"}';; *) echo '{"matchedRules":[]}';; esac"#;
+    let blocking = r#"prefix_rule(pattern=["curl"], decision="forbidden")"#;
+    let checker = checker(root.path(), forbid_curl, blocking);
+    for (shell, line, expected) in [
+        ("fish", r"c\x75rl a", Verdict::Forbidden),
+        ("bash", r"$'\x63url' a", Verdict::Forbidden),
+        ("fish", r"ec\x68o a", Verdict::Unknown),
+        ("tcsh", "echo a", Verdict::Unknown),
+        ("fish", "echo a", Verdict::Clear),
+    ] {
+        let reading = shell_line::read(Some(shell), line);
+        let verdict = checker.check_reading(line, &reading).await;
+        assert_eq!(verdict, expected, "{shell}: {line}");
+    }
+}
+
+#[tokio::test]
+async fn a_line_for_the_users_terminal_is_read_for_the_shell_there() {
+    let root = tempfile::tempdir().unwrap();
+    let mut sessions = thread(with(json!("on-request"), "workspaceWrite"), root.path());
+    for (shell, line, asks) in [
+        (json!("fish"), r"ec\x68o a", true),
+        (json!("fish"), r"s\x75do a", true),
+        (json!("fish"), "echo a", false),
+        (json!("zsh"), "echo a # b", true),
+        (json!("tcsh"), "echo a", true),
+        (json!(null), "echo a", true),
+    ] {
+        let arguments = json!({"command": line, "terminal": "@shell"});
+        let mut call = Call::new(&mut sessions, arguments).await;
+        let list = call.tools.recv().await.unwrap();
+        assert!(matches!(
+            list.request.call,
+            EditorToolCall::ListTerminals {}
+        ));
+        let terminals = json!({"the_users": [{"terminal": "@shell", "shell": shell}]});
+        list.response.send(Ok(terminals)).unwrap();
+        let mut tool = call.tools.recv().await.unwrap();
+        if asks {
+            let EditorToolCall::ApproveNative { message, .. } = &tool.request.call else {
+                panic!("{line}: {:?}", tool.request.call);
+            };
+            assert!(message.contains("how your shell reads"), "{message}");
+            tool.response.send(Ok(json!({"approved": true}))).unwrap();
+            tool = call.tools.recv().await.unwrap();
+        }
+        let EditorToolCall::RunInTerminal { read_for, .. } = &tool.request.call else {
+            panic!("{line}: {:?}", tool.request.call);
+        };
+        assert_eq!(read_for.as_deref(), shell.as_str());
+        tool.response.send(Ok(json!({"ok": true}))).unwrap();
+        assert_eq!(call.answer().await.unwrap()["ok"], true);
     }
 }
 

@@ -174,6 +174,84 @@ async fn omp_asks_before_a_native_command() {
     assert_eq!(rig.end(id).await, TurnEnd::Completed(Completion::EndTurn));
 }
 
+/// Answers the question for the user's terminals.
+async fn list_shell(rig: &mut Rig, shell: &str) {
+    let call = rig.tool().await;
+    assert!(matches!(
+        call.request.call,
+        EditorToolCall::ListTerminals {}
+    ));
+    let list = json!({"the_users": [{"terminal": "@shell", "folder": "/work", "shell": shell}]});
+    call.response.send(Ok(list)).unwrap();
+}
+
+#[tokio::test]
+async fn omp_patterns_count_for_a_line_as_the_users_shell_reads_it() {
+    if !terminal_gate::AVAILABLE {
+        return;
+    }
+    let mut rig = Rig::new();
+    let own = json!([
+        {"match": "git push*", "approval": "deny"},
+        {"match": "npm publish*", "approval": "prompt"},
+    ]);
+    // A project can't lift the user's own rule.
+    let mut all = vec![json!({"match": "git push*", "approval": "allow"})];
+    all.extend(own.as_array().unwrap().clone());
+    let settings = json!({
+        "effective": {"tools.approvalMode": "yolo", "bash.patterns": all},
+        "global": {"bash.patterns": own},
+    });
+    std::fs::write(rig.dir.path().join("settings.json"), settings.to_string()).unwrap();
+    let session = rig.open().await;
+    const UNSURE: &str = "how your shell reads";
+    const HARM: &str = "as another user";
+    const RULE: &str = "rule `npm publish*` asks";
+    // The shell, the line, and what the question says. `None` is a refusal.
+    for (shell, line, question) in [
+        ("fish", "cargo test", Some(&[][..])),
+        ("fish", r"s\x75do a", Some(&[UNSURE, HARM][..])),
+        ("zsh", "cargo test # b", Some(&[UNSURE][..])),
+        ("bash", "cargo test # b", Some(&[][..])),
+        ("tcsh", "cargo test", Some(&[UNSURE][..])),
+        ("fish", r"npm publis\x68", Some(&[UNSURE, RULE][..])),
+        ("bash", "npm >f publish", Some(&[RULE][..])),
+        ("fish", r"git p\x75sh", None),
+        ("zsh", "ls # ; git push", None),
+        ("bash", "git >f push", None),
+        ("bash", r"ls \ # ; git push", None),
+        ("tcsh", "git push", None),
+    ] {
+        let turn = rig.prompt(&session, &format!("terminal @shell {line}"));
+        list_shell(&mut rig, shell).await;
+        let Some(question) = question else {
+            assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+            assert!(rig.tools.try_recv().is_err(), "{shell}: {line}");
+            let answer = rig.answer();
+            assert!(answer.contains("rule `git push*` denies this"), "{answer}");
+            continue;
+        };
+        let mut call = rig.tool().await;
+        if !question.is_empty() {
+            let EditorToolCall::ApproveNative { message, .. } = &call.request.call else {
+                panic!("{shell}: {line}: {:?}", call.request.call);
+            };
+            for part in question {
+                assert!(message.contains(part), "{shell}: {line}: {message}");
+            }
+            call.response.send(Ok(json!({"approved": true}))).unwrap();
+            call = rig.tool().await;
+        }
+        let EditorToolCall::RunInTerminal { read_for, .. } = &call.request.call else {
+            panic!("{shell}: {line}: {:?}", call.request.call);
+        };
+        assert_eq!(read_for.as_deref(), Some(shell));
+        let result = json!({"ok": true, "status": "exited", "exit_code": 0});
+        call.response.send(Ok(result)).unwrap();
+        assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
+    }
+}
+
 #[tokio::test]
 async fn omp_commands_in_a_terminal_follow_the_users_approval_settings() {
     if !terminal_gate::AVAILABLE {
@@ -221,6 +299,9 @@ async fn omp_commands_in_a_terminal_follow_the_users_approval_settings() {
             std::fs::write(&path, settings).unwrap();
         }
         let turn = rig.prompt(&session, &format!("terminal {command}"));
+        if command.contains('@') {
+            list_shell(&mut rig, "bash").await;
+        }
         let mut call = rig.tool().await;
         let line = command.trim_start_matches("@shell ");
         if let Some(question) = question {
@@ -251,6 +332,9 @@ async fn omp_commands_in_a_terminal_follow_the_users_approval_settings() {
     std::fs::write(&path, yolo).unwrap();
     for command in ["git push", "@shell make && git push"] {
         let turn = rig.prompt(&session, &format!("terminal {command}"));
+        if command.contains('@') {
+            list_shell(&mut rig, "bash").await;
+        }
         assert_eq!(rig.end(turn).await, TurnEnd::Completed(Completion::EndTurn));
         assert!(rig.tools.try_recv().is_err(), "{command}");
         let answer = rig.answer();

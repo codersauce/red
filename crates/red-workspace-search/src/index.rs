@@ -116,9 +116,9 @@ impl Index {
         let mut files = HashMap::new();
         let mut bytes_read = 0;
         let mut bytes = Vec::new();
-        let excludes = !visibility.ignored && (checkouts.around)(root);
-        let walker = visibility.walker(root, excludes);
-        let entries = walk(walker, checkouts.folders(excludes), is_no_repository);
+        let lists = checkouts.lists(root, visibility);
+        let walker = visibility.walker(root, lists);
+        let entries = walk(walker, checkouts.folders(lists), is_no_repository);
         for entry in entries.take(INDEX_FILES).flatten() {
             if cancel.load(Ordering::Relaxed) {
                 return None;

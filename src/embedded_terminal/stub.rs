@@ -83,6 +83,9 @@ impl TerminalSession {
     pub fn directory(&self) -> Option<std::path::PathBuf> {
         match *self {}
     }
+    pub fn shell_name(&self) -> Option<String> {
+        match *self {}
+    }
     pub fn is_read_only(&self) -> bool {
         match *self {}
     }
