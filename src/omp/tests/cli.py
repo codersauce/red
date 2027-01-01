@@ -85,8 +85,7 @@ for line in sys.stdin:
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"protocolVersion": 2}})
     elif kind == "set_host_tools":
         names = [tool["name"] for tool in frame.get("tools", [])]
-        essential = [tool["name"] for tool in frame["tools"] if tool["loadMode"] == "essential"]
-        assert all("terminal" in name for name in essential)
+        assert all(tool["loadMode"] == "essential" for tool in frame["tools"])
         assert "read_file" in names and "write_file" in names
         send({"id": ident, "type": "response", "command": kind, "success": True, "data": {"toolNames": names}})
     elif kind == "get_state":
@@ -142,7 +141,7 @@ for line in sys.stdin:
             arguments = {"command": command}
             if command.startswith("@shell "):
                 arguments = {"command": command.split(" ", 1)[1], "terminal": "@shell"}
-            assert "run_in_terminal: allow" in overlay and "run_in_terminal" in essential
+            assert "run_in_terminal: allow" in overlay and "run_in_terminal" in names
             assert "run_in_terminal" in args[args.index("--append-system-prompt") + 1]
             send({
                 "type": "host_tool_call",

@@ -16,11 +16,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::{
-    agent_backend::types::ModelSelection,
-    agent_tools::{terminal, terminal_gate},
-    utils,
-};
+use crate::{agent_backend::types::ModelSelection, agent_tools::terminal_gate, utils};
 
 pub(crate) const MINIMUM_VERSION: &str = "19.8.16";
 pub(super) const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -177,17 +173,17 @@ fn editor_tool_overlay() -> Result<tempfile::NamedTempFile> {
     Ok(file)
 }
 
-/// oh-my-pi makes a command for its `bash` tool out of a tool that isn't essential, and
-/// moves it to the background after a minute, also while the user still reads a question.
+/// Each tool is `essential`. oh-my-pi makes a command for its `bash` tool out of any other
+/// one, and moves it to the background after a minute, also while the user still reads a
+/// question.
 pub(super) fn host_tools() -> Value {
     let tools = terminal_gate::tools();
     let tools = tools.iter().map(|tool| {
-        let is_terminal = tool["name"].as_str().is_some_and(terminal::is_tool);
         json!({
             "name": tool["name"],
             "description": tool["description"],
             "parameters": tool["inputSchema"],
-            "loadMode": if is_terminal { "essential" } else { "discoverable" },
+            "loadMode": "essential",
         })
     });
     Value::Array(tools.collect())
