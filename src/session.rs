@@ -22,6 +22,8 @@ mod abandoned;
 pub(crate) mod cleanup;
 mod generation;
 use generation::{LATEST, PREVIOUS};
+mod later_agent;
+pub use later_agent::LaterAgent;
 mod workspace;
 pub use workspace::WorkspaceSession;
 
@@ -145,6 +147,13 @@ pub struct SessionSnapshot {
     /// Persisted Codex thread binding and Red's clean model-visible projection.
     #[serde(default)]
     pub agent_conversation: Option<AgentConversationSnapshot>,
+    /// Only in the file: the conversation of an agent that Red 0.18 doesn't know.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "later_agent::read"
+    )]
+    pub later_agent: Option<LaterAgent>,
     /// Source-linked inline questions and results, independent of provider threads.
     #[serde(default)]
     pub inline_history: crate::inline_history::InlineHistory,
@@ -201,6 +210,7 @@ impl SessionSnapshot {
             last_visual_selections: Vec::new(),
             agent_transcript: None,
             agent_conversation: None,
+            later_agent: None,
             inline_history: Default::default(),
             legacy_agent_workspace: None,
             agent_session_resumable: false,
@@ -695,7 +705,7 @@ impl SessionStore {
             .ok_or_else(|| anyhow::anyhow!("session generation overflow"))?;
         let original = (snapshot.version, snapshot.generation);
         (snapshot.version, snapshot.generation) = (SESSION_SCHEMA_VERSION, generation);
-        let encoded = serde_json::to_vec(snapshot);
+        let encoded = snapshot.encode();
         (snapshot.version, snapshot.generation) = original;
         let encoded = encoded?;
         anyhow::ensure!(
@@ -2262,6 +2272,7 @@ mod tests {
             last_visual_selections: Vec::new(),
             agent_transcript: None,
             agent_conversation: None,
+            later_agent: None,
             inline_history: Default::default(),
             legacy_agent_workspace: None,
             agent_session_resumable: false,

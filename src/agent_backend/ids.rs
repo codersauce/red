@@ -93,6 +93,15 @@ impl BackendKind {
         matches!(self, Self::Codex)
     }
 
+    /// Whether Red 0.18 can't read this agent's name. True for every new agent: recovery
+    /// snapshots then keep its conversation apart, so that 0.18 still opens them.
+    pub(crate) fn came_after_red_0_18(self) -> bool {
+        match self {
+            Self::Codex | Self::Claude => false,
+            Self::Omp => true,
+        }
+    }
+
     /// Every agent, for tests of what each one has to have. A new agent goes at the
     /// end of the chain.
     #[cfg(test)]
