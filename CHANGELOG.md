@@ -2,6 +2,25 @@
 
 All notable changes to Red are documented in this file.
 
+## [0.18.2](https://github.com/codersauce/red/compare/v0.18.1...v0.18.2)
+
+### Bug Fixes
+
+- **agent:** Read a command as the shell in the user's terminal does ([1ff3929](https://github.com/codersauce/red/commit/1ff39296c868b66b2967579287959f805f5e0d9a))
+- Use lists such as .gitignore only from local places ([bef99fb](https://github.com/codersauce/red/commit/bef99fb04e9c8b4c7e4a9db88554fc8fbb169928))
+- Find the repository of a folder in the same place as Git does ([#680](https://github.com/codersauce/red/issues/680)) ([447adc0](https://github.com/codersauce/red/commit/447adc0b9e2dfa6151a84da6b75b49290d1ade96))
+- **editor:** Bring marks and the last selection back with undo ([#678](https://github.com/codersauce/red/issues/678)) ([bee28fa](https://github.com/codersauce/red/commit/bee28fa84cb829c62188edecf53b84f1dfd5fc93))
+- **editor:** Keep typing in the right line when a file changes on disk ([#677](https://github.com/codersauce/red/issues/677)) ([78b2d06](https://github.com/codersauce/red/commit/78b2d0609a334fed115bd74ab455ce1b59acc564))
+- End when the terminal has closed, and don't wait for folders that don't answer ([#675](https://github.com/codersauce/red/issues/675)) ([7d8df10](https://github.com/codersauce/red/commit/7d8df10806d157cd557f8c490cb52fd0411ffccb))
+- Start a program that was just written even if Linux calls it busy ([#674](https://github.com/codersauce/red/issues/674)) ([a02ebcf](https://github.com/codersauce/red/commit/a02ebcf75d4f04137fd34174136cd32b2204edd4))
+- **editor:** Keep reverts, snippets, ctrl-u, and dot right after compound edits ([#673](https://github.com/codersauce/red/issues/673)) ([15fc42b](https://github.com/codersauce/red/commit/15fc42b28fcf6ef6d6fefdaf9466562a03391c6e))
+- **editor:** Undo what was just typed in insert mode, and recover text with broken undo steps ([#669](https://github.com/codersauce/red/issues/669)) ([d6169a5](https://github.com/codersauce/red/commit/d6169a5a6db6f4ba6f09ad42014b63d5713d908e))
+- **deps:** Update zbus and zvariant for RUSTSEC-2026-0740 and RUSTSEC-2026-0741 ([#667](https://github.com/codersauce/red/issues/667)) ([da97f51](https://github.com/codersauce/red/commit/da97f517f6547b8b908592db179d1b0ad077fe0b))
+
+### Testing
+
+- **agent:** Compare with the Bash that is installed ([fcd97b0](https://github.com/codersauce/red/commit/fcd97b02108ce8059ff18d3fc9d5c84ab2b789cf))
+
 ## [0.18.1](https://github.com/codersauce/red/compare/v0.18.0...v0.18.1)
 
 ### Features

@@ -1,60 +1,52 @@
 schema_version = 1
-version = "0.18.1"
-headline = "Your rules apply, and your unsaved text comes back"
-summary = "Claude Code now follows your Bash rules in Red's terminals too. After a crash, Red tells you that it still has your unsaved text. This release also fixes a folder listing that locked the keyboard, and Revide starts on more Linux systems."
+version = "0.18.2"
+headline = "What you type and undo stays in the right place"
+summary = "This small release repairs mistakes in undo, in recovery and in files that change on disk while you type. It also checks folders and an agent's terminal commands more strictly. There are no new features, and nothing changes in your settings or saved sessions."
 website = "https://github.com/codersauce/red/releases/latest"
 
-x_post = """{launch}. Claude Code's deny and ask rules for Bash now apply in Red's terminals, and after a crash Red tells you how to get unsaved text back. Revide starts on more Linux systems.
+x_post = """{launch}. Undo in Insert mode takes back the right letters, typing stays in its line when a file changes on disk, and more unsaved text comes back after a crash.
 
 {url}"""
-bluesky_post = """{launch}. Claude Code's deny and ask rules for Bash now apply in Red's terminals, and after a crash Red tells you how to get unsaved text back. Revide starts on more Linux systems.
+bluesky_post = """{launch}. Undo in Insert mode takes back the right letters, typing stays in its line when a file changes on disk, and more unsaved text comes back after a crash.
 
 {url}"""
 
 [[stories]]
-id = "claude-bash-rules"
-title = "Use your Claude Code rules in Red's terminals"
-summary = "Your deny and ask rules for Bash now also apply to the commands that Claude Code runs in Red's terminals, including a shell that you handed over. Red refuses a command that you denied and names the rule when it asks. If it can't tell whether a rule matches, it asks. As in Claude Code, a rule can't see what a script runs. Agents run commands in Red's terminals on macOS and Linux."
-status = "new"
-pull_requests = [650, 653, 660, 661]
+id = "undo"
+title = "Undo takes back the right text"
+summary = "Undo while you are still typing takes back what you typed and nothing else. Reverting a step from :AgentHistory puts deleted letters back in their order, and Ctrl-U no longer reaches older text after you went to another file. When undo brings lines back, their marks and the last selection come back too."
+status = "improved"
+pull_requests = [669, 673, 678]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "crash-recovery"
-title = "Get your unsaved text back after a crash"
-summary = "After a crash, the next start says that red --resume can bring back unsaved text. In Revide it's revide --resume. The command now also finds that text if you started Red normally in between, and it no longer loses scratchpads that you kept from an earlier session."
+id = "changed-on-disk"
+title = "Keep typing when a file changes on disk"
+summary = "If another program or a formatter changes the file you are in, the cursor, your marks and the selection stay at their text. What you type next goes into the line you were in."
 status = "improved"
-pull_requests = [648, 655]
+pull_requests = [677]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "revide-linux"
-title = "Start Revide on more Linux systems"
-summary = "Revide 0.18.0 didn't start on Debian 12, Debian 13 or Ubuntu 24.04. Revide for Linux now starts on systems with glibc 2.34 or newer, like Red itself."
+id = "recovery"
+title = "Get more unsaved text back"
+summary = "red --resume now brings back the newest text even if the saved undo steps are damaged, also from files that older versions wrote. Red also ends once its terminal has closed without a signal, and saves your unsaved text first."
 status = "improved"
-pull_requests = [657]
+pull_requests = [669, 675]
 channels = ["github", "discord", "x", "bluesky", "in_app"]
 
 [[stories]]
-id = "folder-listing"
-title = "Keep typing in a folder listing"
-summary = "Pressing d, y, c or > in a folder listing no longer locks the keyboard. And when Red finds no definition, it now also shows the problem that the language server reported."
+id = "checks"
+title = "Stricter checks for folders and commands"
+summary = "Red looks for a folder's repository in the same place as Git does, and uses lists such as .gitignore only from local places. In a terminal that you handed over, Red checks an agent's command the way your shell reads it, and asks if it can't tell."
 status = "improved"
-pull_requests = [649]
+pull_requests = [680]
 channels = ["github", "discord", "in_app"]
 
 [[stories]]
-id = "shared-terminals"
-title = "Decide when the agent sees your terminal"
-summary = "If a message that names your terminal has to wait, the agent can read the terminal only once the message is sent. Until then, Ctrl-w Enter in that terminal takes it back. On a very busy computer, the agent no longer misses the last output of a command. If you gave Ctrl-w Tab a command of your own, it now works in terminals that you don't share."
+id = "revide-updates"
+title = "Updated parts of Revide on Linux"
+summary = "Revide on Linux uses newer versions of the libraries behind its accessibility support, with the repairs for RUSTSEC-2026-0740 and RUSTSEC-2026-0741. Its updater also tries again if Linux still calls the new program busy."
 status = "improved"
-pull_requests = [651, 653, 654]
-channels = ["github", "discord", "in_app"]
-
-[[stories]]
-id = "detached-sessions"
-title = "End a detached session cleanly"
-summary = "Quitting in an attached terminal, for example with :wq, no longer reports \"Broken pipe\". red --stop now waits until the session has ended, so you can start it again right away. Detached sessions need macOS or Linux."
-status = "improved"
-pull_requests = [637, 652, 662]
+pull_requests = [667, 674]
 channels = ["github", "in_app"]
