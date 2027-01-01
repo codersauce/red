@@ -17,6 +17,10 @@ All notable changes to Red are documented in this file.
 - **editor:** Undo what was just typed in insert mode, and recover text with broken undo steps ([#669](https://github.com/codersauce/red/issues/669)) ([d6169a5](https://github.com/codersauce/red/commit/d6169a5a6db6f4ba6f09ad42014b63d5713d908e))
 - **deps:** Update zbus and zvariant for RUSTSEC-2026-0740 and RUSTSEC-2026-0741 ([#667](https://github.com/codersauce/red/issues/667)) ([da97f51](https://github.com/codersauce/red/commit/da97f517f6547b8b908592db179d1b0ad077fe0b))
 
+### Testing
+
+- **agent:** Compare with the Bash that is installed ([fcd97b0](https://github.com/codersauce/red/commit/fcd97b02108ce8059ff18d3fc9d5c84ab2b789cf))
+
 ## [0.18.1](https://github.com/codersauce/red/compare/v0.18.0...v0.18.1)
 
 ### Features
