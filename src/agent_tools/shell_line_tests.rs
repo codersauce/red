@@ -345,9 +345,14 @@ fn real_shells_agree() {
     }
     for line in [
         r"$'\x65cho' HIT",
-        r"echo $'a\'b\101\u0042' c",
+        r"echo $'a\'b\101\x42' c",
+        r"echo $'a\'b\u0042' c",
         r"echo $'a\tb'",
     ] {
+        // The Bash of macOS is too old for this one.
+        if line.contains(r"\u") && run("bash", r"echo $'\u0042'").unwrap() != "B\n" {
+            continue;
+        }
         let read = read(Some("bash"), line).line;
         assert_eq!(run("bash", &read), run("bash", line), "{line}");
     }
